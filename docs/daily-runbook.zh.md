@@ -764,3 +764,11 @@ Parquet 审计文件保留价格版本、来源元数据和特征；配置与生
 仅为事后研究标签。它不模拟止损止盈、持仓、新闻和人工审核，也不将缺失的
 T+30/T+60 盘中确认视为通过。因此执行保持 no-fill，完整策略收益显示 N/A。
 不能将未来收益均值称为账户收益，也不能将 no-fill 解读为策略收益为 0%。
+
+## 每日持仓简报
+
+在 Claude Code 中运行 `/daily-brief`（见 `.claude/skills/daily-brief/SKILL.md`）。
+前置条件：已用 `quant journal add-fill` 录入持仓，在 `.env` 设置
+`QUANT_PORTFOLIO_CASH` 与 `QUANT_PORTFOLIO_CASH_AS_OF`，并在
+`configs/portfolio/risk_limits.yaml` 配置风险限额。输出 `data/reports/briefs/<session>.md` 和追加的
+`data/reports/briefs/predictions.jsonl`；数字只来自 `portfolio_risk.md`。

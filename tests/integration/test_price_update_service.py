@@ -139,7 +139,9 @@ def test_incremental_update_uses_overlap_and_advances_latest_session(tmp_path) -
 
     assert report.status is PipelineStatus.SUCCESS
     assert report.updated_symbols == ("AAPL",)
-    assert report.rows_written == 2
+    # The 06-26 overlap row moved 0.5% (101.0 -> 101.5), within the 2% tolerance, so only
+    # the new 06-29 bar is written.
+    assert report.rows_written == 1
     assert report_path.exists()
     assert provider.calls == [(("AAPL",), date(2026, 6, 25), date(2026, 6, 30))]
     with DuckDBAnalytics(
@@ -334,3 +336,213 @@ def test_inactive_symbols_do_not_dilute_provider_failure_fraction(tmp_path):
     ).run(("DEAD", "ABC"), now_utc=NOW)
     assert report.status is PipelineStatus.BLOCKED
     assert report.blocked_reasons == ("failure_fraction_exceeded:1/2",)
+
+
+def latest_rows(tmp_path, repository, symbol):
+    with DuckDBAnalytics(tmp_path / "db" / "analytics.duckdb", repository.daily_prices_root) as a:
+        a.refresh_views()
+        return a.connection.execute(
+            "SELECT session_date_ny, close, available_at_utc, quality_flags "
+            "FROM daily_prices WHERE symbol=? ORDER BY 1",
+            [symbol],
+        ).fetchall()
+
+
+def test_identical_overlap_row_is_not_written(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    seed_price(repository, "AAPL", date(2026, 6, 26))
+    provider = FakeProvider(
+        ProviderBatchResult(bars=(provider_bar("AAPL", date(2026, 6, 26), 101.0),))
+    )
+    report, _ = service(tmp_path, repository, provider, core_symbols=("AAPL",)).run(
+        ("AAPL",), now_utc=NOW
+    )
+    assert report.rows_written == 0
+    assert report.warnings == {}
+
+
+def test_half_percent_overlap_difference_is_not_written(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    seed_price(repository, "AAPL", date(2026, 6, 26))
+    provider = FakeProvider(
+        ProviderBatchResult(bars=(provider_bar("AAPL", date(2026, 6, 26), 101.5),))
+    )
+    report, _ = service(tmp_path, repository, provider, core_symbols=("AAPL",)).run(
+        ("AAPL",), now_utc=NOW
+    )
+    assert report.rows_written == 0
+    assert report.warnings == {}
+    assert latest_rows(tmp_path, repository, "AAPL")[0][1] == 101.0
+
+
+def test_large_overlap_difference_is_written_as_revision(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    seed_price(repository, "AAPL", date(2026, 6, 26))
+    provider = FakeProvider(
+        ProviderBatchResult(bars=(provider_bar("AAPL", date(2026, 6, 26), 110.0),))
+    )
+    report, _ = service(tmp_path, repository, provider, core_symbols=("AAPL",)).run(
+        ("AAPL",), now_utc=NOW
+    )
+    assert report.rows_written == 1
+    ((_, close, available_at, flags),) = latest_rows(tmp_path, repository, "AAPL")
+    assert close == 110.0
+    assert available_at == NOW
+    assert "provider_revision" in flags
+
+
+def split_bar(symbol, session, scale, factor=1.0):
+    return ProviderBar(
+        symbol=symbol,
+        session_date=session,
+        open=100.0 / scale,
+        high=102.0 / scale,
+        low=99.0 / scale,
+        close=101.0 / scale,
+        volume=1_000,
+        adjusted=True,
+        split_factor=factor,
+    )
+
+
+SESSIONS = (date(2026, 6, 24), date(2026, 6, 25), date(2026, 6, 26), date(2026, 6, 29))
+
+
+def seed_unadjusted_split(repository, count: int = 4) -> None:
+    """Old-basis history (x3) before a 06-26 split bar, then one adjusted bar."""
+    clock = NyseSessionClock()
+    run_id = uuid4()
+    rows = []
+    scales, factors = (1 / 3, 1 / 3, 1.0, 1.0), (1.0, 1.0, 3.0, 1.0)
+    for session, scale, factor in zip(SESSIONS[:count], scales, factors, strict=False):
+        close = clock.session_close_utc(session)
+        rows.append(
+            DailyPrice(
+                symbol="SOXX",
+                timestamp_utc=close,
+                session_date_ny=session,
+                open=100.0 / scale,
+                high=102.0 / scale,
+                low=99.0 / scale,
+                close=101.0 / scale,
+                volume=1_000,
+                adjusted=True,
+                split_factor=factor,
+                source="seed",
+                source_version="1",
+                fetched_at_utc=close + timedelta(hours=1),
+                available_at_utc=close + timedelta(minutes=30),
+                ingestion_run_id=run_id,
+            )
+        )
+    repository.write_daily_prices(rows, run_id=run_id, batch_id="seed-soxx")
+
+
+def adjusted_full_history():
+    return tuple(
+        split_bar("SOXX", s, 1.0, 3.0 if s == date(2026, 6, 26) else 1.0) for s in SESSIONS
+    )
+
+
+def test_unadjusted_split_triggers_full_refetch_and_fixes_basis(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    seed_unadjusted_split(repository)
+    provider = FakeProvider(ProviderBatchResult(bars=adjusted_full_history()))
+    report, _ = service(tmp_path, repository, provider, core_symbols=("SOXX",)).run(
+        ("SOXX",), now_utc=NOW
+    )
+    assert provider.calls[-1][1] == SESSIONS[0]  # full history from earliest stored session
+    assert report.warnings == {}
+    closes = [row[1] for row in latest_rows(tmp_path, repository, "SOXX")]
+    assert closes == [101.0] * 4
+
+
+def test_lagging_provider_leaves_split_refresh_pending_then_recovers(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    seed_unadjusted_split(repository)
+    old_basis = tuple(split_bar("SOXX", s, 1 / 3) for s in SESSIONS[:2])
+    provider = FakeProvider(ProviderBatchResult(bars=(*old_basis, *adjusted_full_history()[2:])))
+    # Provider still serves the old basis for the first two sessions.
+    report, _ = service(tmp_path, repository, provider, core_symbols=("SOXX",)).run(
+        ("SOXX",), now_utc=NOW
+    )
+    assert report.warnings == {"SOXX": "split_refresh_pending"}
+    assert report.status is PipelineStatus.DEGRADED
+    assert report.failed_symbols == {}
+    provider.result = ProviderBatchResult(bars=adjusted_full_history())
+    report, _ = service(tmp_path, repository, provider, core_symbols=("SOXX",)).run(
+        ("SOXX",), now_utc=NOW + timedelta(minutes=5)
+    )
+    assert report.warnings == {}
+    assert [row[1] for row in latest_rows(tmp_path, repository, "SOXX")] == [101.0] * 4
+
+
+def test_refetch_over_budget_warns_and_does_not_block(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    seed_unadjusted_split(repository, count=3)  # one session behind, so the incremental call runs
+    provider = FakeProvider(ProviderBatchResult(bars=adjusted_full_history()[-1:]))
+    svc = service(tmp_path, repository, provider, core_symbols=("SOXX",))
+    svc.guard = guard(maximum_calls=1)  # the incremental fetch consumes the only call
+    report, _ = svc.run(("SOXX",), now_utc=NOW)
+    assert len(provider.calls) == 1
+    assert all(call[1] != SESSIONS[0] for call in provider.calls)  # no full-history refetch
+    assert report.warnings == {"SOXX": "split_refresh_pending"}
+    assert report.failed_symbols == {}
+    assert report.status is not PipelineStatus.BLOCKED
+
+
+def test_revision_row_lineage_and_point_in_time_features(tmp_path) -> None:
+    import pandas as pd
+
+    from quant_system.features.point_in_time import build_point_in_time_features
+    from quant_system.features.technical import TechnicalFeatureConfig
+
+    repository = ParquetRepository(tmp_path)
+    for session in (date(2026, 6, 24), date(2026, 6, 25), date(2026, 6, 26)):
+        seed_price(repository, "AAPL", session)
+    provider = FakeProvider(
+        ProviderBatchResult(bars=(provider_bar("AAPL", date(2026, 6, 26), 110.0),))
+    )
+    run_id = uuid4()
+    report, _ = service(tmp_path, repository, provider, core_symbols=("AAPL",)).run(
+        ("AAPL",), now_utc=NOW, run_id=run_id
+    )
+    assert report.rows_written == 1
+    config = TechnicalFeatureConfig(
+        fast_ma=1, dip_ma=2, trend_ma=2, long_ma=2, trend_slope_lookback=1,
+        rsi_period=1, atr_period=1, adx_period=1, relative_return_period=1,
+    )  # fmt: skip
+    with DuckDBAnalytics(tmp_path / "db" / "analytics.duckdb", repository.daily_prices_root) as db:
+        db.refresh_views()
+        versions = db.query_price_versions(
+            ("AAPL",), start_date=date(2026, 6, 24), end_date=date(2026, 6, 26), cutoff_utc=NOW
+        )
+    revision = versions.loc[versions["available_at_utc"] == pd.Timestamp(NOW)]
+    assert len(revision) == 1
+    row = revision.iloc[0]
+    assert pd.Timestamp(row["fetched_at_utc"]) == pd.Timestamp(NOW)
+    assert str(row["ingestion_run_id"]) == str(run_id)
+    assert row["source_version"] == provider.version
+    original = versions.loc[versions["available_at_utc"] != pd.Timestamp(NOW)]
+    with_revision = build_point_in_time_features(versions, config=config)
+    without = build_point_in_time_features(original, config=config)
+    columns = ["symbol", "session_date_ny", "close", "ma20", "atr20"]
+    pd.testing.assert_frame_equal(
+        with_revision[columns].reset_index(drop=True),
+        without[columns].reset_index(drop=True),
+        check_dtype=False,
+    )
+    assert 110.0 not in with_revision["close"].tolist()
+
+
+def test_full_refresh_flag_refetches_from_earliest_session(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    seed_price(repository, "AAPL", date(2026, 6, 29))
+    provider = FakeProvider(
+        ProviderBatchResult(bars=(provider_bar("AAPL", date(2026, 6, 29), 101.0),))
+    )
+    report, _ = service(tmp_path, repository, provider, core_symbols=("AAPL",)).run(
+        ("AAPL",), now_utc=NOW, full_refresh=True
+    )
+    assert provider.calls == [(("AAPL",), date(2026, 6, 29), date(2026, 6, 30))]
+    assert report.rows_written == 0

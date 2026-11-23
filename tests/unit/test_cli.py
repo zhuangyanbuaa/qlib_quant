@@ -332,3 +332,43 @@ def test_price_gate_returns_blocked_json_and_exit_two(tmp_path, monkeypatch) -> 
     assert report["status"] == "BLOCKED"
     assert report["data_cutoff_utc"] == "2026-06-26T20:30:00+00:00"
     assert len(report["blocked_reasons"]) == 2
+
+
+def test_update_prices_full_refresh_flag_reaches_service(tmp_path, monkeypatch):
+    seen = {}
+
+    class Service:
+        def __init__(self, **kwargs):
+            pass
+
+        def run(self, symbols, **kwargs):
+            seen.update(kwargs)
+            raise RuntimeError("stop")
+
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr("quant_system.cli.PriceUpdateService", Service)
+    get_settings.cache_clear()
+    try:
+        runner.invoke(app, ["data", "update-prices", "--symbols", "AAPL", "--full-refresh"])
+        assert seen == {"full_refresh": True}
+    finally:
+        get_settings.cache_clear()
+
+
+def test_portfolio_risk_cli_blocks_without_cash_and_writes_report(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("QUANT_PORTFOLIO_CASH", raising=False)
+    monkeypatch.delenv("QUANT_PORTFOLIO_CASH_AS_OF", raising=False)
+    get_settings.cache_clear()
+    try:
+        result = runner.invoke(app, ["portfolio", "risk"])
+        assert result.exit_code == 2
+        paths = [line for line in result.stdout.splitlines() if line.startswith(str(tmp_path))]
+        assert [p.rsplit("/", 1)[1] for p in paths] == ["portfolio_risk.json", "portfolio_risk.md"]
+        reasons = json.loads(Path(paths[0]).read_text())["blocked_reasons"]
+        assert "portfolio_cash_not_configured" in reasons
+        assert runner.invoke(app, ["portfolio", "--help"]).exit_code == 0
+    finally:
+        get_settings.cache_clear()

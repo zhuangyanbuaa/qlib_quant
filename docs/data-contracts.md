@@ -540,3 +540,12 @@ with `dropped_non_nyse_session_rows` warning counts. This prevents optional inde
 from aborting otherwise valid sector ETF ingestion. The emitted source version is
 `yfinance-<installed-version>/adapter-4`; fixed Good-Friday/multi-symbol fixtures verify
 the changed normalization. No successful raw record is rewritten or deleted.
+
+## Known limitations: price revisions
+
+- A revision's `available_at_utc` is its fetch time, so historical replay
+  between 2026-11-05 and the repair date still sees the mixed price basis;
+  that is what the system actually saw at the time.
+- premarket and daily-scan use a trading-day cutoff, so after a repair they
+  see the new basis only once the next trading day's data is ingested (about
+  one trading day). The portfolio risk brief is not affected.

@@ -9,6 +9,7 @@ from typing import Annotated
 from uuid import UUID, uuid4
 
 import typer
+import yaml
 from typer.core import TyperGroup
 
 from quant_system import __version__
@@ -29,6 +30,11 @@ from quant_system.decision.manual_research import combine_manual_research, impor
 from quant_system.decision.paper import (
     run_paper_advance_workflow,
     run_paper_update_workflow,
+)
+from quant_system.decision.portfolio_risk import (
+    load_risk_limits,
+    run_portfolio_risk_workflow,
+    write_portfolio_risk_report,
 )
 from quant_system.decision.positions import run_position_check_workflow
 from quant_system.decision.premarket import run_premarket_workflow
@@ -123,6 +129,11 @@ app.add_typer(model_app, name="model")
 app.add_typer(decision_app, name="decision")
 app.add_typer(journal_app, name="journal")
 app.add_typer(paper_app, name="paper")
+portfolio_app = typer.Typer(
+    help="Current portfolio risk worksheets from the manual journal.",
+    no_args_is_help=True,
+)
+app.add_typer(portfolio_app, name="portfolio")
 automation_app = typer.Typer(help="Exchange-calendar scheduling and Telegram notifications.")
 app.add_typer(automation_app, name="automation")
 
@@ -495,6 +506,14 @@ def update_prices(
             help="Validated price-source YAML configuration.",
         ),
     ] = PROJECT_ROOT / "configs" / "sources" / "prices.yaml",
+    full_refresh: Annotated[
+        bool,
+        typer.Option(
+            "--full-refresh",
+            help="Refetch each selected symbol from its earliest stored session; "
+            "only changed bars are written.",
+        ),
+    ] = False,
 ) -> None:
     """Incrementally update completed daily bars and emit a quality report."""
     try:
@@ -547,7 +566,7 @@ def update_prices(
                 report_directory=settings.resolved_data_dir / "reports" / "quality",
                 config=source_settings.to_update_config(),
             )
-            report, report_path = service.run(requested)
+            report, report_path = service.run(requested, full_refresh=full_refresh)
             output = report.to_dict()
             output["report_path"] = str(report_path)
             typer.echo(json.dumps(output, indent=2, sort_keys=True))
@@ -2269,6 +2288,41 @@ def paper_fills(
     with OperationsRegistry(settings.resolved_data_dir / "db" / "operations.sqlite") as store:
         fills = store.paper_fills(symbol=symbol)
     typer.echo(json.dumps({"fills": fills}, indent=2, sort_keys=True))
+
+
+@portfolio_app.command("risk")
+def portfolio_risk() -> None:
+    """Write the current portfolio risk worksheet (JSON + Markdown); exit 2 when BLOCKED."""
+    settings = get_settings()
+    data_root = settings.resolved_data_dir
+    try:
+        limits = load_risk_limits(PROJECT_ROOT / "configs" / "portfolio" / "risk_limits.yaml")
+    except (ValueError, OSError, yaml.YAMLError) as error:
+        first_line = (str(error).splitlines() or [type(error).__name__])[0]
+        typer.echo(f"invalid risk_limits.yaml: {first_line}", err=True)
+        raise typer.Exit(code=1) from None
+    report = run_portfolio_risk_workflow(
+        repository=ParquetRepository(data_root),
+        database_path=data_root / "db" / "analytics.duckdb",
+        operations_database_path=data_root / "db" / "operations.sqlite",
+        limits=limits,
+        leverage_universe=load_leverage_overlay_universe_config(
+            PROJECT_ROOT / "configs" / "universe" / "leverage_overlay_universe.yaml"
+        ),
+        strategy_config=load_buy_the_dip_config(
+            PROJECT_ROOT / "configs" / "strategy" / "buy_the_dip.yaml"
+        ),
+        portfolio_cash=settings.portfolio_cash,
+        portfolio_cash_as_of=settings.portfolio_cash_as_of,
+    )
+    json_path, markdown_path = write_portfolio_risk_report(
+        report, report_root=data_root / "reports" / "daily"
+    )
+    typer.echo(f"status: {report['status']}")
+    typer.echo(str(json_path))
+    typer.echo(str(markdown_path))
+    if report["status"] == "BLOCKED":
+        raise typer.Exit(code=2)
 
 
 def _parse_symbols(value: str) -> tuple[str, ...]:
