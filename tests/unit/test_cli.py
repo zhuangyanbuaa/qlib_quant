@@ -5,7 +5,7 @@ from typer.testing import CliRunner
 
 from quant_system import __version__
 from quant_system.cli import app
-from quant_system.settings import get_settings
+from quant_system.settings import Settings, get_settings
 
 runner = CliRunner()
 
@@ -361,6 +361,8 @@ def test_portfolio_risk_cli_blocks_without_cash_and_writes_report(tmp_path, monk
     monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.delenv("QUANT_PORTFOLIO_CASH", raising=False)
     monkeypatch.delenv("QUANT_PORTFOLIO_CASH_AS_OF", raising=False)
+    settings = Settings(_env_file=None)
+    monkeypatch.setattr("quant_system.cli.get_settings", lambda: settings)
     get_settings.cache_clear()
     try:
         result = runner.invoke(app, ["portfolio", "risk"])

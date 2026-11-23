@@ -267,7 +267,7 @@ def test_split_check_covers_underlying_of_held_product(tmp_path):
 def test_empty_cash_env_is_none(monkeypatch):
     monkeypatch.setenv("QUANT_PORTFOLIO_CASH", "")
     monkeypatch.setenv("QUANT_PORTFOLIO_CASH_AS_OF", "")
-    settings = Settings()
+    settings = Settings(_env_file=None)
     assert settings.portfolio_cash is None
     assert settings.portfolio_cash_as_of is None
 
