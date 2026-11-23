@@ -5,5 +5,6 @@ max_leveraged_product_pct: null     # 杠杆产品市值 / 总资产
 max_single_position_pct: null       # 单一持仓市值 / 总资产
 min_cash_pct: null                  # 现金 / 总资产
 stress_shocks: [-0.05, -0.10, -0.15]   # 每项须在 (-1, 0) 内
-leverage_overrides: {}              # 例如 SOXL: {underlying: SOXX, multiplier: 3}
+leverage_overrides:                 # 杠杆宇宙外的杠杆产品
+  SNDU: {underlying: SNDK, multiplier: 2}   # T-REX 2X Long SNDK Daily Target ETF
 # 注意：不支持反向产品（按多头计入）；浮盈亏不含佣金。
