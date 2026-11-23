@@ -1,0 +1,9 @@
+# 持仓风险上限模板。数值由用户决定；null 的规则不检查，并会列入报告的 unconfigured_rules。
+# pct 字段取值范围 (0, 1]，例如 0.5 表示 50%。
+max_underlying_exposure_pct: null   # 单一标的方向敞口（含杠杆换算）/ 总资产
+max_leveraged_product_pct: null     # 杠杆产品市值 / 总资产
+max_single_position_pct: null       # 单一持仓市值 / 总资产
+min_cash_pct: null                  # 现金 / 总资产
+stress_shocks: [-0.05, -0.10, -0.15]   # 每项须在 (-1, 0) 内
+leverage_overrides: {}              # 例如 SOXL: {underlying: SOXX, multiplier: 3}
+# 注意：不支持反向产品（按多头计入）；浮盈亏不含佣金。

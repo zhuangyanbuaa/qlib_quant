@@ -32,6 +32,24 @@ the previous two sessions so upstream revisions can be appended as new raw
 versions. The DuckDB view selects the newest fetched version while preserving
 all raw history.
 
+Write rule for re-fetched bars (compared with the stored latest version of the
+same symbol and session): no stored version is written as usual; a maximum
+relative OHLC difference of 2% or less is not written (no warning); a larger
+difference is written as a new version with `available_at_utc` set to the run
+start and the `provider_revision` quality flag. Dividend-adjustment seams are
+not repaired.
+
+After each run, requested symbols are checked with `split_basis_mismatches`
+(a recent split whose earlier history is still on the pre-split basis). Hits
+are re-fetched from their earliest stored session through the same provider
+guard and written by the rule above. If the re-fetch fails, exceeds the call
+budget, or the provider still returns the old basis, the symbol gets
+`warnings[symbol] = "split_refresh_pending"` (run status `DEGRADED`, never
+`failed`) and the next run retries. `data update-prices --full-refresh`
+re-fetches each selected symbol from its earliest stored session and writes
+only changed bars. Use it with an explicit `--symbols` list: refetching every stored
+symbol at once is bounded by the daily call budget and can fail partway.
+
 ## Failure behavior
 
 - Provider calls use configured batches, bounded workers, a sliding one-minute

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -19,6 +20,7 @@ class Settings(BaseSettings):
         env_file=PROJECT_ROOT / ".env",
         env_prefix="QUANT_",
         extra="ignore",
+        env_ignore_empty=True,
     )
 
     app_env: Literal["development", "test", "production"] = "development"
@@ -30,6 +32,8 @@ class Settings(BaseSettings):
     telegram_chat_id: str | None = None
     alpaca_api_key: SecretStr | None = None
     alpaca_secret_key: SecretStr | None = None
+    portfolio_cash: float | None = None
+    portfolio_cash_as_of: date | None = None
 
     @property
     def telegram_configured(self) -> bool:

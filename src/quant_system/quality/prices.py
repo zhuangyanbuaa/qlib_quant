@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 import numpy as np
@@ -97,3 +97,49 @@ def require_critical_prices(
     if reasons:
         raise PriceDataBlocked(report)
     return report
+
+
+def split_basis_mismatches(
+    latest: pd.DataFrame,
+    lookback_sessions: int = 30,
+    *,
+    as_of: date | None = None,
+    clock: NyseSessionClock | None = None,
+) -> dict[str, date]:
+    """Find recent splits whose earlier history is still on the pre-split price basis.
+
+    `latest` holds the newest version of each (symbol, session). Windows are counted in NYSE
+    sessions anchored on `as_of` (default: newest session in `latest`). A split bar s (factor
+    k != 1) within the last `lookback_sessions` sessions before `as_of` is a mismatch when any
+    adjacent close pair inside [s - lookback_sessions, s] has prev/close within 20% of k:
+    overlap refreshes can move the old/new basis seam before s.
+    shortcut: a real one-day move near k within 30 sessions of a split is a false positive,
+    it disappears when the window expires.
+    """
+    if latest.empty:
+        return {}
+    clock = clock or NyseSessionClock()
+    frame = latest.assign(_session=pd.to_datetime(latest["session_date_ny"]).dt.date)
+    frame = frame.sort_values(["symbol", "_session"])
+    as_of = as_of or frame["_session"].max()
+    start = as_of - timedelta(days=3 * lookback_sessions + 30)
+    sessions = [t.date() for t in clock.calendar.sessions_in_range(start, as_of)]
+    position = {session: index for index, session in enumerate(sessions)}
+    earliest_split = sessions[max(0, len(sessions) - 1 - lookback_sessions)]
+    hits: dict[str, date] = {}
+    for symbol, rows in frame.groupby("symbol"):
+        rows = rows.reset_index(drop=True)
+        ratio = rows["close"].shift(1) / rows["close"]
+        for index in rows.index[
+            (rows["split_factor"] != 1.0) & (rows["_session"] >= earliest_split)
+        ]:
+            split_session = rows.at[index, "_session"]
+            if split_session not in position:
+                continue
+            window_start = sessions[max(0, position[split_session] - lookback_sessions)]
+            # A pair belongs to the window when both of its bars do; row 0 has no previous bar.
+            in_window = (rows["_session"] > window_start) & (rows["_session"] <= split_session)
+            k = float(rows.at[index, "split_factor"])
+            if (((ratio - k).abs() <= 0.2 * k) & in_window & (rows.index > 0)).any():
+                hits[str(symbol)] = split_session
+    return hits
