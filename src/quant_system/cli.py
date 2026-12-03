@@ -52,16 +52,22 @@ from quant_system.domain.companies import ReviewedCompanyMapping
 from quant_system.domain.securities import SecurityLifecycleEvent
 from quant_system.features.levels import load_levels_config
 from quant_system.ingestion.budgets import SQLiteDailyCallBudget
+from quant_system.ingestion.cik_map import fetch_cik_map
 from quant_system.ingestion.config import (
     load_news_source_settings,
     load_price_source_settings,
 )
-from quant_system.ingestion.factory import build_news_service
+from quant_system.ingestion.factory import (
+    build_guard,
+    build_news_service,
+    build_sec_backfill_service,
+)
 from quant_system.ingestion.prices import PriceUpdateService
 from quant_system.ingestion.reliability import (
     ProviderGuard,
     SlidingWindowRateLimiter,
 )
+from quant_system.ingestion.sec import SecCompanyEventAdapter
 from quant_system.ingestion.snapshots import SnapshotBlocked, create_price_snapshot
 from quant_system.ingestion.source_health import check_sources
 from quant_system.ingestion.yahoo import YahooFinancePriceAdapter
@@ -86,6 +92,7 @@ from quant_system.sentiment.coverage import load_coverage
 from quant_system.sentiment.risk import assess_news_risk
 from quant_system.settings import PROJECT_ROOT, get_settings
 from quant_system.storage.duckdb import DuckDBAnalytics
+from quant_system.storage.events import cik_map, load_earnings_events
 from quant_system.storage.parquet import ParquetRepository
 from quant_system.storage.sqlite import OperationsRegistry
 from quant_system.strategy.config import load_buy_the_dip_config, load_trend_pullback_config
@@ -785,6 +792,124 @@ def update_news(
             json.dumps({"status": "BLOCKED", "blocked_reasons": ["pipeline_already_running"]})
         )
         raise typer.Exit(2) from None
+
+
+@data_app.command("sec-cik-map")
+def sec_cik_map(
+    config_path: Annotated[
+        Path, typer.Option("--config", exists=True, dir_okay=False)
+    ] = PROJECT_ROOT / "configs/sources/news.yaml",
+) -> None:
+    """Download SEC company_tickers.json once (guarded) into raw/reference_cik."""
+    settings = get_settings()
+    config = load_news_source_settings(config_path)
+    if not settings.sec_contact_configured:
+        raise typer.BadParameter("set QUANT_SEC_USER_AGENT to a real contact before SEC downloads")
+    repository = ParquetRepository(settings.resolved_data_dir)
+    with pipeline_lock(settings.resolved_data_dir):
+        sec = SecCompanyEventAdapter(
+            cik_by_symbol={},
+            user_agent=settings.sec_user_agent,
+            timeout_seconds=config.sec.timeout_seconds,
+            forms=(),
+        )
+        rows = fetch_cik_map(
+            guard=build_guard(settings, sec, config.sec),
+            user_agent=settings.sec_user_agent,
+            timeout_seconds=config.sec.timeout_seconds,
+            repository=repository,
+        )
+    core = load_backtest_core_config(sector_map=load_sector_signal_map())
+    mapping = cik_map(repository)
+    unmapped = [m.symbol for m in core.symbols if m.symbol not in mapping]
+    typer.echo(json.dumps({"rows_written": rows, "unmapped_core_symbols": unmapped}, indent=2))
+
+
+@data_app.command("sec-earnings-backfill")
+def sec_earnings_backfill(
+    start: Annotated[str, typer.Option("--start")] = "2010-01-01",
+    symbols: Annotated[
+        str | None, typer.Option("--symbols", help="Defaults to all backtest_core stocks.")
+    ] = None,
+    skip_done: Annotated[
+        bool, typer.Option("--skip-done/--no-skip-done", help="Skip symbols already backfilled.")
+    ] = True,
+    config_path: Annotated[
+        Path, typer.Option("--config", exists=True, dir_okay=False)
+    ] = PROJECT_ROOT / "configs/sources/news.yaml",
+) -> None:
+    """Backfill 8-K filings (incl. older pages) for core stocks; stops when the budget is gone."""
+    settings = get_settings()
+    if not settings.sec_contact_configured:
+        typer.echo("set QUANT_SEC_USER_AGENT in .env to a real contact first", err=True)
+        raise typer.Exit(2)
+    config = load_news_source_settings(config_path)
+    repository = ParquetRepository(settings.resolved_data_dir)
+    start_day = date.fromisoformat(start)
+    start_utc = datetime.combine(start_day, datetime.min.time(), tzinfo=UTC)
+    core = load_backtest_core_config(sector_map=load_sector_signal_map())
+    requested = _parse_symbols(symbols) if symbols else tuple(m.symbol for m in core.symbols)
+    mapping = cik_map(repository)
+    unmapped = [s for s in requested if s not in mapping]
+    done = set()
+    if skip_done:  # only records written by a history backfill certify completed history
+        done = {
+            row["symbol"]
+            for row in repository.read_news_coverage().to_pylist()
+            if row["channel"] == "sec"
+            and "history_backfill" in (row["quality_flags"] or [])
+            and row["result"] in {"SUCCESS", "EMPTY"}
+            and row["window_start_utc"] <= start_utc
+        }
+    todo = [s for s in requested if s in mapping and s not in done]
+    # Keep 20% of the SEC daily budget for the daily flow.
+    cap = int(config.sec.daily_call_budget * 0.8)
+    service = build_sec_backfill_service(settings, config, repository, mapping, call_cap=cap)
+    budget = service.event_guard.budget
+    typer.echo(
+        json.dumps(
+            {
+                "unmapped": unmapped,
+                "symbols_todo": len(todo),
+                "min_requests": len(todo),
+                "note": "plus one request per older page (unknown until each recent page is read)",
+                "daily_call_budget": config.sec.daily_call_budget,
+                "backfill_call_cap": cap,
+                "used_today": budget.used,
+            }
+        )
+    )
+    finished, stopped = [], None
+    with pipeline_lock(settings.resolved_data_dir):
+        for symbol in todo:
+            if budget.used >= cap:
+                stopped = "backfill_call_cap_reached"
+                break
+            report, _ = service.run((symbol,), start_utc=start_utc, end_utc=datetime.now(UTC),
+                                    include_history=True)
+            if report.coverage_results.get(f"sec:{symbol}") not in {"SUCCESS", "EMPTY"}:
+                stopped = report.failed_sources or report.warnings
+                break
+            finished.append(symbol)
+    # A first 8-K Item 2.02 long after the start often means a CIK change (e.g. GOOGL, AVGO).
+    late_first = {}
+    for symbol in finished:
+        events = load_earnings_events(repository, symbol)
+        first = min((e.reaction_day for e in events), default=None)
+        if first is None or (first - start_day).days > 120:
+            late_first[symbol] = first.isoformat() if first else None
+    typer.echo(
+        json.dumps(
+            {
+                "finished": finished,
+                "remaining": todo[len(finished):],
+                "stopped_reason": stopped,
+                "requests_used_today": budget.used,
+                "late_first_earnings_check_cik_change": late_first,
+            },
+            indent=2,
+        )
+    )
 
 
 @data_app.command("check-sources")

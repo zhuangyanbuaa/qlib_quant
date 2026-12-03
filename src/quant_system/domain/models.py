@@ -159,3 +159,11 @@ class CompanyEvent(IngestionMetadata):
         if self.available_at_utc < self.accepted_at_utc:
             raise ValueError("event cannot be available before SEC acceptance")
         return self
+
+
+class ReferenceCik(IngestionMetadata):
+    """One ticker-to-CIK row from the SEC company_tickers.json snapshot."""
+
+    symbol: Symbol
+    cik: NonEmptyString
+    company_name: str

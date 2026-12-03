@@ -106,6 +106,21 @@ accession number, and form type. SEC events become visible at
 `accepted_at_utc`; Alpha Vantage news becomes visible at provider
 `published_at_utc`.
 
+Raw SEC ticker-to-CIK reference rows live under `data/raw/reference_cik/` (append-only,
+one snapshot per `data sec-cik-map` run). Every row carries the quality flag
+`current_snapshot`: `company_tickers.json` is today's ticker list, so it only guarantees
+that the CIK is currently valid, not that the ticker pointed at it historically (renamed or
+re-used tickers, CIK changes such as GOOGL or AVGO). A snapshot with a duplicate ticker is
+rejected at write time; readers pick the row with the greatest `(available_at_utc, cik)`.
+
+`event_type = EARNINGS` is assigned only to 8-K filings whose items include 2.02
+(Results of Operations); such rows carry the quality flag `sec_item_2.02`. Other filings stay
+`SEC_FILING`. The reaction session of an EARNINGS event is the NYSE session of acceptance
+if it was accepted before that session's actual close (13:00 on early-close days), otherwise
+the next session. Several 2.02 filings of one symbol within 20 sessions count as one report
+(the first). The earnings blackout returns structured `EarningsStatus` with an `executable`
+flag; only CLEAR and ETF_EXEMPT are executable, UNKNOWN is tagged `needs_earnings_date`.
+
 Historical risk queries must use `available_at_utc <= cutoff_utc`. High-severity
 events may veto a candidate only when the emitted signal can link back to the
 raw article URL or SEC filing URL.

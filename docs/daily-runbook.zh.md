@@ -373,6 +373,23 @@ uv run quant data update-news \
 
 如果当天不抓新闻，就用 `--no-news-risk` 跑 daily workbench。
 
+### 2b. 一次性：SEC CIK 映射与财报历史回填
+
+这两个命令会联网访问 SEC，需要在 `.env` 中设置 `QUANT_SEC_USER_AGENT`（含真实联系邮箱，
+例如 `QUANT_SEC_USER_AGENT="qlib_quant yourname@yourdomain.com"`），否则命令会提示并以码 2 退出。
+
+```bash
+uv run quant data sec-cik-map
+uv run quant data sec-earnings-backfill --start 2010-01-01
+```
+
+- `sec-cik-map`：下载一次 `company_tickers.json` 写入 `raw/reference_cik`，并列出没有映射的
+  core 标的。该文件只保证 CIK 当前有效，不保证历史上该 ticker 对应同一家公司。
+- `sec-earnings-backfill`：按标的回填 8-K（含较旧的分页），只写 sec 渠道覆盖记录
+  （`history_backfill`、`forms_8k_only`）。每天最多用掉 SEC `daily_call_budget` 的 80%，其余
+  留给每日流程；预算用完或失败即停止，下次重跑会跳过已完成的标的（`--no-skip-done` 可强制重跑）。
+  结束时会列出「首个财报日晚于起点 120 天」的标的，提示可能存在 CIK 变更（如 GOOGL、AVGO）。
+
 ### 3. 生成每日 workbench
 
 没有更新新闻时的保守默认命令：
