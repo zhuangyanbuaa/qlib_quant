@@ -9,6 +9,7 @@ from uuid import uuid4
 from quant_system.backtest.workflow import load_price_snapshot
 from quant_system.decision.digest import resolve_digest_universe
 from quant_system.decision.manual_research import load_manual_package
+from quant_system.decision.market_context import select_market_context
 from quant_system.decision.premarket import load_decision_universe
 from quant_system.decision.workbench import run_daily_workbench_workflow
 from quant_system.domain.clocks import NyseSessionClock
@@ -17,7 +18,6 @@ from quant_system.ingestion.factory import build_news_service, build_price_servi
 from quant_system.ingestion.market_context import (
     collect_market_context,
     load_market_context_settings,
-    select_market_context,
 )
 from quant_system.ingestion.source_health import check_sources
 from quant_system.models.activation import DailyRankingPolicy, resolve_daily_ranking

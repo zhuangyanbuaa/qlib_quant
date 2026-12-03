@@ -20,11 +20,11 @@ from quant_system.decision.digest import (
 from quant_system.decision.digest_reports import publish_digest
 from quant_system.decision.leverage import run_leverage_overlay_universe_workflow
 from quant_system.decision.manual_research import export_manual_research_package
+from quant_system.decision.market_context import select_market_context
 from quant_system.decision.positions import run_position_check_workflow
 from quant_system.decision.premarket import run_premarket_workflow
 from quant_system.decision.research import run_research_list_workflow
 from quant_system.domain.clocks import NyseSessionClock
-from quant_system.ingestion.market_context import select_market_context
 from quant_system.models.config import RankingBaselineSettings
 from quant_system.storage.parquet import ParquetRepository
 from quant_system.strategy.config import BuyTheDipConfig

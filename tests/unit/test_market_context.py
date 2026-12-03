@@ -6,14 +6,14 @@ from uuid import uuid4
 
 import pytest
 
+from quant_system.decision.market_context import select_market_context
+from quant_system.domain.market_context import MarketContextSettings
 from quant_system.ingestion.market_context import (
     CNN_SOURCE_VERSION,
-    MarketContextSettings,
     MarketContextUnavailable,
     collect_market_context,
     import_manual_cnn,
     parse_cnn,
-    select_market_context,
 )
 from quant_system.settings import Settings
 from quant_system.storage.parquet import ParquetRepository
