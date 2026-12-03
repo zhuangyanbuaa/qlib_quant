@@ -1,12 +1,38 @@
 """Traceable observations for market context; never a strategy permission."""
 
-from datetime import date
+from datetime import UTC, date
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import AwareDatetime, Field, HttpUrl, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    field_validator,
+    model_validator,
+)
 
 from quant_system.domain.models import IngestionMetadata
+
+VIX_VIEW_VERSION = "vix-context-v1"
+
+
+class MarketContextSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    provider: Literal["none", "cnn"] = "none"
+    calls_per_minute: int = Field(default=2, ge=1, le=10)
+    daily_call_budget: int = Field(default=4, ge=1, le=20)
+    timeout_seconds: float = Field(default=10, gt=0, le=30)
+    failure_backoff_seconds: int = Field(default=900, ge=60, le=86400)
+    stale_after_sessions: int = Field(default=0, ge=0, le=5)
+
+
+def _utc(value):
+    if value.utcoffset() is None:
+        raise ValueError("market context clock must be timezone-aware")
+    return value.astimezone(UTC)
 
 
 class MarketObservation(IngestionMetadata):
