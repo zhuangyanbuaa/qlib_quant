@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -22,7 +23,7 @@ class SecCompanyEventAdapter:
     """Fetch recent SEC filings from data.sec.gov submissions JSON."""
 
     name = "sec_submissions"
-    version = "data.sec.gov-submissions-v1"
+    version = "data.sec.gov-submissions-v2"
 
     def __init__(
         self,
@@ -52,6 +53,7 @@ class SecCompanyEventAdapter:
     ) -> ProviderCompanyEventResult:
         events: list[ProviderCompanyEvent] = []
         warnings: dict[str, str] = {}
+        older_pages: list[str] = []
         for symbol in tuple(dict.fromkeys(symbol.upper() for symbol in symbols)):
             cik = self.cik_by_symbol.get(symbol)
             if cik is None:
@@ -73,7 +75,46 @@ class SecCompanyEventAdapter:
                     end_utc=end_utc,
                 )
             )
-        return ProviderCompanyEventResult(events=tuple(events), warnings=warnings)
+            older_pages.extend(_older_pages(filings.get("files"), start_utc, end_utc))
+        return ProviderCompanyEventResult(
+            events=tuple(events), warnings=warnings, older_pages=tuple(older_pages)
+        )
+
+    def fetch_page(
+        self,
+        symbol: str,
+        page_name: str,
+        *,
+        start_utc: datetime,
+        end_utc: datetime,
+    ) -> ProviderCompanyEventResult:
+        """Fetch one older submissions page; the caller budgets each page as one request."""
+        if not _PAGE_NAME.fullmatch(page_name):
+            raise ProviderError(f"unexpected submissions page name: {page_name}")
+        cik = self.cik_by_symbol.get(symbol.upper())
+        if cik is None:
+            raise ProviderError(f"missing CIK for {symbol}")
+        payload = self._transport(
+            f"https://data.sec.gov/submissions/{page_name}",
+            {"User-Agent": self.user_agent},
+            self.timeout_seconds,
+        )
+        # Older pages carry the filing columns at the top level (no "filings" wrapper).
+        missing = [k for k in _REQUIRED_COLUMNS if not isinstance(payload.get(k), list)]
+        if missing:
+            raise ProviderError(f"submissions page {page_name} lacks columns: {missing}")
+        return ProviderCompanyEventResult(
+            events=tuple(
+                _parse_recent_filings(
+                    payload,
+                    symbol=symbol.upper(),
+                    cik=cik,
+                    forms=self.forms,
+                    start_utc=start_utc,
+                    end_utc=end_utc,
+                )
+            )
+        )
 
 
 def _parse_recent_filings(
@@ -90,6 +131,7 @@ def _parse_recent_filings(
     filing_dates = _as_list(recent.get("filingDate"))
     accepted_values = _as_list(recent.get("acceptanceDateTime"))
     primary_documents = _as_list(recent.get("primaryDocument"))
+    item_values = _as_list(recent.get("items"))
     row_count = min(
         len(form_values),
         len(accession_values),
@@ -121,12 +163,44 @@ def _parse_recent_filings(
                     accession_number=accession,
                     primary_document=primary_document,
                 ),
+                items=_parse_items(item_values[index] if index < len(item_values) else ""),
             )
         )
     return events
 
 
+_REQUIRED_COLUMNS = (
+    "form",
+    "accessionNumber",
+    "filingDate",
+    "acceptanceDateTime",
+    "primaryDocument",
+)
+_PAGE_NAME = re.compile(r"^CIK\d{10}-submissions-\d{3}\.json$")
+
+
+def _parse_items(value: object) -> tuple[str, ...]:
+    return tuple(item.strip() for item in str(value).split(",") if item.strip())
+
+
+def _older_pages(files: object, start_utc: datetime, end_utc: datetime) -> list[str]:
+    """Names of older pages whose filing-date range overlaps the window."""
+    pages = []
+    for entry in files if isinstance(files, list) else []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            continue
+        try:
+            first = _parse_filing_date(str(entry["filingFrom"]))
+            last = _parse_filing_date(str(entry["filingTo"])) + timedelta(days=1)
+        except (KeyError, ValueError):
+            first, last = start_utc, end_utc  # unknown range: fetch rather than miss history
+        if last > start_utc and first <= end_utc:
+            pages.append(entry["name"])
+    return pages
+
+
 def _parse_sec_datetime(value: str) -> datetime:
+    # SEC submissions JSON acceptanceDateTime is UTC ("...Z"), not Eastern time.
     normalized = value.rstrip("Z")
     for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S"):
         try:

@@ -6,7 +6,11 @@ from quant_system.ingestion.alpha_vantage import AlphaVantageNewsAdapter
 from quant_system.ingestion.budgets import SQLiteDailyCallBudget
 from quant_system.ingestion.news import NewsUpdateConfig, NewsUpdateService
 from quant_system.ingestion.prices import PriceUpdateService
-from quant_system.ingestion.reliability import ProviderGuard, SlidingWindowRateLimiter
+from quant_system.ingestion.reliability import (
+    ProviderGuard,
+    RequestBudgetExceeded,
+    SlidingWindowRateLimiter,
+)
 from quant_system.ingestion.sec import SecCompanyEventAdapter
 from quant_system.ingestion.source_health import effective_companies
 from quant_system.ingestion.yahoo import YahooFinancePriceAdapter
@@ -77,6 +81,39 @@ def build_news_service(settings, config, repository):
         event_provider=sec,
         event_guard=build_guard(settings, sec, config.sec) if sec else None,
     )
+
+
+class _CappedBudget:
+    """Refuse calls once the shared daily budget reaches ``cap`` (reserve for the daily flow)."""
+
+    def __init__(self, inner, cap: int) -> None:
+        self.inner, self.cap = inner, cap
+
+    @property
+    def used(self) -> int:
+        return self.inner.used
+
+    def consume(self) -> None:
+        if self.inner.used >= self.cap:
+            raise RequestBudgetExceeded(f"backfill call cap reached ({self.cap})")
+        self.inner.consume()
+
+
+def build_sec_backfill_service(settings, config, repository, cik_by_symbol, call_cap=None):
+    """News service restricted to a guarded 8-K-only SEC adapter built from a CIK map."""
+    service = build_news_service(settings, config, repository)
+    sec = SecCompanyEventAdapter(
+        cik_by_symbol=cik_by_symbol,
+        user_agent=settings.sec_user_agent,
+        timeout_seconds=config.sec.timeout_seconds,
+        forms=("8-K",),
+    )
+    service.news_provider = service.news_guard = None
+    service.event_provider = sec
+    service.event_guard = build_guard(settings, sec, config.sec)
+    if call_cap is not None:
+        service.event_guard.budget = _CappedBudget(service.event_guard.budget, call_cap)
+    return service
 
 
 def build_price_service(settings, config, repository):

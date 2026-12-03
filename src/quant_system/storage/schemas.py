@@ -175,3 +175,13 @@ COMPANY_EVENT_SCHEMA = pa.schema(
     ],
     metadata={b"schema_name": b"company_events", b"schema_version": SCHEMA_VERSION.encode()},
 )
+
+REFERENCE_CIK_SCHEMA = pa.schema(
+    [
+        pa.field("symbol", pa.string(), nullable=False),
+        pa.field("cik", pa.string(), nullable=False),
+        pa.field("company_name", pa.string(), nullable=False),
+        *INGESTION_FIELDS,
+    ],
+    metadata={b"schema_name": b"reference_cik", b"schema_version": SCHEMA_VERSION.encode()},
+)

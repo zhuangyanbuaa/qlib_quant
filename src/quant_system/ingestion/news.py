@@ -16,6 +16,7 @@ from quant_system.domain.models import CompanyEvent, NewsArticle
 from quant_system.ingestion.base import (
     CompanyEventProvider,
     NewsProvider,
+    ProviderCompanyEventResult,
     ProviderError,
     ProviderNewsArticle,
     ProviderUnavailableError,
@@ -102,6 +103,7 @@ class NewsUpdateService:
         end_utc: datetime,
         run_id: UUID | None = None,
         dry_run: bool = False,
+        include_history: bool = False,
     ) -> tuple[NewsUpdateReport, Path]:
         """Execute one bounded news/event update."""
         if start_utc.utcoffset() is None or end_utc.utcoffset() is None:
@@ -207,7 +209,20 @@ class NewsUpdateService:
                             end_utc=end_utc,
                         )
                     )
-                    raw_events.extend(result.events)
+                    symbol_events = list(result.events)
+                    if include_history:  # one guarded request per older page
+                        for page in result.older_pages:
+                            page_result = self.event_guard.call(
+                                lambda symbol=symbol, page=page: self.event_provider.fetch_page(
+                                    symbol, page, start_utc=start_utc, end_utc=end_utc
+                                )
+                            )
+                            symbol_events.extend(page_result.events)
+                    # A symbol is only persisted when every requested page succeeded.
+                    raw_events.extend(symbol_events)
+                    result = ProviderCompanyEventResult(
+                        events=tuple(symbol_events), warnings=result.warnings
+                    )
                     warning = result.warnings.get(symbol)
                     coverage_results[(symbol, "sec")] = (
                         "UNAVAILABLE"
@@ -260,7 +275,11 @@ class NewsUpdateService:
                 filed_at_utc=event.filed_at_utc,
                 accepted_at_utc=event.accepted_at_utc,
                 filing_url=event.filing_url,
-                event_type=NewsEventType.SEC_FILING,
+                event_type=(
+                    NewsEventType.EARNINGS
+                    if event.form_type == "8-K" and "2.02" in event.items
+                    else NewsEventType.SEC_FILING
+                ),
                 severity=classify_sec_form_severity(event.form_type),
                 source=self.event_provider.name if self.event_provider else "sec_submissions",
                 source_version=self.event_provider.version if self.event_provider else "unknown",
@@ -268,7 +287,9 @@ class NewsUpdateService:
                 available_at_utc=event.accepted_at_utc,
                 ingestion_run_id=run_id,
                 is_stale=False,
-                quality_flags=(),
+                quality_flags=("sec_item_2.02",)
+                if event.form_type == "8-K" and "2.02" in event.items
+                else (),
             )
             for event in raw_events
         ]
@@ -276,6 +297,8 @@ class NewsUpdateService:
         completed_at = datetime.now(UTC)
         coverage_records = []
         for (symbol, channel), (result, count, reason) in coverage_results.items():
+            if include_history and channel == "news":
+                continue  # a SEC history backfill says nothing about news coverage
             provider = self.news_provider if channel == "news" else self.event_provider
             coverage_records.append(
                 NewsCoverageObservation(
@@ -295,7 +318,8 @@ class NewsUpdateService:
                     available_at_utc=completed_at,
                     ingestion_run_id=run_id,
                     is_stale=False,
-                    quality_flags=("bounded_query_observation",),
+                    quality_flags=("bounded_query_observation",)
+                    + (("history_backfill", "forms_8k_only") if include_history else ()),
                 )
             )
         written_files = []
