@@ -37,7 +37,7 @@ class YahooFinancePriceAdapter:
 
     @property
     def version(self) -> str:
-        return f"yfinance-{version('yfinance')}/adapter-4"
+        return f"yfinance-{version('yfinance')}/adapter-5"
 
     def fetch_daily(
         self,

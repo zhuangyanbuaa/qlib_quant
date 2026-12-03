@@ -1,0 +1,325 @@
+version: '2026-12-04'
+universe_type: RESEARCH_BACKTEST_BASKET
+description: >-
+  Research backtest basket, not a trading universe. Basket A is today's leaders chosen in
+  2026 with hindsight (survivorship bias). Basket B is the 2010 leaders, including later
+  laggards, as a hedge against that bias. A main conclusion must hold on A and B together.
+  Corporate-action dates are unverified candidates (verified: false); Task 1.2 must verify them against data.
+symbols:
+- symbol: NVDA
+  sector: semiconductors
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: AVGO
+  sector: semiconductors
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: AMD
+  sector: semiconductors
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: MU
+  sector: semiconductors
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: INTC
+  sector: semiconductors
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: QCOM
+  sector: semiconductors
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: TXN
+  sector: semiconductors
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: MSFT
+  sector: technology
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: AAPL
+  sector: technology
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: ORCL
+  sector: technology
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: IBM
+  sector: technology
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions:
+  - date: '2021-11-04'
+    type: spinoff
+    verified: false
+    note: 'Kyndryl; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+- symbol: CSCO
+  sector: technology
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: HPQ
+  sector: technology
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions:
+  - date: '2015-11-02'
+    type: spinoff
+    verified: false
+    note: 'HPE; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+  - date: '2017-09-01'
+    type: merger_spinoff
+    verified: false
+    note: 'software business spin-off and merger with Micro Focus; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+- symbol: GOOGL
+  sector: communication
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: META
+  sector: communication
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: T
+  sector: communication
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions:
+  - date: '2022-04-08'
+    type: spinoff
+    verified: false
+    note: 'WarnerMedia; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+- symbol: VZ
+  sector: communication
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: AMZN
+  sector: consumer_discretionary
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: TSLA
+  sector: consumer_discretionary
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: HD
+  sector: consumer_discretionary
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: MCD
+  sector: consumer_discretionary
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: F
+  sector: consumer_discretionary
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: WMT
+  sector: consumer_staples
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: COST
+  sector: consumer_staples
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: PG
+  sector: consumer_staples
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: KO
+  sector: consumer_staples
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: PM
+  sector: consumer_staples
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: LLY
+  sector: health_care
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions:
+  - date: '2018-03-09'
+    type: spinoff
+    verified: false
+    note: 'Elanco; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+- symbol: UNH
+  sector: health_care
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: JNJ
+  sector: health_care
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions:
+  - date: '2023-08-23'
+    type: spinoff
+    verified: false
+    note: 'Kenvue; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+- symbol: PFE
+  sector: health_care
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions:
+  - date: '2013-06-24'
+    type: spinoff
+    verified: false
+    note: 'Zoetis; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+  - date: '2020-11-16'
+    type: spinoff
+    verified: false
+    note: 'Viatris; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+- symbol: MRK
+  sector: health_care
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions:
+  - date: '2021-06-03'
+    type: spinoff
+    verified: false
+    note: 'Organon; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+- symbol: JPM
+  sector: financials
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: BRK-B
+  sector: financials
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: V
+  sector: financials
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: BAC
+  sector: financials
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: C
+  sector: financials
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: WFC
+  sector: financials
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: CAT
+  sector: industrials
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: UNP
+  sector: industrials
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: MMM
+  sector: industrials
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions:
+  - date: '2024-04-01'
+    type: spinoff
+    verified: false
+    note: 'Solventum; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+- symbol: BA
+  sector: industrials
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: XOM
+  sector: energy
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: CVX
+  sector: energy
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: SLB
+  sector: energy
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: COP
+  sector: energy
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions:
+  - date: '2012-05-01'
+    type: spinoff
+    verified: false
+    note: 'PSX; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+- symbol: NEE
+  sector: utilities
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: DUK
+  sector: utilities
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: SO
+  sector: utilities
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: APD
+  sector: materials
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions:
+  - date: '2016-10-03'
+    type: spinoff
+    verified: false
+    note: 'Versum; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+- symbol: NEM
+  sector: materials
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions: []
+- symbol: PLD
+  sector: real_estate
+  basket: A
+  selection_note: current leader (2026 hindsight)
+  corporate_actions: []
+- symbol: SPG
+  sector: real_estate
+  basket: B
+  selection_note: 2010 leader; verify against end-2010 market cap
+  corporate_actions:
+  - date: '2014-05-28'
+    type: spinoff
+    verified: false
+    note: 'Washington Prime; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'

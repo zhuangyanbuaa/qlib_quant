@@ -350,7 +350,52 @@ def test_update_prices_full_refresh_flag_reaches_service(tmp_path, monkeypatch):
     get_settings.cache_clear()
     try:
         runner.invoke(app, ["data", "update-prices", "--symbols", "AAPL", "--full-refresh"])
-        assert seen == {"full_refresh": True}
+        assert seen == {"full_refresh": True, "backfill_start": None}
+    finally:
+        get_settings.cache_clear()
+
+
+def _run_backfill(tmp_path, monkeypatch, date_arg):
+    seen = {}
+
+    class Service:
+        def __init__(self, **kwargs):
+            pass
+
+        def run(self, symbols, **kwargs):
+            seen.update(kwargs)
+            raise RuntimeError("stop")
+
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr("quant_system.cli.PriceUpdateService", Service)
+    get_settings.cache_clear()
+    try:
+        args = ["data", "update-prices", "--symbols", "AAPL", "--backfill-start", date_arg]
+        return seen, runner.invoke(app, args)
+    finally:
+        get_settings.cache_clear()
+
+
+def test_update_prices_backfill_start_reaches_service(tmp_path, monkeypatch):
+    from datetime import date
+
+    seen, _ = _run_backfill(tmp_path, monkeypatch, "2009-01-02")
+    assert seen == {"full_refresh": False, "backfill_start": date(2009, 1, 2)}
+
+
+def test_update_prices_backfill_start_after_expected_session_errors(tmp_path, monkeypatch):
+    seen, result = _run_backfill(tmp_path, monkeypatch, "2099-01-04")
+    assert result.exit_code != 0 and not seen
+    assert "later than the expected latest session" in result.output
+
+
+def test_update_prices_backfill_requires_symbols(tmp_path, monkeypatch):
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+    try:
+        result = runner.invoke(app, ["data", "update-prices", "--backfill-start", "2009-01-01"])
+        assert result.exit_code != 0
+        assert "requires --symbols" in result.output
     finally:
         get_settings.cache_clear()
 

@@ -1,0 +1,34 @@
+version: '2026-12-04'
+default: QQQ
+sector_signal_etf:
+  semiconductors: SOXX
+  technology: XLK
+  communication: VOX
+  consumer_discretionary: XLY
+  consumer_staples: XLP
+  health_care: XLV
+  financials: XLF
+  industrials: XLI
+  energy: XLE
+  utilities: XLU
+  materials: XLB
+  real_estate: VNQ
+# Resolution order at scan time: backtest_core member sector > symbol_sector > theme_sector > default.
+# Mixed themes (ai_platform_software, memory_storage, data_center_compute) are intentionally not in
+# theme_sector: one theme spans several sectors, so they go through symbol_sector or the default.
+# Themes seen in configs/universe/*.yaml; ambiguous or review-only themes are omitted and fall back to default.
+theme_sector:
+  semiconductor_supply_chain: semiconductors
+  power_analog_semiconductors: semiconductors
+  ai_chips: semiconductors
+  edge_connectivity_semiconductors: semiconductors
+  networking_optical: technology
+  internet_software_platforms: technology
+  defensive_financials: financials
+  high_beta_fintech: financials
+  defensive_healthcare: health_care
+  defensive_staples: consumer_staples
+  defensive_utilities: utilities
+  uranium_nuclear_power: energy
+# Per-symbol overrides for members of mixed themes; sector must exist in sector_signal_etf.
+symbol_sector: {}

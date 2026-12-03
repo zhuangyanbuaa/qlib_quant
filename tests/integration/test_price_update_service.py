@@ -546,3 +546,131 @@ def test_full_refresh_flag_refetches_from_earliest_session(tmp_path) -> None:
     )
     assert provider.calls == [(("AAPL",), date(2026, 6, 29), date(2026, 6, 30))]
     assert report.rows_written == 0
+
+
+def backfill_provider():
+    return FakeProvider(
+        ProviderBatchResult(
+            bars=(
+                provider_bar("AAPL", date(2026, 6, 24), 99.0),
+                provider_bar("AAPL", date(2026, 6, 25), 100.0),
+                provider_bar("AAPL", date(2026, 6, 29), 101.0),
+            )
+        )
+    )
+
+
+def test_backfill_writes_only_older_bars_and_flags_them(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    seed_price(repository, "AAPL", date(2026, 6, 29))  # up to date, yet backfill still fetches
+    provider = backfill_provider()
+    report, _ = service(tmp_path, repository, provider, core_symbols=("AAPL",)).run(
+        ("AAPL",), now_utc=NOW, backfill_start=date(2026, 6, 24)
+    )
+    assert {c[0]: c[1] for c in provider.calls}[("AAPL",)] == date(2026, 6, 24)
+    assert report.rows_written == 2  # the identical 06-29 overlap bar is not rewritten
+    rows = latest_rows(tmp_path, repository, "AAPL")
+    assert [r[0] for r in rows] == [date(2026, 6, 24), date(2026, 6, 25), date(2026, 6, 29)]
+    flags = [list(r[3] or []) for r in rows]
+    assert flags == [["historical_backfill"], ["historical_backfill"], []]
+
+
+def test_backfill_start_later_than_stored_uses_stored_earliest(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    seed_price(repository, "AAPL", date(2026, 6, 25))
+    provider = backfill_provider()
+    service(tmp_path, repository, provider, core_symbols=("SPY",)).run(
+        ("AAPL",), now_utc=NOW, backfill_start=date(2026, 6, 29)
+    )
+    assert {c[0]: c[1] for c in provider.calls}[("AAPL",)] == date(2026, 6, 25)
+
+
+def test_backfill_leaves_core_symbols_on_normal_start(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    provider = backfill_provider()
+    service(tmp_path, repository, provider, core_symbols=("SPY",)).run(
+        ("AAPL",), now_utc=NOW, backfill_start=date(2026, 6, 24)
+    )
+    starts = {call[0]: call[1] for call in provider.calls}
+    assert starts[("AAPL",)] == date(2026, 6, 24)
+    assert starts[("SPY",)] == date(2026, 1, 1)  # bootstrap_start, untouched
+
+
+def test_no_backfill_flag_keeps_normal_flags_and_start(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    seed_price(repository, "AAPL", date(2026, 6, 26))
+    provider = backfill_provider()
+    service(tmp_path, repository, provider, core_symbols=("AAPL",)).run(("AAPL",), now_utc=NOW)
+    assert provider.calls == [(("AAPL",), date(2026, 6, 25), date(2026, 6, 30))]
+    rows = latest_rows(tmp_path, repository, "AAPL")
+    assert all("historical_backfill" not in (r[3] or []) for r in rows)
+
+
+def test_split_refetch_honours_backfill_start(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    seed_unadjusted_split(repository)
+    old_basis = tuple(split_bar("SOXX", s, 1 / 3) for s in SESSIONS[:2])  # mismatch persists
+    provider = FakeProvider(ProviderBatchResult(bars=(*old_basis, *adjusted_full_history()[2:])))
+    service(tmp_path, repository, provider, core_symbols=("SPY",)).run(
+        ("SOXX",), now_utc=NOW, backfill_start=date(2026, 6, 22)
+    )
+    soxx_starts = [c[1] for c in provider.calls if c[0] == ("SOXX",)]
+    assert soxx_starts == [date(2026, 6, 22), date(2026, 6, 22)]  # main fetch and split refetch
+
+
+def test_backfill_overlap_revision_is_not_flagged_as_backfill(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    seed_price(repository, "AAPL", date(2026, 6, 26))
+    provider = FakeProvider(
+        ProviderBatchResult(
+            bars=(
+                provider_bar("AAPL", date(2026, 6, 25), 100.0),
+                provider_bar("AAPL", date(2026, 6, 26), 120.0),  # >2% off the stored 101
+            )
+        )
+    )
+    service(tmp_path, repository, provider, core_symbols=("AAPL",)).run(
+        ("AAPL",), now_utc=NOW, backfill_start=date(2026, 6, 25)
+    )
+    rows = {r[0]: list(r[3] or []) for r in latest_rows(tmp_path, repository, "AAPL")}
+    assert rows[date(2026, 6, 25)] == ["historical_backfill"]
+    assert rows[date(2026, 6, 26)] == ["provider_revision"]
+
+
+def test_backfill_without_stored_bars_flags_every_new_bar(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    provider = backfill_provider()
+    service(tmp_path, repository, provider, core_symbols=("SPY",)).run(
+        ("AAPL",), now_utc=NOW, backfill_start=date(2026, 6, 24)
+    )
+    rows = latest_rows(tmp_path, repository, "AAPL")
+    assert len(rows) == 3
+    assert all(list(r[3] or []) == ["historical_backfill"] for r in rows)
+
+
+def test_backfill_core_symbol_with_stored_bars_uses_overlap_start(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    seed_price(repository, "SPY", date(2026, 6, 26))
+    provider = backfill_provider()
+    service(tmp_path, repository, provider, core_symbols=("SPY",)).run(
+        ("AAPL",), now_utc=NOW, backfill_start=date(2026, 6, 24)
+    )
+    starts = {call[0]: call[1] for call in provider.calls}
+    assert starts[("SPY",)] == date(2026, 6, 25)
+    assert starts[("AAPL",)] == date(2026, 6, 24)
+
+
+def test_backfill_flag_and_adapter_5_source_version_together(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    provider = backfill_provider()
+    provider.version = "yfinance-fixture/adapter-5"
+    service(tmp_path, repository, provider, core_symbols=("SPY",)).run(
+        ("AAPL",), now_utc=NOW, backfill_start=date(2026, 6, 24)
+    )
+    with DuckDBAnalytics(tmp_path / "db" / "analytics.duckdb", repository.daily_prices_root) as a:
+        a.refresh_views()
+        rows = a.connection.execute(
+            "SELECT source_version, quality_flags FROM daily_prices WHERE symbol='AAPL'"
+        ).fetchall()
+    assert rows and all(v.endswith("/adapter-5") for v, _ in rows)
+    assert all("historical_backfill" in flags for _, flags in rows)

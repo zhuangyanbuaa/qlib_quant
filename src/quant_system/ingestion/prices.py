@@ -80,6 +80,7 @@ class PriceUpdateService:
         now_utc: datetime | None = None,
         run_id: UUID | None = None,
         full_refresh: bool = False,
+        backfill_start: date | None = None,
     ) -> tuple[PriceUpdateReport, Path]:
         """Execute one bounded update and return its persisted quality report."""
         started_at = self._normalize_now(now_utc)
@@ -139,12 +140,34 @@ class PriceUpdateService:
             for symbol in requested
             if latest_before.get(symbol, date.min) >= expected_session and symbol not in inactive
         )
+        # Backfill applies only to caller-listed symbols; core symbols are added as usual.
+        backfill = (
+            {mappings.get(s.upper(), s.upper()) for s in symbols} - set(inactive)
+            if backfill_start
+            else set()
+        )
+
+        def start_dates(names: tuple[str, ...], everyone: bool = True) -> dict[str, date]:
+            earliest = self._earliest_sessions(names)
+            return {
+                **(earliest if everyone else {}),
+                **{
+                    s: min(earliest.get(s, backfill_start), backfill_start)
+                    for s in names
+                    if s in backfill
+                },
+            }
+
         lagging = tuple(
             symbol
             for symbol in requested
-            if symbol not in inactive and (full_refresh or symbol not in up_to_date)
+            if symbol not in inactive
+            and (full_refresh or symbol in backfill or symbol not in up_to_date)
         )
-        starts = self._earliest_sessions(lagging) if full_refresh else None
+        starts = start_dates(lagging, everyone=full_refresh) if full_refresh or backfill else None
+        # No stored bars -> date.max, so every new bar of that symbol counts as backfill.
+        stored = self._earliest_sessions(tuple(backfill)) if backfill else {}
+        stored_earliest = {s: stored.get(s, date.max) for s in backfill}
         batches = self._build_batches(lagging, latest_before, starts)
         logger.info(
             "price_update_batches_planned",
@@ -178,6 +201,7 @@ class PriceUpdateService:
                 run_id=run_id,
                 warnings=warnings,
                 rejected=rejected_lifecycle_rows,
+                stored_earliest=stored_earliest,
             )
             records = self._apply_write_rules(records, started_at)
             if records:
@@ -191,7 +215,7 @@ class PriceUpdateService:
 
         pending = self._split_mismatches(requested, expected_session)
         if pending:
-            starts = self._earliest_sessions(tuple(pending))
+            starts = start_dates(tuple(pending))
             refresh_results, _failed = self._fetch_batches(
                 self._build_batches(tuple(sorted(pending)), {}, starts), expected_session
             )
@@ -345,7 +369,10 @@ class PriceUpdateService:
                 record.model_copy(
                     update={
                         "available_at_utc": started_at,
-                        "quality_flags": (*record.quality_flags, "provider_revision"),
+                        "quality_flags": (
+                            *(f for f in record.quality_flags if f != "historical_backfill"),
+                            "provider_revision",
+                        ),
                     }
                 )
             )
@@ -362,8 +389,10 @@ class PriceUpdateService:
         run_id: UUID,
         warnings: dict[str, str],
         rejected: dict[str, int],
+        stored_earliest: dict[str, date] | None = None,
     ) -> list[DailyPrice]:
         records: list[DailyPrice] = []
+        stored_earliest = stored_earliest or {}
         for bar in provider_bars:
             if bar.symbol not in requested or bar.session_date > expected_session:
                 continue
@@ -394,7 +423,11 @@ class PriceUpdateService:
                     available_at_utc=available_at,
                     ingestion_run_id=run_id,
                     is_stale=False,
-                    quality_flags=bar.quality_flags,
+                    quality_flags=(
+                        (*bar.quality_flags, "historical_backfill")
+                        if bar.session_date < stored_earliest.get(bar.symbol, date.min)
+                        else bar.quality_flags
+                    ),
                 )
             )
         return records
@@ -408,8 +441,8 @@ class PriceUpdateService:
         by_start: dict[date, list[str]] = defaultdict(list)
         for symbol in lagging:
             latest = latest_sessions.get(symbol)
-            if starts is not None:
-                start = starts.get(symbol, self.config.bootstrap_start)
+            if starts is not None and symbol in starts:
+                start = starts[symbol]
             elif latest:
                 start = self.clock.overlap_start(latest, self.config.overlap_sessions)
             else:
