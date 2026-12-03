@@ -82,7 +82,7 @@ def build_technical_features(
     frame["rsi14"] = grouped["close"].transform(
         lambda values: _wilder_rsi(values, config.rsi_period)
     )
-    frame["atr20"] = _average_true_range(frame, config.atr_period)
+    frame["atr20"] = average_true_range(frame, config.atr_period)
     frame["adx14"] = _average_directional_index(frame, config.adx_period)
     frame["return60"] = grouped["close"].transform(
         lambda values: values / values.shift(config.relative_return_period) - 1
@@ -129,7 +129,7 @@ def _wilder_rsi(close: pd.Series, period: int) -> pd.Series:
     return rsi.mask((average_loss == 0) & (average_gain == 0), 50.0)
 
 
-def _average_true_range(frame: pd.DataFrame, period: int) -> pd.Series:
+def average_true_range(frame: pd.DataFrame, period: int) -> pd.Series:
     previous_close = frame.groupby("symbol", sort=False)["close"].shift(1)
     true_range = pd.concat(
         [
@@ -142,6 +142,9 @@ def _average_true_range(frame: pd.DataFrame, period: int) -> pd.Series:
     return true_range.groupby(frame["symbol"], sort=False).transform(
         lambda values: values.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
     )
+
+
+_average_true_range = average_true_range
 
 
 def _average_directional_index(frame: pd.DataFrame, period: int) -> pd.Series:
