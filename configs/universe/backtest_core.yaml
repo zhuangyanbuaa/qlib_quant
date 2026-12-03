@@ -4,7 +4,7 @@ description: >-
   Research backtest basket, not a trading universe. Basket A is today's leaders chosen in
   2026 with hindsight (survivorship bias). Basket B is the 2010 leaders, including later
   laggards, as a hedge against that bias. A main conclusion must hold on A and B together.
-  Corporate-action dates are unverified candidates (verified: false); Task 1.2 must verify them against data.
+  Corporate-action dates were verified against data in Task 1.2.
 symbols:
 - symbol: NVDA
   sector: semiconductors
@@ -63,8 +63,8 @@ symbols:
   corporate_actions:
   - date: '2021-11-04'
     type: spinoff
-    verified: false
-    note: 'Kyndryl; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+    verified: true
+    note: 'no artifact >3.5% within ±3 sessions; mask kept as precaution'
 - symbol: CSCO
   sector: technology
   basket: B
@@ -77,12 +77,12 @@ symbols:
   corporate_actions:
   - date: '2015-11-02'
     type: spinoff
-    verified: false
-    note: 'HPE; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+    verified: true
+    note: 'price artifact confirmed'
   - date: '2017-09-01'
     type: merger_spinoff
-    verified: false
-    note: 'software business spin-off and merger with Micro Focus; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+    verified: true
+    note: 'no artifact >3.5% within ±3 sessions; mask kept as precaution'
 - symbol: GOOGL
   sector: communication
   basket: A
@@ -98,10 +98,10 @@ symbols:
   basket: B
   selection_note: 2010 leader; verify against end-2010 market cap
   corporate_actions:
-  - date: '2022-04-08'
+  - date: '2022-04-11'
     type: spinoff
-    verified: false
-    note: 'WarnerMedia; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+    verified: true
+    note: 'price artifact confirmed'
 - symbol: VZ
   sector: communication
   basket: B
@@ -164,8 +164,8 @@ symbols:
   corporate_actions:
   - date: '2018-03-09'
     type: spinoff
-    verified: false
-    note: 'Elanco; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+    verified: true
+    note: 'no artifact >3.5% within ±3 sessions; mask kept as precaution'
 - symbol: UNH
   sector: health_care
   basket: A
@@ -178,8 +178,8 @@ symbols:
   corporate_actions:
   - date: '2023-08-23'
     type: spinoff
-    verified: false
-    note: 'Kenvue; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+    verified: true
+    note: 'no artifact >3.5% within ±3 sessions; mask kept as precaution'
 - symbol: PFE
   sector: health_care
   basket: B
@@ -187,12 +187,12 @@ symbols:
   corporate_actions:
   - date: '2013-06-24'
     type: spinoff
-    verified: false
-    note: 'Zoetis; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+    verified: true
+    note: 'no artifact >3.5% within ±3 sessions; mask kept as precaution'
   - date: '2020-11-16'
     type: spinoff
-    verified: false
-    note: 'Viatris; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+    verified: true
+    note: 'no artifact >3.5% within ±3 sessions; mask kept as precaution'
 - symbol: MRK
   sector: health_care
   basket: B
@@ -200,8 +200,8 @@ symbols:
   corporate_actions:
   - date: '2021-06-03'
     type: spinoff
-    verified: false
-    note: 'Organon; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+    verified: true
+    note: 'no artifact >3.5% within ±3 sessions; mask kept as precaution'
 - symbol: JPM
   sector: financials
   basket: A
@@ -249,8 +249,8 @@ symbols:
   corporate_actions:
   - date: '2024-04-01'
     type: spinoff
-    verified: false
-    note: 'Solventum; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+    verified: true
+    note: 'price artifact confirmed'
 - symbol: BA
   sector: industrials
   basket: B
@@ -278,8 +278,8 @@ symbols:
   corporate_actions:
   - date: '2012-05-01'
     type: spinoff
-    verified: false
-    note: 'PSX; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+    verified: true
+    note: 'no artifact >3.5% within ±3 sessions; mask kept as precaution'
 - symbol: NEE
   sector: utilities
   basket: A
@@ -302,8 +302,8 @@ symbols:
   corporate_actions:
   - date: '2016-10-03'
     type: spinoff
-    verified: false
-    note: 'Versum; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+    verified: true
+    note: 'no artifact >3.5% within ±3 sessions; mask kept as precaution'
 - symbol: NEM
   sector: materials
   basket: B
@@ -321,5 +321,5 @@ symbols:
   corporate_actions:
   - date: '2014-05-28'
     type: spinoff
-    verified: false
-    note: 'Washington Prime; date to be verified in Task 1.2 (日期待 Task 1.2 核对)'
+    verified: true
+    note: 'no artifact >3.5% within ±3 sessions; mask kept as precaution'

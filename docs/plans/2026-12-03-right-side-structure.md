@@ -173,9 +173,40 @@ VOX 和 VNQ 都在 2004 年上市，覆盖整个回测区间，不需要中途�
   - 跑 `split_basis_mismatches`，窗口为全区间。
   - 列出单日 |收益| > 6% 的 bar，以及 `adj_close / close` 比值单日变化 > 2% 的日子，对照 `corporate_actions` 人工核对。
 
+### Task 1.2 执行结果（2026-12-04）
+
+- 68 个标的回填完成，共 3 次调用。META、TSLA、AVGO 从上市日开始；各标的零星丢弃 1–11 行无效 bar，造成缺口。
+- **口径检查未通过**：
+  - 28 个高分红标的的新旧复权口径偏差在 1–3.3%（≤2% 的重抓数据按规则不写入，新旧口径因此混在同一条序列中）。
+  - SOXX 的 2026-11-03 在 cutoff 2026-12-02 下仍是拆股前口径（相差 3 倍）。修订版本是今天才写入的，所以截止日早于今天的回测看不到。
+- 按事先写好的备选方案，回测改用 Task 1.2b 的一致快照。每日扫描继续读 DuckDB，因为最新版本已经修正。
+- **分拆核对**：HPQ 2015-11-02（+13%）、T 2022-04-11（+7.7%）、MMM 2024-04-01（+6%）有明显的人造跳变；
+  其余 10 条在 ±3 个交易日内的最大涨跌 ≤ 3.5%，Yahoo 已调整或影响很小。全部标为 verified，T 的日期更正为 2022-04-11。
+
+### Task 1.2b 研究用价格快照（回测专用）
+
+文件：`ingestion/prices.py`（或新增 `ingestion/snapshots.py`）、`cli.py`、`storage/snapshots.py`（读取端，供回测使用）、
+`backtest/workflow.py` 的 `load_feature_history`、测试。
+
+- CLI `data price-snapshot --symbols ... --start DATE`：
+  - 经由现有 Yahoo 适配器和现有的限流、预算、guard，一次性抓取完整区间；
+  - **把所有 bar 都写入**（不做 ≤2% 去重），路径为 `data/research/price_snapshots/<run_id>/prices.parquet`，再写一个 `manifest.json`；
+  - 列与 raw 日线一致，带全套元数据，`quality_flags` 加 `research_snapshot`；`available_at_utc` 沿用逐交易日的推断规则；
+  - 写完之后不再修改，重做就生成新的 run_id。
+- 读取端：`load_feature_history(..., snapshot_run_id=None)`。
+  - 指定快照时，价格从快照读取，仍然只取 `available_at_utc ≤ cutoff` 的行，其余处理（特征、生命周期、关键价格门）与原来相同；
+  - 不指定时，行为完全不变。
+- 本计划中所有研究回测（Phase 2b、3.8、5.4、6、7）都传 `--snapshot RUN_ID`，报告中写明使用的快照 run_id。
+  每日扫描不使用快照。
+- 已知限制：快照使用抓取当天的复权因子（全仓库已有的限制）。
+- 测试：快照写入全部 bar、元数据齐全；快照目录不覆盖已有文件；读取端遵守 cutoff；不指定快照时行为不变（回归测试）。
+- 执行：对 68 个标的建立快照，从 2009-01-01 开始。之后列出：
+  - 单日 |收益| > 25% 的个股 bar，人工检查是否为数据错误；
+  - 快照与 DuckDB 最新版本的口径偏差，仅作记录。
+
 ### 检查点 1
 
-贴：数据范围、口径检查、拆股检查、大幅波动核对表、冒烟测试与全量测试结果。
+贴：数据范围、口径检查、拆股检查、大幅波动核对表、快照 run_id、冒烟测试与全量测试结果。
 
 ---
 

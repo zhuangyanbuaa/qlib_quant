@@ -419,3 +419,39 @@ def test_portfolio_risk_cli_blocks_without_cash_and_writes_report(tmp_path, monk
         assert runner.invoke(app, ["portfolio", "--help"]).exit_code == 0
     finally:
         get_settings.cache_clear()
+
+
+def test_price_snapshot_cli_blocked_exit_two(tmp_path, monkeypatch):
+    from quant_system.ingestion.snapshots import SnapshotBlocked
+
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+
+    def blocked(*_a, **_k):
+        raise SnapshotBlocked(["no_rows:AAA"])
+
+    monkeypatch.setattr("quant_system.cli.create_price_snapshot", blocked)
+    try:
+        args = ["data", "price-snapshot", "--symbols", "AAA", "--start", "2026-01-01"]
+        result = runner.invoke(app, args)
+    finally:
+        get_settings.cache_clear()
+    assert result.exit_code == 2
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "BLOCKED" and payload["blocked_reasons"] == ["no_rows:AAA"]
+
+
+def test_price_snapshot_cli_argument_error_is_blocked_json(tmp_path, monkeypatch):
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+
+    def bad(*_a, **_k):
+        raise ValueError("start is later than the latest completed session")
+
+    monkeypatch.setattr("quant_system.cli.create_price_snapshot", bad)
+    try:
+        args = ["data", "price-snapshot", "--symbols", "AAA", "--start", "2999-01-01"]
+        result = runner.invoke(app, args)
+    finally:
+        get_settings.cache_clear()
+    assert result.exit_code == 2 and "BLOCKED" in result.stdout

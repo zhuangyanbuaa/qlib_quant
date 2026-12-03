@@ -55,6 +55,7 @@ from quant_system.ingestion.reliability import (
     ProviderGuard,
     SlidingWindowRateLimiter,
 )
+from quant_system.ingestion.snapshots import SnapshotBlocked, create_price_snapshot
 from quant_system.ingestion.source_health import check_sources
 from quant_system.ingestion.yahoo import YahooFinancePriceAdapter
 from quant_system.logging import configure_logging, get_logger
@@ -619,6 +620,56 @@ def update_prices(
             typer.echo(json.dumps(output, indent=2, sort_keys=True))
             if report.status is PipelineStatus.BLOCKED:
                 raise typer.Exit(code=2)
+    except PipelineBusy:
+        typer.echo(
+            json.dumps({"status": "BLOCKED", "blocked_reasons": ["pipeline_already_running"]})
+        )
+        raise typer.Exit(2) from None
+
+
+@data_app.command("price-snapshot")
+def price_snapshot(
+    symbols: Annotated[str, typer.Option("--symbols", help="Comma-separated symbols.")],
+    start: Annotated[datetime, typer.Option("--start", formats=["%Y-%m-%d"])],
+    config_path: Annotated[
+        Path, typer.Option("--config", exists=True, dir_okay=False)
+    ] = PROJECT_ROOT / "configs" / "sources" / "prices.yaml",
+) -> None:
+    """Fetch full history once into an immutable research snapshot (all bars, no dedup)."""
+    try:
+        with pipeline_lock(get_settings().resolved_data_dir):
+            source_settings = load_price_source_settings(config_path)
+            settings = get_settings()
+            repository = ParquetRepository(settings.resolved_data_dir)
+            provider = YahooFinancePriceAdapter(timeout_seconds=source_settings.timeout_seconds)
+            guard = ProviderGuard(
+                budget=SQLiteDailyCallBudget(
+                    source_settings.daily_call_budget,
+                    database_path=settings.resolved_data_dir / "db" / "operations.sqlite",
+                    provider=provider.name,
+                ),
+                limiter=SlidingWindowRateLimiter(source_settings.calls_per_minute),
+                retry=source_settings.retry.to_policy(),
+            )
+            service = PriceUpdateService(
+                provider=provider,
+                guard=guard,
+                repository=repository,
+                database_path=settings.resolved_data_dir / "db" / "analytics.duckdb",
+                report_directory=settings.resolved_data_dir / "reports" / "quality",
+                config=source_settings.to_update_config(),
+            )
+            try:
+                directory, manifest = create_price_snapshot(
+                    service, tuple(symbols.split(",")), start=start.date()
+                )
+            except SnapshotBlocked as blocked:
+                typer.echo(json.dumps({"status": "BLOCKED", "blocked_reasons": blocked.reasons}))
+                raise typer.Exit(2) from None
+            except ValueError as error:
+                typer.echo(json.dumps({"status": "BLOCKED", "blocked_reasons": [str(error)]}))
+                raise typer.Exit(2) from None
+            typer.echo(json.dumps({**manifest, "path": str(directory)}, indent=2, default=str))
     except PipelineBusy:
         typer.echo(
             json.dumps({"status": "BLOCKED", "blocked_reasons": ["pipeline_already_running"]})
