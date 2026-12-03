@@ -7,6 +7,8 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
+from quant_system.storage.events import LEAD
+
 
 class RulesConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -111,4 +113,49 @@ def load_trend_pullback_config(path: Path) -> TrendPullbackConfig:
     config = TrendPullbackConfig.model_validate(payload)
     if config.pb_min > config.pb_max:
         raise ValueError("pb_min must not exceed pb_max")
+    return config
+
+
+class PanicReentryConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    # panic and rebound
+    vix_th: float = Field(gt=0)
+    dd_th: float = Field(gt=0, le=1)
+    vol_mult: float = Field(gt=0)
+    rebound_atr: float = Field(gt=0)
+    zone_k: float = Field(ge=0)
+    require_low_vol_pullback: bool
+    h0_lookback: int = Field(ge=1)
+    pivot_l: int = Field(ge=1)
+    # batches
+    batch_pcts: tuple[float, float, float]
+    stage1_after_breakout_pct: float = Field(ge=0, le=1)
+    # exits
+    trail_atr: float = Field(gt=0)
+    tp_r: float = Field(gt=0)
+    alert_timeout: int = Field(ge=1)
+    entry_window: int = Field(ge=1)
+    stall_timeout: int = Field(ge=1)
+    max_hold_sessions: int = Field(ge=1)
+    max_entry_atr: float = Field(gt=0)
+    hl_window: int = Field(ge=1)
+    # events and fills
+    earn_pre: int = Field(ge=0)
+    slippage_bps: float = Field(ge=0)
+    commission_bps: float = Field(ge=0)
+
+
+def load_panic_reentry_config(path: Path) -> PanicReentryConfig:
+    with path.open(encoding="utf-8") as handle:
+        payload = yaml.safe_load(handle)
+    if not isinstance(payload, dict):
+        raise ValueError(f"strategy config must be a mapping: {path}")
+    config = PanicReentryConfig.model_validate(payload)
+    if any(p < 0 for p in config.batch_pcts) or abs(sum(config.batch_pcts) - 1.0) > 1e-9:
+        raise ValueError("batch_pcts must be non-negative and sum to 1")
+    if config.entry_window < config.alert_timeout:
+        raise ValueError("entry_window must not be shorter than alert_timeout")
+    if config.earn_pre != LEAD:
+        raise ValueError(f"earn_pre must equal the shared blackout lead ({LEAD})")
     return config
