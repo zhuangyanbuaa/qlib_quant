@@ -233,126 +233,132 @@ VOX 和 VNQ 都在 2004 年上市，覆盖整个回测区间，不需要中途�
 
 ---
 
-## Phase 2b：支撑阻力价位表 `levels`（2026-12-04 用户追加，已合并一轮审查）
+## Phase 2b：支撑阻力价位表 `levels`（2026-12-04 用户追加；v2：改为无状态设计）
 
 规格原文：`docs/support-resistance-spec.md`（下称「价位规格」）。与本计划冲突时以本计划为准。
 
 **目标：** 先实现价位表，并证明这些价位真的有用。检验通过后，Phase 3 和 Phase 5 中的部分价位改从价位表获取；
 检验不通过，则保持 Phase 2 的写法，价位表只作为扫描报告中的参考信息。
 
+**设计原则（v2）：无状态。** t 日的价位表是「t 日及之前最近 `lookback` 个交易日数据」的纯函数，不跨天保存任何状态。
+
+- 不需要 `zone_id` 的继承，也没有续命规则；不同的回放起点得到相同的结果。
+- 「阻力转支撑」、测试次数都在窗口内现算。
+
+这样可以避开上一轮审查指出的回放收敛、身份继承、状态映射等问题。
+
 文件：`features/levels.py`（新增）、`configs/strategy/levels.yaml`、配置模型、`tests/unit/test_levels.py`、
 `backtest/levels_validation.py`（新增）。
 
 ### 裁定
 
-1. **价格口径**：与 `build_technical_features` 相同（repo 只存调整后价格，`auto_adjust=True`）。
-   整段回放使用最终调整价，历史价位隐含 t 日之后的分红调整因子。这是全仓库已有的限制，在报告中声明。
-2. **来源**：
-   - `pivot`、`flip`、`range`、`ma` 四种。
-   - **去掉 `round`（整数关口）**：整数关口必须基于名义价格，而 repo 没有存未复权价格。**[偏离]**
-   - 均线使用 repo 现有的 `ma20 / ma50 / ma200`，权重 2 / 2 / 3。**[偏离]** 价位规格写的是 SMA20 / SMA60 / SMA250；
-     SMA60 / SMA250 放进 Phase 7 的敏感性测试。
-3. **ATR 与摆动点**：使用 Phase 2 的 `atr14` 和 `confirmed_pivots`。
-   **显著性过滤**：t 日确认的摆动点，与「最近一个已确认且已通过过滤的反向摆动点」比较价差，ATR 取确认日 t 的值。
-   没有反向点可比时保留。
-4. **横盘区间（`range`）**：取以 t 日结束的、满足条件的最长连续段。
-   - 段长首次达到 `range_min_days` 那天，生成两个候选点（段内最高价、最低价），`first_seen` 等于这一天。
-   - 段继续延长时，候选点的价格随之更新。
-   - 段被破坏后，候选点的价格冻结。
-5. **持久状态单元是「候选点」，zone 只是每天的聚合视图。**
-   - 每个静态候选点（pivot、range）持有自己的状态：价格、来源、`first_seen`、`last_tested`、`touches`、`side`（支撑或阻力）、`flip_count`。
-   - **有效突破或跌破**按点判定：点的 `side` 反转、`flip_count` 加 1，来源标签由 `pivot` 或 `range` 改为 `flip`，权重按 3 计。
-     同一个价格不会同时作为 pivot 和 flip 重复计权。
-   - `flip_count ≥ max_flips` 的点删除。
-6. **每日处理顺序**（先判定、后更新，避免区间边界在当天扩张后「突破不了自己」）：
-   1. 用 **t−1 日收盘后**的 zone 视图（边界、角色），对 t 日的 bar 判定有效突破或跌破，再判定测试（touch）。同一天既突破又触碰时，只记突破。
-   2. 把判定结果写回区间内的每个候选点。
-   3. 加入 t 日新确认的候选点，更新横盘区间，清理失效的点。
-   4. 重新聚类，生成 t 日的 zone 视图。
-   - `confirm_days = 2` 时，第 2 天收盘才确认突破；放量确认的分支只在 `confirm_days ≥ 2` 时起作用，测试用 `confirm_days = 2` 来区分两种确认方式。
-7. **`zone_id`**：
-   - 由区间内的静态点决定，不受均线影响。
-   - 新视图中的每个 zone，继承与它价格重叠最大的前一日 zone 的 id；一个旧 zone 的 id 只能被继承一次；其余 zone 新建 id，取「最早点的 `first_seen` + 中心价」的哈希。
-   - 只含均线的 zone 不分配持久 id。
-8. **强度公式**（明确括号）：
+1. **价格口径与输入**：调整后 OHLCV（全仓库口径）。`atr14`、`ma20 / ma50 / ma200`、`vol_ma20`、`pivot_columns` 都在**整段历史**上先算好，再按 t 切片，
+   因为 `atr14` 的 ewm 有无限记忆，先切片再算会得到不同的值。研究回测用快照，并设置 `critical_gap_policy="block_session"`。
+2. **来源**（v1 只保留两种）：
+   - `pivot`：窗口 `[t − lookback + 1, t]` 内**确认日**落在窗口中的已确认摆动点（来自 `pivot_columns`）。
+   - `ma`：t 日的 `ma20 / ma50 / ma200`，权重 2 / 2 / 3。**[偏离]** 价位规格写的是 SMA20 / SMA60 / SMA250，后者放进 Phase 7 的敏感性测试。
+   - 去掉 `round`（repo 没有存名义价格），去掉 `range`（身份规则复杂，v1 不做）。**[偏离]**
+3. **显著性过滤**：只在窗口内进行，按确认日顺序逐个比较。每个摆动点与「窗口内、在它之前确认、且已通过过滤的最近一个反向点」比较价差，
+   要求 ≥ `min_swing_atr` × `atr14`，`atr14` 取该点的确认日。没有可比的反向点时保留。
+4. **翻转（flip）在窗口内现算**：对一个通过过滤的摆动点 p（价格 P，确认日 c），检查 c 之后到 t 的每一天 s：
+   - 原为阻力（摆动高点）：若 `close_s > P + break_buf_atr × atr14_s`，并且满足确认条件（连续 `confirm_days` 天，或当天成交量 ≥ `break_vol_mult` × `vol_ma20_s`），p 变为支撑，`flip_count` 加 1。
+   - 原为支撑（摆动低点）：规则对称。
+   - 之后再反向有效穿过，就再次翻转。
+   - `flip_count ≥ max_flips` 的点丢弃。翻转过的点来源标签为 `flip`，权重 3，原来的 `pivot` 权重不再重复计算。
+5. **测试（touch）在窗口内现算**：c 之后（不含 c）到 t，某天 `low ≤ P + zone_k × atr14` 且 `high ≥ P − zone_k × atr14`，并且当天没有有效穿过 → 记为一次 touch。
+   连续的 touch 只计 1 次。touch 只用于计分，不延长点的生存期。
+6. **`vol_ratio`**：等于摆动点那一天的 `volume / vol_ma20`，上限 3。`vol_ma20` 为 NaN 时记 0。
+7. **聚类与 zone**（每个 t 独立计算）：
+   - 只对静态点（`pivot` 和 `flip`）做单链聚类：按价格排序，相邻价差 ≤ `merge_atr × atr14_t` 时归入同一簇。
+   - 区间边界：`center` 是权重加权平均；`lower = min(簇内最低价, center − zone_k × atr14_t)`；`upper` 对称。
+   - 宽度上限 `max_zone_atr × atr14_t`：超出时，从权重最高的点向两侧贪心纳入，直到达到上限，剩下的点另行成簇（递归处理）。
+   - **均线不参与成簇，也不参与定边界**：落在某个静态 zone 内（[lower, upper]）的均线，给这个 zone 加分；
+     不落在任何 zone 内的均线，单独成为一个宽度为 2 × zone_k × atr14 的「均线 zone」，**最高 C 级**。
+8. **强度**（明确括号）：
 
    ```
-   static   = Σ 静态点基础权重 + w_touch × min(touches, touch_cap) + w_vol × vol_ratio
-   strength = static × 0.5^(age / half_life) + Σ 均线基础权重
+   static   = Σ 静态点权重 + w_touch × min(touches_zone, touch_cap) + w_vol × max(vol_ratio)
+   strength = static × 0.5^(age / half_life) + Σ 落在 zone 内的均线权重
    ```
 
-   - `age` 只由静态点决定。
-   - `vol_ratio` 只取 pivot 点（含由 pivot 翻转而来的 flip 点），其他来源记为 0。
-   - **只含均线的 zone 最高为 C 级。**
-9. **点的生存期只依赖最近 `lookback` 个交易日**：`first_seen` 和所有 touch 都早于 t − lookback 的点删除，窗口外的 touch 不能续命。
-   因此价位表只依赖 [t − lookback − 预热期, t] 的数据，回放起点取 as_of − (lookback + 60)，与全历史回放结果严格一致，用测试保证。
-10. **数据缺口**：t 日缺 bar 时不处理这一天；窗口内存在缺 bar 时，价位表标为 `stale_levels`，此时 `nearest` 和 `reward_risk` 返回 None。
-    下游（Phase 3 和 5）遇到 None 时，按各自的回退规则处理，并记录原因。
-11. **分级阈值**：固定为价位规格的默认值 8 / 5。如果之后要按分位数校准，只能使用 2010–2017 年的数据。
+   - `touches_zone` = 簇内各点 touch 日期的**并集**的段数，同一天只计 1 次。
+   - `age` = t − 簇内最近一次「摆动日或 touch 日」的交易日数。
+   - 分级阈值固定为 8 / 5。
+9. **角色**：按 t 日收盘价相对 zone 的位置：在 zone 下方为 resistance，在上方为 support，在 zone 内为 inside。
+10. **数据缺口**：不设整表过期。缺 bar 的影响已经由 `pivot_columns` 的 2L 窗口规则处理；输出字段 `gaps_in_window` 记录窗口内缺失的交易日数。
+    t 日本身缺 bar（含 `critical_prices_available = False`）时，当天不输出价位表，下游按各自的回退规则处理。
+11. **实现形态与性能**：
+    - 核心函数是 `levels_at(arrays, t_index, config)`：输入为单个标的的 numpy 数组，循环内不使用 DataFrame。
+    - `compute_levels_series(features, symbol, sessions)` 按标的批量计算多个 t。
+    - 验证时按标的用多进程并行，结果以「快照 run_id + 参数哈希」为键，缓存到 `data/reports/levels/cache/`。
+    - **性能预算**：68 个标的 × 全部交易日的单次完整计算 ≤ 15 分钟（8 核）。超出时停下报告。
 
 ### 接口
 
-- `compute_levels(features, symbol, asof) -> DataFrame`，字段按价位规格的「输出接口」一节，另加 `stale_levels`。
-- `nearest(levels, side, min_grade)`、`reward_risk(levels, price)`。上方没有阻力时，`reward_risk` 返回 `inf` 并标为 `no_resistance`。
-- 回测与扫描调用同一个函数。
+- `compute_levels(features, symbol, asof) -> DataFrame`：字段为 `symbol, asof, lower, center, upper, role, strength, grade, sources, n_points, touches, flip_count, dist_atr, first_seen, last_tested, gaps_in_window`。
+- `nearest(levels, side, min_grade)`；`reward_risk(levels, price, stop)`：上方最近的 B 级以上阻力距离，除以 (price − stop)，使用**策略自己的止损**。上方没有阻力时返回 inf。
+- 回测和扫描调用同一个函数。
 
 ### 测试
 
-- 未来打乱：把 t 日之后的数据打乱或删除，t 日的价位表不变。
-- 回放起点：「as_of − (lookback + 60) 起回放」与「全历史回放」在 as_of 当天的价位表逐字段相等。
-- 显著性过滤；`range` 的确认、延长与冻结。
-- 区间边界扩张当天不判定为突破。
-- 先突破后触碰的优先级；两种确认方式；假突破记为测试；点级翻转；`max_flips` 删除；生存期窗口。
-- pivot 与 flip 不重复计权；`zone_id` 的继承与新建；只含均线的 zone 最高为 C 级；强度公式。
-- `stale_levels` 时，`nearest` 和 `reward_risk` 返回 None。
+- 无状态一致性：用整段历史计算 t 日，和只给 `[t − lookback − 300, t]` 的数据计算 t 日，结果逐字段相等（指标先在整段历史上算好再切片）。
+- 未来打乱：t 日之后的数据打乱或删除，t 日的价位表不变。
+- 显著性过滤（窗口内递归）；翻转与多次翻转；`max_flips` 丢弃；touch 不含确认日、连续 touch 只计 1 次、同一天跨点去重；`vol_ratio` 的 NaN 记 0。
+- 聚类：宽度上限与贪心截取；均线不参与成簇；只含均线的 zone 最高 C 级；强度公式。
+- 性能冒烟：单个标的 4500 天的耗时上限。
 - 冒烟测试：fixture → Parquet → DuckDB → 结构层 → 价位表 → JSON。
 
-### 有效性检验（`backtest/levels_validation.py`，CLI `backtest levels-validation --basket A|B`）
+### 有效性检验（`backtest/levels_validation.py`，CLI `backtest levels-validation --basket A|B --snapshot RUN_ID`）
 
-- **样本切分**：参数冻结为默认值。2010–2017 年为标定期（只用来观察，不调参），**2018–2026 年为检验期，判据只看检验期**。
-- **事件定义**：
-  - 前一日的 high（或 low）没有触及某个 A/B 级 zone，当日触及；方向必须与角色一致：支撑看 low，阻力看 high。
-  - 同一个 zone 每 10 个交易日最多计 1 次。
-  - 事件的 `grade` 取 **t−1 日收盘后**的值，不能用含事件当天的数据。
-- **守住**：未来 10 个交易日内，收盘价没有有效穿过该 zone。
-- **对照组**：
-  1. 随机价位：同一标的、同一天、同方向、同距离、同宽度，同样要求「首次被触及」才算事件；每个真实事件配 20 个。
-  2. 基线：未经聚类和评分的原始显著摆动点，加上相同宽度的区间，用来证明聚类和评分有增量。
-- **统计**：bootstrap 按日历月分块，并跨标的聚类；报告差值和 95% 置信区间。
-- **其他检验**：
-  - 分级单调性；
-  - 来源贡献：在**固定的事件集**上，逐个去掉一个来源，做配对比较；
-  - 有效突破与假突破之后 10 日的收益对比；
-  - 可视化：对 10 个标的和时期（含 2020-03、2022 年、2026-11 的 SOXX 和 NVDA）输出 K 线图加价位表的 PNG，
-    写入 `data/reports/levels/<run_id>/`，交用户人工检查。
+**样本切分**：参数冻结为默认值。2010–2017 年为标定期（只观察，不调参），**判据只看 2018–2026 年的检验期**。
 
-### 检查点 2b（决策点）
+**事件定义**（全部用 t−1 日的价位表，冻结 t−1 日的边界和 atr14）：
 
-**建议判据**（只看检验期 2018–2026）：在篮子 A 和 B 上同时满足——
+- 支撑事件：`low_{t−1} > upper`，且 `low_t ≤ upper`（当天首次进入或穿透）。
+- 阻力事件：`high_{t−1} < lower`，且 `high_t ≥ lower`。
+- 同一标的、同一方向，10 个交易日内只计第一个事件，不依赖 zone_id。
+- 事件的 `grade` 取 t−1 日的值，A / B / C 都纳入。
 
-- A/B 级 zone 的守住率比随机对照高 **≥ 5 个百分点**，且置信区间不含 0；
-- 比原始摆动点基线更高；
+**守住**：t 日到 t+10 日（含 t 日）内，没有收盘价有效穿过冻结的边界：支撑为 `close < lower − break_buf_atr × atr14_{t−1}`，阻力对称。
+当天跳空穿透并收在区外，算失败。
+
+**对照组：**
+
+1. 随机价位：从 t−1 日价格上下 `max(dist_atr)` 的范围内随机抽取，排除距离任何真实 zone 不足 `merge_atr` 的价位。宽度与真实 zone 相同。
+   用与真实事件**相同的事件定义**来判定随机价位的事件（首次触及、同一窗口）。每个真实事件对应约 20 个随机价位的事件，不足就继续抽。
+2. 原始摆动点基线：相同窗口内、未经聚类和评分的显著摆动点，每个点各自成为宽度 2 × zone_k × atr14 的区间，用相同的事件和守住定义。
+
+**统计**：bootstrap 按日历月分块，并跨标的聚类。报告「守住率差值」的点估计和 95% 置信区间，以及每组事件数。
+
+**其他检验：**
+
+- 分级单调性：A > B > C。
+- 来源消融：在视图层去掉某个来源后**重新计算整个价位表**（重新跑 `levels_at`），重新得到事件集，比较守住率；不要求事件集相同，报告两边的事件数。
+- 突破延续：有效突破事件与假突破事件（盘中穿过、收盘未穿过）之后，从 t+1 开盘到 t+10 收盘的收益，用同样的分块 bootstrap。
+- 可视化：对 10 个标的和时期（含 2020-03、2022 年、2026-11 的 SOXX 和 NVDA）输出 K 线图加价位表的 PNG，写入 `data/reports/levels/<run_id>/`。
+
+### 检查点 2b（决策点；用户已授权自主推进，判据结果按以下规则自动执行）
+
+**判据**（只看检验期，篮子 A 和 B 都要满足）：
+
+- A/B 级事件数各 ≥ 200；
+- A/B 级的守住率比随机对照高，**置信区间下界 ≥ 2 个百分点**；
+- 比原始摆动点基线高（置信区间下界 > 0）；
 - 分级单调。
 
-贴：检验表、来源贡献表、图片路径、回放起点一致性测试结果、冒烟测试结果。
+**通过** → 采用价位表：
 
-**用户决定**：
+- **Phase 3**：
+  - setup **创建当天**选定支撑 zone：包含 PL、或下沿在 PL 下方 0.5 × atr14 以内的 B 级以上 zone。**冻结它当天的边界价格**，以后不再回查。
+  - S = min(PL − 0.5 × atr14, 冻结的下沿 − 0.5 × atr14)；没有合格 zone 时回退为 PL − 0.5 × atr14。PL2 出现后 S 只能上移。
+  - **higher_low 触发**：要求 `reward_risk(levels_t, close_t, S) ≥ 1.5`，不满足的记为 `low_reward_risk`。
+  - **breakout 触发**：不强制，只记录 `reward_risk`，在报告里分组比较。
+- **Phase 5**：
+  - 只替换非 breakout 路径下的 Z：`B_sym` 每次更新的当天，选取 `B_sym` 上方最近的 B 级以上 zone，**冻结它当天的边界**；只有 `B_sym` 再创新低时才重选。
+  - 没有合格 zone 时，回退为「P = 摆动低点、Z = P ± 0.5 × atr14」。
+- **二次确认**：3.8 和 5.4 都额外跑一组「不用价位表」的对照。如果用了价位表反而更差（平均 R 下降超过 0.1），就回退，并在报告中写明。
 
-- **通过** → 采用价位表：
-  - **Phase 3**：
-    - setup **创建当天**选定支撑 zone：包含 PL、或下沿在 PL 下方 0.5 × atr14 以内的 B 级以上 zone，记录其 `zone_id` 并冻结。
-    - S = min(PL − 0.5 × atr14, 该 zone 下沿 − 0.5 × atr14)；没有合格 zone 或 `stale_levels` 时，回退为 PL − 0.5 × atr14。
-    - PL2 出现后，S 只能上移：S = max(S, PL2 − 0.5 × atr14)。
-    - **higher_low 触发**额外要求 `reward_risk ≥ 1.5`，不满足的记为 `low_reward_risk`。
-      **breakout 触发豁免**这条要求，因为价格此时正处在 K 所在的 zone 内。
-    - 拒绝原因分开计数：`chased`、`gap_skip`、`low_reward_risk`、`no_support`（指回退情形，不拒绝信号）。
-  - **Phase 5**：
-    - 只替换**非 breakout 路径**下的 Z：`B_sym` 每次更新的当天，选取 `B_sym` 上方最近的 B 级以上 zone 作为 Z，冻结其 `zone_id`；
-      只有 `B_sym` 再创新低时才重新选取。
-    - 没有合格 zone 时，回退为「P = 摆动低点、Z = P ± 0.5 × atr14」。
-    - breakout 路径保持 P = `H1_broken`，H1 和 H0 保持摆动点定义。
-    - 补一条「价位表与状态机交互」的合成路径测试。
-- **不通过** → 保持 Phase 2 的写法，价位表只在扫描报告中作为参考信息展示。
+**不通过** → 保持 Phase 2 的写法，价位表只在扫描报告中作为参考信息。
 
 ---
 
