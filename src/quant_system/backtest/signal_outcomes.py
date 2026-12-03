@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from quant_system.domain.clocks import NyseSessionClock
+from quant_system.quality.prices import price_quality_mask
 from quant_system.settings import PROJECT_ROOT
 from quant_system.strategy.config import (
     ExecutionConfig,
@@ -27,6 +28,8 @@ Exits = Literal["native", "common"]
 CORPORATE_ACTION_WINDOW = 5
 FORWARD_DAYS = (5, 20, 60)
 BUY_THE_DIP_CONFIG = PROJECT_ROOT / "configs/strategy/buy_the_dip.yaml"
+_SESSIONS = NyseSessionClock().calendar.sessions
+SKIPPED = ("gap_skip", "stop_void", "entry_invalid")  # accepted triggers that never fill
 
 
 @dataclass(frozen=True)
@@ -36,12 +39,16 @@ class Bars:
     h: np.ndarray
     l: np.ndarray  # noqa: E741
     c: np.ndarray
-    atr14: np.ndarray
+    atr14: np.ndarray | None  # None: the frame had no atr14 column (native trail then raises)
+    valid: np.ndarray | None = None  # bar passes price quality; None means all bars are valid
 
     @classmethod
     def from_frame(cls, frame: pd.DataFrame) -> Bars:
         frame = frame.sort_values("session_date_ny")
-        atr = frame["atr14"].to_numpy(float) if "atr14" in frame else np.full(len(frame), np.nan)
+        atr = frame["atr14"].to_numpy(float) if "atr14" in frame else None
+        valid = price_quality_mask(frame)
+        if "critical_prices_available" in frame:
+            valid &= frame["critical_prices_available"].fillna(False).astype(bool)
         return cls(
             pd.DatetimeIndex(pd.to_datetime(frame["session_date_ny"])),
             frame["open"].to_numpy(float),
@@ -49,12 +56,13 @@ class Bars:
             frame["low"].to_numpy(float),
             frame["close"].to_numpy(float),
             atr,
+            valid.to_numpy(bool),
         )
 
 
 @dataclass
 class Trade:
-    status: str  # pending | gap_skip | stop_void | entered
+    status: str  # pending | gap_skip | stop_void | entry_invalid | entered
     entry_idx: int | None = None
     entry_price: float | None = None
     S: float | None = None
@@ -71,27 +79,31 @@ class Trade:
     @property
     def free_from(self) -> float:
         """First session whose close may start a new setup for this symbol."""
-        if self.status in ("gap_skip", "stop_void"):
+        if self.status in SKIPPED:
             return self.entry_idx
         if self.status == "entered" and self.exit_idx is not None:
             return self.exit_idx
         return math.inf
 
 
-def corporate_action_indices(dates: pd.DatetimeIndex, action_dates) -> list[int]:
-    """Row index of the first session on or after each action date inside the data range."""
-    out = []
-    for d in action_dates:
-        ts = pd.Timestamp(d)
-        if dates[0] <= ts <= dates[-1]:
-            out.append(int(dates.searchsorted(ts)))
-    return out
+def session_positions(dates: pd.DatetimeIndex) -> np.ndarray:
+    """Exchange-calendar position of each date (independent of which rows the data holds)."""
+    return _SESSIONS.searchsorted(dates)
 
 
-def corporate_action_block(n: int, indices: list[int]) -> np.ndarray:
-    block = np.zeros(n, dtype=bool)
-    for k in indices:
-        block[max(0, k - CORPORATE_ACTION_WINDOW) : k + CORPORATE_ACTION_WINDOW + 1] = True
+def corporate_action_positions(action_dates) -> list[int]:
+    """Calendar position of the first session on or after each configured action date.
+
+    Action dates are announced configuration, so they apply even beyond the data cutoff.
+    """
+    return [int(_SESSIONS.searchsorted(pd.Timestamp(d))) for d in action_dates]
+
+
+def corporate_action_block(dates: pd.DatetimeIndex, positions: list[int]) -> np.ndarray:
+    pos = session_positions(dates)
+    block = np.zeros(len(dates), dtype=bool)
+    for k in positions:
+        block |= np.abs(pos - k) <= CORPORATE_ACTION_WINDOW
     return block
 
 
@@ -108,6 +120,21 @@ def load_common_execution() -> ExecutionConfig:
     return load_buy_the_dip_config(BUY_THE_DIP_CONFIG).execution
 
 
+def fill_params(
+    cfg: TrendPullbackConfig, exits: Exits, common: ExecutionConfig | None
+) -> tuple[float, float, float, float]:
+    """(slippage, commission, max gap up, max gap down). `common` uses only Buy-the-Dip's."""
+    if exits == "common":
+        common = common or load_common_execution()
+        return (
+            common.slippage_bps / 1e4,
+            common.commission_bps / 1e4,
+            common.maximum_gap_up,
+            common.maximum_gap_down,
+        )
+    return cfg.slippage_bps / 1e4, cfg.commission_bps / 1e4, cfg.max_gap_up, math.inf
+
+
 def simulate_trade(
     b: Bars,
     i: int,
@@ -116,20 +143,26 @@ def simulate_trade(
     cfg: TrendPullbackConfig,
     exits: Exits,
     common: ExecutionConfig | None,
-    action_indices: list[int] | None = None,
+    action_positions: list[int] | None = None,
 ) -> Trade:
     """Entry at i+1 open, then the first exit. Only bars up to each decision are read."""
+    if exits == "native" and b.atr14 is None:
+        raise ValueError("native exits need an atr14 column")
     n, e = len(b.c), i + 1
     if e >= n:
         return Trade("pending", S=S, atr_ref=atr_ref)
-    slip = cfg.slippage_bps / 1e4
-    if b.o[e] / b.c[i] - 1 > cfg.max_gap_up:
+    slip, _, gap_up, gap_down = fill_params(cfg, exits, common)
+    if not np.isfinite(b.o[e]) or (b.valid is not None and not b.valid[e]):
+        return Trade("entry_invalid", entry_idx=e, S=S, atr_ref=atr_ref)
+    gap = b.o[e] / b.c[i] - 1
+    if gap > gap_up or gap < -gap_down:
         return Trade("gap_skip", entry_idx=e, S=S, atr_ref=atr_ref)
     entry = b.o[e] * (1 + slip)
     if S is not None and entry <= S:
         return Trade("stop_void", entry_idx=e, S=S, atr_ref=atr_ref)
     trade = Trade("entered", e, entry, S, atr_ref)
-    forced = next((k - 1 for k in sorted(action_indices or []) if k > e), None)
+    pos = session_positions(b.dates)
+    forced = next((k - 1 for k in sorted(action_positions or []) if k > pos[e]), None)
     if exits == "common":
         common = common or load_common_execution()
         stop = entry - common.stop_atr_multiple * atr_ref
@@ -139,7 +172,7 @@ def simulate_trade(
     runmax = -math.inf
     for j in range(e, n):
         runmax = max(runmax, b.c[j])
-        if forced is not None and j == forced:
+        if forced is not None and pos[j] >= forced:
             trade.exit_signal_idx = trade.exit_idx = j
             trade.exit_price = b.c[j] * (1 - slip)
             trade.exit_reason = "corporate_action"
@@ -149,7 +182,7 @@ def simulate_trade(
                 raw, reason = min(b.o[j], stop), "stop"
             elif b.h[j] >= target:
                 raw, reason = target, "target"
-            elif j - e >= common.holding_sessions:
+            elif j - e + 1 >= common.holding_sessions:  # entry day is day 1, as in engine.py
                 raw, reason = b.c[j], "time"
             else:
                 continue
@@ -182,6 +215,7 @@ def trade_row(
 ) -> dict:
     """Flatten a trade into the 3.5 output record."""
     session = b.dates[i].date()
+    _, comm, _, _ = fill_params(cfg, exits, common)
     nxt = clock.next_session(session)
     row = {
         "signal_session": session,
@@ -197,6 +231,7 @@ def trade_row(
         "return_pct": np.nan,
         "r_multiple": np.nan,
         "r_structural": np.nan,
+        "r_floor": np.nan,
         "open": trade.is_open,
         "truncated": i + max(FORWARD_DAYS) >= len(b.c),
         "exits": exits,
@@ -207,7 +242,6 @@ def trade_row(
         row["exit_signal_session"] = b.dates[trade.exit_signal_idx].date()
     if trade.exit_idx is not None:
         row["exit_session"] = b.dates[trade.exit_idx].date()
-        comm = cfg.commission_bps / 1e4
         pnl = trade.exit_price - trade.entry_price - comm * (trade.entry_price + trade.exit_price)
         row["return_pct"] = pnl / trade.entry_price
         risk = None
@@ -219,6 +253,9 @@ def trade_row(
             row["r_multiple"] = pnl / risk
         if trade.S is not None and trade.entry_price > trade.S:
             row["r_structural"] = pnl / (trade.entry_price - trade.S)
+            atr = b.atr14[i] if b.atr14 is not None else np.nan
+            if np.isfinite(atr) and atr > 0:  # floor keeps a tight stop from inflating R
+                row["r_floor"] = pnl / max(trade.entry_price - trade.S, 0.5 * atr)
     return row
 
 
@@ -245,8 +282,8 @@ def evaluate_signal_outcomes(
     rows = []
     for symbol, sigs in signals.groupby("symbol", sort=True):
         b = Bars.from_frame(bars[bars["symbol"] == symbol])
-        idx = corporate_action_indices(b.dates, actions.get(symbol, ()))
-        block = corporate_action_block(len(b.c), idx)
+        idx = corporate_action_positions(actions.get(symbol, ()))
+        block = corporate_action_block(b.dates, idx)
         sigs = sigs.assign(_d=pd.to_datetime(sigs["signal_session"])).sort_values("_d")
         free_from = 0.0
         for _, sig in sigs.iterrows():

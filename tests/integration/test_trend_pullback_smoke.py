@@ -58,3 +58,26 @@ def test_fixture_to_trend_pullback_json(tmp_path) -> None:
     rows = json.loads(path.read_text())
     assert len(rows) >= 1 and {"signal_session", "entry_price", "S", "exit_reason"} <= set(rows[0])
     assert pd.Timestamp(rows[0]["signal_session"]) < pd.Timestamp(rows[0]["entry_session"])
+
+
+def test_common_mode_and_replay_start_smoke(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    svc = service(
+        tmp_path, repository, FakeProvider(ProviderBatchResult(bars=bars())),
+        core_symbols=("QQQ", "SPY"),
+    )  # fmt: skip
+    svc.run(ALL, now_utc=NOW)
+    features = load_feature_history(
+        repository=repository, database_path=tmp_path / "db" / "analytics.duckdb",
+        symbols=("AAA",), benchmark_symbol="QQQ", start=date(2025, 6, 2), end=date(2026, 6, 30),
+    )  # fmt: skip
+    cfg = load_trend_pullback_config(PROJECT_ROOT / "configs/strategy/trend_pullback.yaml")
+    replay_start = date(2026, 3, 2)
+    result = run(
+        features, cfg, start=date(2025, 6, 2), end=date(2026, 6, 30), symbols=("AAA",),
+        exits="common", replay_start=replay_start, corporate_actions={},
+    )  # fmt: skip
+    rows = json.loads(result.to_json())
+    assert result.replay_start == replay_start
+    assert len(rows) >= 1 and rows[0]["exits"] == "common" and rows[0]["r_multiple"] is not None
+    assert rows[0]["exit_reason"] in {"stop", "target", "time"}

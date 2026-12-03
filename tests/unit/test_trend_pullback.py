@@ -1,15 +1,21 @@
 """Synthetic-path tests for trend_pullback, signal outcomes and the daily loop."""
 
+import json
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from quant_system.backtest.signal_outcomes import evaluate_signal_outcomes
+from quant_system.backtest.signal_outcomes import (
+    evaluate_signal_outcomes,
+    fill_params,
+    load_common_execution,
+)
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.settings import PROJECT_ROOT
 from quant_system.strategy.config import load_trend_pullback_config
 from quant_system.strategy.daily_loop import (
+    prepare_frame,
     replay_consistency,
     replay_start_for_scan,
     run,
@@ -249,6 +255,7 @@ def test_unexited_signal_blocks_new_setup_until_free():
 
     assert len(run_two(float("inf"))) == 1
     assert len(run_two(60)) == 2
+    assert len(run_two(63)) == 2  # free on the very day the second PL is confirmed
     assert len(run_two(64)) == 1  # still held when the second PL is confirmed at day 63
 
 
@@ -256,6 +263,28 @@ def test_still_above_k_does_not_retrigger():
     a = arrays(pl=BASE_PL, ph=BASE_PH, c={**CROSS, **{d: 130.0 for d in range(41, 60)}},
                v={40: 3e6, 45: 3e6})  # fmt: skip
     assert len(replay(a, trade=lambda: Free(0))) == 1
+
+
+def test_breakout_and_higher_low_on_same_day_is_breakout():
+    pl = [*BASE_PL, (40, 37, 122.0)]  # PL2 confirmed on the day the close crosses K
+    events = replay(arrays(pl=pl, ph=BASE_PH, c={39: 125.0, 40: 127.0}, v={40: 3e6}))
+    assert kinds(events) == [(day(40), "breakout", "accepted")]
+    assert events[0]["PL2"] == 122.0
+
+
+def test_close_already_above_k_when_k_is_confirmed_is_not_a_cross():
+    above = arrays(pl=BASE_PL, ph=BASE_PH, c={38: 127.0, 39: 128.0, 40: 129.0},
+                   v={39: 3e6, 40: 3e6})  # fmt: skip
+    assert replay(above) == []
+
+
+def test_invalid_rows_are_skipped():
+    a = arrays(pl=BASE_PL, ph=BASE_PH, c=CROSS, v={40: 3e6})
+    a.valid[40] = False  # the crossing bar is unusable and the next bar is no longer a cross
+    assert replay(a) == []
+    b = arrays(pl=BASE_PL, ph=BASE_PH, c=CROSS, v={40: 3e6})
+    b.valid[39] = False  # K's confirmation day is skipped, so K is never frozen
+    assert replay(b) == []
 
 
 # ---- full frames: filters, entry guards, replay state ------------------------------------
@@ -287,8 +316,8 @@ def test_gap_skip_and_entry_at_or_below_stop():
         open_ = np.r_[PATH[0], PATH[:-1]]
         open_[50] = new_open
         res = go(world(PATH, open_=open_))
-        assert decisions(res) == [("higher_low", "accepted", status)]
-        assert res.outcomes.iloc[0]["exit_reason"] is None
+        assert decisions(res) == [("higher_low", status, status)]
+        assert res.outcomes.empty  # outcomes hold real fills only
 
 
 def test_chased():
@@ -332,6 +361,58 @@ def test_corporate_action_window_blocks_signal():
     assert [e.decision for e in res.events.itertuples()] == ["corporate_action"]
 
 
+def test_split_block_ignores_the_data_cutoff():
+    actions = {"AAA": [day(52)]}
+    full = go(world(PATH), actions=actions)
+    cut = go(world(PATH), actions=actions, end=day(49))  # the split is after the data ends
+    assert list(cut.events["decision"]) == list(full.events["decision"]) == ["corporate_action"]
+
+
+def test_forced_exit_is_recognised_when_the_split_is_beyond_the_cutoff():
+    actions = {"AAA": [day(58)]}  # outside the +-5 block, so the signal is accepted
+    full = go(world(PATH), actions=actions).outcomes.iloc[0]
+    assert (full["exit_reason"], full["exit_session"]) == ("corporate_action", day(57))
+    cut = go(world(PATH), actions=actions, end=day(55)).outcomes.iloc[0]
+    assert cut["open"] and cut["exit_reason"] is None
+
+
+def test_filter_reasons_and_missing_signal_etf_raise():
+    soxx = bars("SOXX", np.linspace(100, 150, len(PATH)), return60=0.1)
+    cases = {
+        "liquidity": ("avg_dollar_volume20", 1.0),
+        "ma200": ("ma200", 1e6),
+        "ma50_slope": ("ma50_slope20", -0.5),
+        "relative_strength": ("return60", 0.0),
+        "critical": ("critical_prices_available", False),
+    }
+    for reason, (column, value) in cases.items():
+        frame = world(PATH, symbol="NVDA", extra=[soxx])
+        frame["critical_prices_available"] = True
+        frame.loc[(frame["symbol"] == "NVDA") & (frame["session_date_ny"] == SESSIONS[49]),
+                  column] = value  # fmt: skip
+        events = go(frame, symbols=("NVDA",)).events
+        assert list(events["decision"]) == ["filtered"], reason
+        assert list(events["filter_reason"]) == [reason]
+    gap = soxx[soxx["session_date_ny"] != SESSIONS[49]]
+    res = go(world(PATH, symbol="NVDA", extra=[gap]), symbols=("NVDA",))
+    assert list(res.events["filter_reason"]) == ["signal_etf_missing"]
+    with pytest.raises(ValueError, match="SOXX"):
+        go(world(PATH, symbol="NVDA"), symbols=("NVDA",))  # signal ETF absent from the frame
+    with pytest.raises(ValueError, match="return60"):
+        go(world(PATH).drop(columns="return60"))
+
+
+def test_externally_supplied_pivots_must_match_pivot_l():
+    frame = prepare_frame(world(PATH), CFG)
+    external = frame.copy()
+    external.attrs.clear()
+    prepare_frame(external, CFG)  # same pivot_l: accepted
+    with pytest.raises(ValueError, match="pivot_l"):
+        prepare_frame(external, CFG.model_copy(update={"pivot_l": 5}))
+    with pytest.raises(ValueError, match="pivot_l"):
+        prepare_frame(frame, CFG.model_copy(update={"pivot_l": 5}))  # attrs carry the prepared L
+
+
 def test_replay_starts_flat_with_no_setup():
     assert len(go(world(PATH), start=day(0)).events) == 1
     assert len(go(world(PATH), start=day(41)).events) == 0  # the setup (created day 39) is unseen
@@ -354,34 +435,61 @@ def key(res, last=None):
     return [(e.signal_session, e.trigger, round(e.S, 6), e.decision) for e in rows.itertuples()]
 
 
+def rand_etf_world(seed, n=330):
+    base = rand_world(seed, n)
+    rng = np.random.default_rng(seed + 500)
+    etf = 100 * np.exp(np.cumsum(rng.normal(0.0004, 0.015, n)))
+    nvda = base[base["symbol"] == "AAA"].assign(symbol="NVDA")
+    return pd.concat(
+        [nvda, base[base["symbol"] == "QQQ"], bars("SOXX", etf, return60=0.1, wick=0.5)],
+        ignore_index=True,
+    )
+
+
 def test_future_shuffle_does_not_change_past_events():
     total = 0
     for seed in range(12):
-        frame = rand_world(seed)
+        frame = rand_etf_world(seed)
         cut = 200
         shuffled = frame.copy()
         rng = np.random.default_rng(seed + 100)
-        mask = (shuffled["symbol"] == "AAA") & (shuffled["session_date_ny"] > SESSIONS[cut])
-        for col in ("close", "open", "high", "low", "volume"):
-            shuffled.loc[mask, col] = rng.permutation(shuffled.loc[mask, col].to_numpy())
-        shuffled.loc[mask, "high"] = shuffled.loc[mask, ["open", "high", "close"]].max(axis=1)
-        shuffled.loc[mask, "low"] = shuffled.loc[mask, ["open", "low", "close"]].min(axis=1)
-        base = key(go(frame), SESSIONS[cut])
-        assert base == key(go(shuffled), SESSIONS[cut])
+        for symbol in ("NVDA", "QQQ", "SOXX"):  # the stock, the benchmark and its signal ETF
+            mask = (shuffled["symbol"] == symbol) & (shuffled["session_date_ny"] > SESSIONS[cut])
+            for col in ("close", "open", "high", "low", "volume"):
+                shuffled.loc[mask, col] = rng.permutation(shuffled.loc[mask, col].to_numpy())
+            shuffled.loc[mask, "high"] = shuffled.loc[mask, ["open", "high", "close"]].max(axis=1)
+            shuffled.loc[mask, "low"] = shuffled.loc[mask, ["open", "low", "close"]].min(axis=1)
+        base = key(go(frame, symbols=("NVDA",)), SESSIONS[cut])
+        assert base == key(go(shuffled, symbols=("NVDA",)), SESSIONS[cut])
         total += len(base)
     assert total > 0
 
 
-def test_replay_start_shift_agrees_on_random_paths():
-    checked = bad = 0
-    for seed in range(200):
+def shift_inconsistency(window, seeds=40):
+    """(inconsistent, checked, trigger days checked) over days beyond one full window."""
+    bad = checked = triggers = 0
+    for seed in range(seeds):
         frame = rand_world(seed)
         full = go(frame).events
-        days = [d for d in pd.to_datetime(full["signal_session"]).dt.date] if len(full) else []
-        days = [*days[:2], SESSIONS[150].date()]  # trigger days plus an ordinary day
-        bad += replay_consistency(frame, CFG, days, window=120, symbols=("AAA",)) * len(days)
+        seen = pd.to_datetime(full["signal_session"]).dt.date if len(full) else []
+        fired = sorted({d for d in seen if SESSIONS.get_loc(pd.Timestamp(d)) > window})
+        days = [*fired[:3], SESSIONS[150].date()]  # trigger days plus an ordinary day
+        bad += round(replay_consistency(frame, CFG, days, window=window, symbols=("AAA",))
+                     * len(days))  # fmt: skip
         checked += len(days)
-    assert checked > 200 and bad / checked <= 0.01
+        triggers += len(days) - 1 if fired else 0
+    return bad, checked, triggers
+
+
+def test_replay_start_shift_is_exactly_consistent_for_long_windows():
+    for window in (40, 60):
+        bad, checked, triggers = shift_inconsistency(window)
+        assert triggers > 0 and bad == 0, (window, bad, checked)
+
+
+def test_replay_start_shift_is_detected_for_a_short_window():
+    bad, _, triggers = shift_inconsistency(5)
+    assert triggers > 0 and bad > 0  # the check can fail: a 5-session window loses setups
 
 
 def test_replay_start_for_scan_is_400_sessions_back():
@@ -466,19 +574,63 @@ def test_dedup_keeps_one_unexited_signal_per_symbol():
 
 
 def test_common_exits_match_buy_the_dip_rules():
-    entry = 100.0 * (1 + CFG.slippage_bps / 1e4)
+    ex = load_common_execution()  # common mode uses Buy-the-Dip's slippage, not CFG's
+    slip, comm = ex.slippage_bps / 1e4, ex.commission_bps / 1e4
+    entry = 100.0 * (1 + slip)
     low = flat() - 0.5
     low[13] = 95.0  # stop = entry - 2 * atr20 = 96.05
     row = outcome(flat(), exits="common", low=low)
     assert (row["exit_reason"], row["exit_session"]) == ("stop", day(13))
-    assert row["exit_price"] == pytest.approx((entry - 4) * (1 - CFG.slippage_bps / 1e4))
-    assert row["r_multiple"] == pytest.approx(
-        ((entry - 4) * (1 - 5e-4) - entry - 2e-4 * (entry + (entry - 4) * (1 - 5e-4))) / 4)
+    sell = (entry - 4) * (1 - slip)
+    assert row["entry_price"] == pytest.approx(entry)
+    assert row["exit_price"] == pytest.approx(sell)
+    assert row["r_multiple"] == pytest.approx((sell - entry - comm * (entry + sell)) / 4)
     high = flat() + 0.5
     high[13] = 107.0  # target = entry + 3 * atr20
     assert outcome(flat(), exits="common", high=high)["exit_reason"] == "target"
     row = outcome(flat(), exits="common")
-    assert (row["exit_reason"], row["exit_session"]) == ("time", day(16))  # 5 sessions after entry
+    assert (row["exit_reason"], row["exit_session"]) == ("time", day(15))  # entry day is day 1
+
+
+def test_common_mode_ignores_trend_pullback_execution_params():
+    ex = load_common_execution()
+    odd = CFG.model_copy(update={"slippage_bps": 77.0, "commission_bps": 55.0, "max_gap_up": 0.5})
+    assert fill_params(odd, "common", None) == fill_params(CFG, "common", None) == (
+        ex.slippage_bps / 1e4, ex.commission_bps / 1e4, ex.maximum_gap_up, ex.maximum_gap_down)
+    a, b = outcome(flat(), exits="common"), evaluate_signal_outcomes(
+        sig(10), ob(flat()), odd, "common", corporate_actions={}).iloc[0]  # fmt: skip
+    assert a["entry_price"] == b["entry_price"] and a["return_pct"] == b["return_pct"]
+    open_ = flat()
+    open_[11] = 94.0  # gap down 6% > maximum_gap_down 5%
+    assert outcome(flat(), exits="common", open_=open_)["entry_status"] == "gap_skip"
+
+
+def test_entry_bar_invalid_is_not_filled():
+    bad = ob(flat())
+    bad.loc[11, "open"] = np.nan
+    row = evaluate_signal_outcomes(sig(10), bad, CFG, "native", corporate_actions={}).iloc[0]
+    assert row["entry_status"] == "entry_invalid" and row["entry_session"] == day(11)
+    stale = ob(flat())
+    stale["is_stale"] = False
+    stale.loc[11, "is_stale"] = True
+    row = evaluate_signal_outcomes(sig(10), stale, CFG, "native", corporate_actions={}).iloc[0]
+    assert row["entry_status"] == "entry_invalid"
+
+
+def test_native_without_atr14_raises():
+    with pytest.raises(ValueError, match="atr14"):
+        evaluate_signal_outcomes(
+            sig(10), ob(flat()).drop(columns="atr14"), CFG, "native", corporate_actions={}
+        )
+
+
+def test_r_floor_uses_half_atr_when_stop_is_tight():
+    close = flat()
+    close[14:] = 90.0
+    row = outcome(close, S=99.9, atr=4.0)  # entry - S ~ 0.15 < 0.5 * atr14 = 2
+    assert abs(row["r_floor"]) < abs(row["r_structural"])
+    wide = outcome(close, S=95.0, atr=1.0)  # entry - S = 5.05 > 0.5
+    assert wide["r_floor"] == pytest.approx(wide["r_structural"])
 
 
 def test_corporate_action_block_and_forced_exit():
@@ -492,3 +644,12 @@ def test_corporate_action_block_and_forced_exit():
     assert (row["exit_reason"], row["exit_session"]) == ("corporate_action", day(39))
     assert row["exit_price"] == pytest.approx(close[39] * (1 - CFG.slippage_bps / 1e4))
     assert sum(res.attrs["dropped"].values()) == 2
+
+
+def test_trigger_on_the_as_of_day_is_in_the_json_as_pending():
+    res = go(world(PATH), end=day(49))  # the trigger is the last bar: no entry bar yet
+    assert res.outcomes["entry_status"].tolist() == ["pending"]
+    rows = json.loads(res.to_json())
+    assert [(r["entry_status"], r["signal_session"][:10]) for r in rows] == [
+        ("pending", day(49).isoformat())
+    ]

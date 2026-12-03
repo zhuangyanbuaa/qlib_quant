@@ -15,6 +15,7 @@ from typer.core import TyperGroup
 from quant_system import __version__
 from quant_system.backtest.daily_scan import run_daily_scan_research
 from quant_system.backtest.levels_validation import prepare_features, run_levels_validation
+from quant_system.backtest.signal_report import STRATEGIES, run_signal_comparison
 from quant_system.backtest.workflow import (
     load_feature_history,
     run_backtest_workflow,
@@ -87,7 +88,7 @@ from quant_system.settings import PROJECT_ROOT, get_settings
 from quant_system.storage.duckdb import DuckDBAnalytics
 from quant_system.storage.parquet import ParquetRepository
 from quant_system.storage.sqlite import OperationsRegistry
-from quant_system.strategy.config import load_buy_the_dip_config
+from quant_system.strategy.config import load_buy_the_dip_config, load_trend_pullback_config
 from quant_system.strategy.leverage_overlay import (
     load_leverage_overlay_config,
     load_leverage_overlay_universe_config,
@@ -1115,6 +1116,75 @@ def backtest_levels_validation(
         progress=lambda message: typer.echo(message, err=True),
     )
     typer.echo(json.dumps({"verdict": report["checkpoint_2b"], "report": str(out_dir)}, indent=2))
+
+
+@backtest_app.command("signals")
+def backtest_signals(
+    strategy: Annotated[str, typer.Option("--strategy", help="trend_pullback or buy_the_dip.")],
+    basket: Annotated[str, typer.Option("--basket", help="Backtest basket: A or B.")],
+    snapshot: Annotated[str, typer.Option("--snapshot", help="Price snapshot run_id.")],
+    exits: Annotated[str, typer.Option("--exits", help="common or native.")] = "common",
+    start: Annotated[datetime | None, typer.Option("--start")] = None,
+    end: Annotated[datetime | None, typer.Option("--end")] = None,
+) -> None:
+    """Compare single-entry signal outcomes of trend_pullback and buy_the_dip (Phase 3.8)."""
+    basket = basket.upper()
+    if basket not in ("A", "B"):
+        raise typer.BadParameter("--basket must be A or B")
+    if strategy not in STRATEGIES:
+        raise typer.BadParameter(f"--strategy must be one of {STRATEGIES}")
+    if exits not in ("common", "native"):
+        raise typer.BadParameter("--exits must be common or native")
+    if strategy == "buy_the_dip" and exits != "common":
+        raise typer.BadParameter("buy_the_dip supports --exits common only")
+    data_dir = get_settings().resolved_data_dir
+    manifest = json.loads(
+        (data_dir / "research" / "price_snapshots" / snapshot / "manifest.json").read_text()
+    )
+    sector_map = load_sector_signal_map()
+    core = load_backtest_core_config(sector_map=sector_map)
+    members = [m for m in core.symbols if m.basket == basket]
+    symbols = tuple(
+        dict.fromkeys(
+            [m.symbol for m in members]
+            + [sector_map.signal_etf(m.sector) for m in members]
+            + ["QQQ", "SPY", "^VIX"]
+        )
+    )
+    first = start.date() if start else date(2010, 3, 1)
+    last = end.date() if end else date.fromisoformat(manifest["end"])
+    features = load_feature_history(
+        repository=ParquetRepository(data_dir),
+        database_path=data_dir / "db" / "signals_backtest.duckdb",
+        symbols=symbols,
+        benchmark_symbol="QQQ",
+        start=first,
+        end=last,
+        snapshot_run_id=snapshot,
+        critical_gap_policy="block_session",
+    )
+    report, out_dir = run_signal_comparison(
+        strategy=strategy,
+        exits=exits,
+        basket=basket,
+        snapshot_run_id=snapshot,
+        features=features,
+        cfg=load_trend_pullback_config(
+            PROJECT_ROOT / "configs" / "strategy" / "trend_pullback.yaml"
+        ),
+        core=core,
+        sector_map=sector_map,
+        data_dir=data_dir,
+        start=first,
+        end=last,
+        progress=lambda message: typer.echo(message, err=True),
+    )
+    typer.echo(
+        json.dumps(
+            {"run_id": report["run_id"], "signals": report["signals"], "report": str(out_dir)},
+            indent=2,
+        )
+    )
 
 
 @backtest_app.command("run")
