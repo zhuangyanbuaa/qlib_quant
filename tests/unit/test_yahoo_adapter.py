@@ -92,7 +92,7 @@ def test_adapter_rejects_tiny_ohlc_violations_before_domain_validation(column, v
 def test_adapter_version_records_normalization_revision(monkeypatch) -> None:
     monkeypatch.setattr("quant_system.ingestion.yahoo.version", lambda _package: "1.2.3")
 
-    assert YahooFinancePriceAdapter().version == "yfinance-1.2.3/adapter-4"
+    assert YahooFinancePriceAdapter().version == "yfinance-1.2.3/adapter-5"
 
 
 def test_padded_symbol_is_empty_and_action_only_is_separate():

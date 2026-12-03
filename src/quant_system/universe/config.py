@@ -260,3 +260,132 @@ def load_raw_candidate_pool_config(path: Path) -> RawCandidatePoolConfig:
     if not isinstance(payload, dict):
         raise ValueError(f"raw candidate pool config must be a mapping: {path}")
     return RawCandidatePoolConfig.model_validate(payload)
+
+
+class SectorSignalMapConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: str
+    default: str
+    sector_signal_etf: dict[str, str]
+    theme_sector: dict[str, str] = {}
+    symbol_sector: dict[str, str] = {}
+
+    @model_validator(mode="after")
+    def themes_use_known_sectors(self) -> SectorSignalMapConfig:
+        for name in ("theme_sector", "symbol_sector"):
+            unknown = sorted(set(getattr(self, name).values()) - set(self.sector_signal_etf))
+            if unknown:
+                raise ValueError(f"{name} uses sectors without a signal ETF: {unknown}")
+        return self
+
+    def signal_etf(self, sector: str | None) -> str:
+        return self.sector_signal_etf.get(sector or "", self.default)
+
+    def sector_for_theme(self, theme: str | None) -> str | None:
+        return self.theme_sector.get(theme or "")
+
+
+class CorporateActionConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    date: date
+    type: Literal["spinoff", "merger_spinoff"]
+    verified: bool
+    note: str
+
+
+class BacktestCoreMemberConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    symbol: str
+    sector: str
+    basket: Literal["A", "B"]
+    selection_note: str
+    corporate_actions: tuple[CorporateActionConfig, ...] = ()
+
+    @field_validator("symbol")
+    @classmethod
+    def normalize_symbol(cls, value: str) -> str:
+        return value.upper()
+
+    @model_validator(mode="after")
+    def actions_sorted_by_date(self) -> BacktestCoreMemberConfig:
+        dates = [a.date for a in self.corporate_actions]
+        if dates != sorted(dates):
+            raise ValueError(f"{self.symbol} corporate_actions must be sorted by date")
+        return self
+
+
+class BacktestCoreConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: str
+    universe_type: Literal["RESEARCH_BACKTEST_BASKET"]
+    description: str
+    symbols: tuple[BacktestCoreMemberConfig, ...]
+
+    @model_validator(mode="after")
+    def symbols_are_unique(self) -> BacktestCoreConfig:
+        names = [member.symbol for member in self.symbols]
+        if len(names) != len(set(names)):
+            raise ValueError("backtest core symbols must be unique")
+        return self
+
+    def validate_sectors(self, sector_map: SectorSignalMapConfig) -> None:
+        unknown = sorted({m.sector for m in self.symbols} - set(sector_map.sector_signal_etf))
+        if unknown:
+            raise ValueError(f"backtest core sectors missing from sector_signal_map: {unknown}")
+
+
+DEFAULT_SECTOR_SIGNAL_MAP_PATH = PROJECT_ROOT / "configs/strategy/sector_signal_map.yaml"
+DEFAULT_BACKTEST_CORE_PATH = PROJECT_ROOT / "configs/universe/backtest_core.yaml"
+
+
+def _load_mapping(path: Path, label: str) -> dict:
+    with path.open(encoding="utf-8") as handle:
+        payload = yaml.safe_load(handle)
+    if not isinstance(payload, dict):
+        raise ValueError(f"{label} must be a mapping: {path}")
+    return payload
+
+
+def load_sector_signal_map(path: Path = DEFAULT_SECTOR_SIGNAL_MAP_PATH) -> SectorSignalMapConfig:
+    return SectorSignalMapConfig.model_validate(_load_mapping(path, "sector signal map"))
+
+
+def load_backtest_core_config(
+    path: Path = DEFAULT_BACKTEST_CORE_PATH,
+    sector_map: SectorSignalMapConfig | None = None,
+) -> BacktestCoreConfig:
+    config = BacktestCoreConfig.model_validate(_load_mapping(path, "backtest core config"))
+    config.validate_sectors(sector_map or load_sector_signal_map())
+    return config
+
+
+def signal_backfill_symbols(sector_map: SectorSignalMapConfig) -> tuple[str, ...]:
+    etfs = (*sector_map.sector_signal_etf.values(), sector_map.default)
+    return tuple(dict.fromkeys((*etfs, "^VIX", "SPY", "QQQ")))
+
+
+SIGNAL_BACKFILL_SYMBOLS = signal_backfill_symbols(load_sector_signal_map())
+
+
+def resolve_signal_etf(
+    symbol: str,
+    theme: str | None,
+    *,
+    sector_map: SectorSignalMapConfig | None = None,
+    core: BacktestCoreConfig | None = None,
+) -> str:
+    """Signal ETF by priority: core member sector > symbol_sector > theme_sector > default."""
+    sector_map = sector_map or load_sector_signal_map()
+    core = core or load_backtest_core_config(sector_map=sector_map)
+    symbol = symbol.upper()
+    sector = next((m.sector for m in core.symbols if m.symbol == symbol), None)
+    sector = sector or sector_map.symbol_sector.get(symbol) or sector_map.sector_for_theme(theme)
+    return sector_map.signal_etf(sector)
+
+
+def backtest_core_backfill_symbols(config: BacktestCoreConfig) -> tuple[str, ...]:
+    return tuple(dict.fromkeys((*SIGNAL_BACKFILL_SYMBOLS, *(m.symbol for m in config.symbols))))

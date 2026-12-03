@@ -85,7 +85,13 @@ from quant_system.strategy.leverage_overlay import (
     load_leverage_overlay_config,
     load_leverage_overlay_universe_config,
 )
-from quant_system.universe.config import load_daily_digest_config, load_watchlist_config
+from quant_system.universe.config import (
+    backtest_core_backfill_symbols,
+    load_backtest_core_config,
+    load_daily_digest_config,
+    load_sector_signal_map,
+    load_watchlist_config,
+)
 
 
 class PriceGateGroup(TyperGroup):
@@ -475,6 +481,28 @@ def price_range(symbol: str) -> None:
     )
 
 
+@data_app.command("show-backtest-core")
+def show_backtest_core() -> None:
+    """Print the backtest baskets, signal ETFs and planned backfill symbols (no download)."""
+    sector_map = load_sector_signal_map()
+    core = load_backtest_core_config(sector_map=sector_map)
+    typer.echo(f"{core.universe_type} v{core.version}")
+    for basket in ("A", "B"):
+        typer.echo(f"basket {basket}:")
+        for member in (m for m in core.symbols if m.basket == basket):
+            etf = sector_map.signal_etf(member.sector)
+            typer.echo(f"  {member.symbol:<6} {member.sector:<24} signal={etf}")
+    typer.echo("corporate actions:")
+    for member in core.symbols:
+        for action in member.corporate_actions:
+            status = "verified" if action.verified else "UNVERIFIED"
+            typer.echo(
+                f"  {member.symbol:<6} {action.date} {action.type} [{status}] {action.note}"
+            )
+    symbols = backtest_core_backfill_symbols(core)
+    typer.echo(f"backfill symbols ({len(symbols)}): {','.join(symbols)}")
+
+
 @data_app.command("update-prices")
 def update_prices(
     symbols: Annotated[
@@ -514,8 +542,23 @@ def update_prices(
             "only changed bars are written.",
         ),
     ] = False,
+    backfill_start: Annotated[
+        datetime | None,
+        typer.Option(
+            "--backfill-start",
+            formats=["%Y-%m-%d"],
+            help="Extend history back to this date; requires --symbols.",
+        ),
+    ] = None,
 ) -> None:
     """Incrementally update completed daily bars and emit a quality report."""
+    if backfill_start is not None and not symbols:
+        raise typer.BadParameter("--backfill-start requires --symbols")
+    if (
+        backfill_start is not None
+        and backfill_start.date() > NyseSessionClock().latest_completed_session(datetime.now(UTC))
+    ):
+        raise typer.BadParameter("--backfill-start is later than the expected latest session")
     try:
         with pipeline_lock(get_settings().resolved_data_dir):
             selected_modes = sum(bool(value) for value in (symbols, all_stored, universe_path))
@@ -566,7 +609,11 @@ def update_prices(
                 report_directory=settings.resolved_data_dir / "reports" / "quality",
                 config=source_settings.to_update_config(),
             )
-            report, report_path = service.run(requested, full_refresh=full_refresh)
+            report, report_path = service.run(
+                requested,
+                full_refresh=full_refresh,
+                backfill_start=backfill_start.date() if backfill_start else None,
+            )
             output = report.to_dict()
             output["report_path"] = str(report_path)
             typer.echo(json.dumps(output, indent=2, sort_keys=True))
@@ -951,7 +998,8 @@ def backtest_daily_scan(
         repository=ParquetRepository(settings.resolved_data_dir),
         database_path=settings.resolved_data_dir / "db" / "daily_scan_research.duckdb",
         report_root=settings.resolved_data_dir / "reports" / "backtests",
-        start=start.date(), end=end.date(),
+        start=start.date(),
+        end=end.date(),
         strategy_config=load_buy_the_dip_config(
             PROJECT_ROOT / "configs" / "strategy" / "buy_the_dip.yaml"
         ),
