@@ -76,3 +76,39 @@ def load_buy_the_dip_config(path: Path) -> BuyTheDipConfig:
     if config.strategy.minimum_atr_drawdown > config.strategy.maximum_atr_drawdown:
         raise ValueError("minimum_atr_drawdown must not exceed maximum_atr_drawdown")
     return config
+
+
+class TrendPullbackConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    benchmark_symbol: str = "QQQ"
+    yellow_maximum_ma50_decline: float = Field(ge=0)
+    min_average_dollar_volume: float = Field(gt=0)
+    minimum_ma50_slope: float
+    minimum_relative_return_60: float
+    extra_etf_symbols: tuple[str, ...] = ()
+    pivot_l: int = Field(ge=1)
+    top_lookback: int = Field(ge=1)
+    pb_min: float = Field(ge=0, le=1)
+    pb_max: float = Field(ge=0, le=1)
+    setup_window: int = Field(ge=1)
+    hl_window: int = Field(ge=1)
+    breakout_volume_mult: float = Field(gt=0)
+    stop_atr_buffer: float = Field(ge=0)
+    max_entry_atr: float = Field(gt=0)
+    max_gap_up: float = Field(ge=0)
+    slippage_bps: float = Field(ge=0)
+    commission_bps: float = Field(ge=0)
+    trail_atr: float = Field(gt=0)
+    max_hold: int = Field(ge=1)
+
+
+def load_trend_pullback_config(path: Path) -> TrendPullbackConfig:
+    with path.open(encoding="utf-8") as handle:
+        payload = yaml.safe_load(handle)
+    if not isinstance(payload, dict):
+        raise ValueError(f"strategy config must be a mapping: {path}")
+    config = TrendPullbackConfig.model_validate(payload)
+    if config.pb_min > config.pb_max:
+        raise ValueError("pb_min must not exceed pb_max")
+    return config
