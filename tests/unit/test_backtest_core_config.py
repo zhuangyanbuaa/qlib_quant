@@ -68,8 +68,8 @@ def test_show_backtest_core_cli_prints_without_download():
     assert result.exit_code == 0
     assert "basket B:" in result.stdout
     assert "signal=SOXX" in result.stdout
-    assert "IBM" in result.stdout and "Kyndryl" in result.stdout
-    assert "UNVERIFIED" in result.stdout
+    assert "IBM" in result.stdout and "price artifact confirmed" in result.stdout
+    assert "UNVERIFIED" not in result.stdout and "2022-04-11" in result.stdout
     assert "backfill symbols (" in result.stdout and "^VIX" in result.stdout
 
 
@@ -111,4 +111,4 @@ def test_mixed_themes_removed_and_actions_validated():
     with pytest.raises(ValidationError):
         BacktestCoreConfig.model_validate(core(bad_type))
     real = load_backtest_core_config()
-    assert all(not a.verified for x in real.symbols for a in x.corporate_actions)
+    assert all(a.verified for x in real.symbols for a in x.corporate_actions)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 from pathlib import Path
+from typing import Literal
 from uuid import UUID, uuid4
 
 import pandas as pd
@@ -14,11 +15,16 @@ from quant_system.backtest.reports import BacktestArtifacts, write_backtest_repo
 from quant_system.backtest.stress import run_stress_grid
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.features.point_in_time import build_point_in_time_features
-from quant_system.quality.prices import critical_symbols, require_critical_prices
+from quant_system.quality.prices import (
+    PriceDataBlocked,
+    critical_symbols,
+    require_critical_prices,
+)
 from quant_system.sentiment.coverage import load_coverage
 from quant_system.sentiment.risk import NewsRiskAssessment, assess_news_risk
 from quant_system.storage.duckdb import DuckDBAnalytics
 from quant_system.storage.parquet import ParquetRepository
+from quant_system.storage.snapshots import read_price_snapshot
 from quant_system.strategy.buy_the_dip import BuyTheDipStrategy
 from quant_system.strategy.config import BuyTheDipConfig
 from quant_system.universe.lifecycle import LifecycleResolver, apply_lifecycle_quality
@@ -33,18 +39,39 @@ def load_feature_history(
     start: date,
     end: date,
     warmup_calendar_days: int = 450,
+    snapshot_run_id: str | None = None,
+    critical_gap_policy: Literal["raise", "block_session"] = "raise",
 ) -> pd.DataFrame:
-    """Load enough pre-start history to build 200-session causal features."""
+    """Load enough pre-start history to build 200-session causal features.
+
+    With critical_gap_policy="block_session", a non-final session whose critical
+    prices are missing (no bar) or fail quality is not raised but listed in
+    attrs["blocked_critical_sessions"]; all its rows get critical_prices_available=False.
+    """
+    if critical_gap_policy not in ("raise", "block_session"):
+        raise ValueError(f"unknown critical_gap_policy: {critical_gap_policy}")
+    if critical_gap_policy == "block_session" and snapshot_run_id is None:
+        raise ValueError("block_session requires snapshot_run_id")
     clock = NyseSessionClock()
     requested = tuple(sorted(set(symbols) | set(critical_symbols(benchmark_symbol))))
-    with DuckDBAnalytics(database_path, repository.daily_prices_root) as analytics:
-        analytics.refresh_views()
-        prices = analytics.query_price_versions(
+    if snapshot_run_id is not None:
+        prices = read_price_snapshot(
+            repository.data_root,
+            snapshot_run_id,
             requested,
             start_date=start - timedelta(days=warmup_calendar_days),
             end_date=end,
             cutoff_utc=clock.available_at_utc(end),
         )
+    else:
+        with DuckDBAnalytics(database_path, repository.daily_prices_root) as analytics:
+            analytics.refresh_views()
+            prices = analytics.query_price_versions(
+                requested,
+                start_date=start - timedelta(days=warmup_calendar_days),
+                end_date=end,
+                cutoff_utc=clock.available_at_utc(end),
+            )
     features = build_point_in_time_features(prices, benchmark_symbol=benchmark_symbol, clock=clock)
     features = apply_lifecycle_quality(features, LifecycleResolver.from_repository(repository))
     if not features.empty:
@@ -60,13 +87,24 @@ def load_feature_history(
             .fillna(False)
             .astype(bool)
         )
+    blocked: list[str] = []
     for session in clock.calendar.sessions_in_range(start, end):
-        require_critical_prices(
-            features,
-            session=session.date(),
-            benchmark_symbol=benchmark_symbol,
-            clock=clock,
-        )
+        try:
+            require_critical_prices(
+                features,
+                session=session.date(),
+                benchmark_symbol=benchmark_symbol,
+                clock=clock,
+            )
+        except PriceDataBlocked:
+            # The final session may never be skipped silently.
+            if critical_gap_policy == "raise" or session.date() == end:
+                raise
+            blocked.append(session.date().isoformat())
+    if blocked and not features.empty:
+        day = pd.to_datetime(features["session_date_ny"]).dt.date.map(lambda d: d.isoformat())
+        features.loc[day.isin(blocked), "critical_prices_available"] = False
+    features.attrs["blocked_critical_sessions"] = blocked
     return features
 
 
