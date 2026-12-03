@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from quant_system.domain.clocks import NyseSessionClock
 
@@ -63,16 +63,19 @@ class LevelsConfig(BaseModel):
     grade_a: float = Field(default=8.0, gt=0)
     grade_b: float = Field(default=5.0, gt=0)
 
+    @model_validator(mode="after")
+    def grades_ordered(self) -> LevelsConfig:
+        if self.grade_b > self.grade_a:
+            raise ValueError("grade_b must not exceed grade_a")
+        return self
+
 
 def load_levels_config(path: Path) -> LevelsConfig:
     with path.open(encoding="utf-8") as handle:
         payload = yaml.safe_load(handle)
     if not isinstance(payload, dict):
         raise ValueError(f"levels config must be a mapping: {path}")
-    config = LevelsConfig.model_validate(payload)
-    if config.grade_b > config.grade_a:
-        raise ValueError("grade_b must not exceed grade_a")
-    return config
+    return LevelsConfig.model_validate(payload)
 
 
 @dataclass(frozen=True)
@@ -160,7 +163,7 @@ def prepare_level_arrays(features: pd.DataFrame, symbol: str) -> LevelArrays:
         high=col("high"), low=col("low"), close=col("close"), volume=col("volume"),
         atr=col("atr14"), vol_ma=col("vol_ma20"),
         ma=np.vstack([col(c) for c in _MA_COLUMNS]) if len(frame) else np.empty((3, 0)),
-        critical=frame["critical_prices_available"].to_numpy(bool),
+        critical=frame["critical_prices_available"].fillna(False).to_numpy(bool),
         pv_conf=conf[order], pv_high=kind[order], pv_price=price[order], pv_row=prow[order],
     )  # fmt: skip
 
@@ -197,12 +200,15 @@ def _significant(arrays: LevelArrays, a: int, b: int, config: LevelsConfig) -> l
     return kept
 
 
-def _all_run(cond: np.ndarray, k: int) -> np.ndarray:
+def _all_run(cond: np.ndarray, k: int, ordinal: np.ndarray) -> np.ndarray:
+    """True where the last k rows all satisfy cond and are consecutive sessions."""
     if k == 1:
         return cond
     cs = np.concatenate([[0], np.cumsum(cond)])
     idx = np.arange(len(cond)) + 1
-    return cond & (idx >= k) & (cs[idx] - cs[np.maximum(idx - k, 0)] == k)
+    lag = np.maximum(idx - k, 0)
+    adjacent = ordinal - ordinal[np.maximum(idx - k, 0)] == k - 1
+    return cond & (idx >= k) & (cs[idx] - cs[lag] == k) & adjacent
 
 
 def _build_point(arrays: LevelArrays, p: int, t: int, config: LevelsConfig) -> _Point | None:
@@ -213,8 +219,8 @@ def _build_point(arrays: LevelArrays, p: int, t: int, config: LevelsConfig) -> _
     spike = arrays.volume[sl] >= config.break_vol_mult * arrays.vol_ma[sl]
     up, dn = close > price + buf, close < price - buf
     ok = {
-        True: _all_run(up, config.confirm_days) | (up & spike),
-        False: _all_run(dn, config.confirm_days) | (dn & spike),
+        True: _all_run(up, config.confirm_days, arrays.ordinal[sl]) | (up & spike),
+        False: _all_run(dn, config.confirm_days, arrays.ordinal[sl]) | (dn & spike),
     }
     flips, pos, want_up, flip_days = 0, 0, is_high, []
     while True:
@@ -291,7 +297,10 @@ def _grade(strength: float, config: LevelsConfig) -> str:
 
 
 def levels_at(arrays: LevelArrays, t_index: int, config: LevelsConfig) -> list[Zone]:
-    """Zones at row t_index, reading only rows in the last `lookback` sessions up to t."""
+    """Zones at row t_index, reading only rows in the last `lookback` sessions up to t.
+
+    Does not check `critical[t]`; validation code must go through `compute_levels_series`.
+    """
     t = t_index
     atr_t, close_t = arrays.atr[t], arrays.close[t]
     if not (np.isfinite(atr_t) and atr_t > 0 and np.isfinite(close_t)):
@@ -326,7 +335,11 @@ def levels_at(arrays: LevelArrays, t_index: int, config: LevelsConfig) -> list[Z
 
     for g, (lower, center, upper), mas in zip(groups, bounds, ma_inside, strict=True):
         touch_rows = np.unique(np.concatenate([p.touch_rows for p in g]).astype(int))
-        touches = 0 if not len(touch_rows) else 1 + int((np.diff(touch_rows) > 1).sum())
+        touches = (
+            0
+            if not len(touch_rows)
+            else 1 + int((np.diff(arrays.ordinal[touch_rows]) > 1).sum())
+        )
         recent = [arrays.ordinal[p.pivot_row if p.pivot_row >= 0 else p.conf] for p in g]
         if len(touch_rows):
             recent.append(arrays.ordinal[touch_rows[-1]])
@@ -352,7 +365,7 @@ def levels_at(arrays: LevelArrays, t_index: int, config: LevelsConfig) -> list[Z
             lower=lower, center=value, upper=upper, role=role(lower, upper),
             strength=float(weight), grade="C",  # MA-only zones are capped at C
             sources=("ma",), n_points=0, touches=0, flip_count=0,
-            dist_atr=float((value - close_t) / atr_t), first_seen=t, last_tested=-1,
+            dist_atr=float((value - close_t) / atr_t), first_seen=-1, last_tested=-1,  # -1 -> NaT
         ))  # fmt: skip
     return sorted(zones, key=lambda z: z.center)
 
@@ -449,7 +462,7 @@ def nearest(levels: pd.DataFrame, side: str, min_grade: str = "B") -> pd.Series 
 def reward_risk(levels: pd.DataFrame, price: float, stop: float) -> float:
     """Distance to the nearest B+ resistance above price (its lower edge) / (price - stop)."""
     if price <= stop:
-        raise ValueError("price must be above stop")
+        return float("nan")
     big = levels["grade"].map(_GRADE_RANK) >= _GRADE_RANK["B"]
     ceiling = levels[big & (levels["lower"] > price)]
     if ceiling.empty:

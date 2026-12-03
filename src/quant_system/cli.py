@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID, uuid4
@@ -14,7 +14,12 @@ from typer.core import TyperGroup
 
 from quant_system import __version__
 from quant_system.backtest.daily_scan import run_daily_scan_research
-from quant_system.backtest.workflow import run_backtest_workflow, scan_workflow
+from quant_system.backtest.levels_validation import prepare_features, run_levels_validation
+from quant_system.backtest.workflow import (
+    load_feature_history,
+    run_backtest_workflow,
+    scan_workflow,
+)
 from quant_system.decision.gates import (
     latest_report_path,
     run_open_gate_workflow,
@@ -44,6 +49,7 @@ from quant_system.decision.workbench import run_daily_workbench_workflow
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.domain.companies import ReviewedCompanyMapping
 from quant_system.domain.securities import SecurityLifecycleEvent
+from quant_system.features.levels import load_levels_config
 from quant_system.ingestion.budgets import SQLiteDailyCallBudget
 from quant_system.ingestion.config import (
     load_news_source_settings,
@@ -1058,6 +1064,57 @@ def backtest_daily_scan(
         progress=lambda message: typer.echo(message, err=True),
     )
     typer.echo(json.dumps(summary, ensure_ascii=False, indent=2))
+
+
+@backtest_app.command("levels-validation")
+def backtest_levels_validation(
+    basket: Annotated[str, typer.Option("--basket", help="Backtest basket: A or B.")],
+    snapshot: Annotated[str, typer.Option("--snapshot", help="Price snapshot run_id.")],
+    start: Annotated[datetime | None, typer.Option("--start")] = None,
+    end: Annotated[datetime | None, typer.Option("--end")] = None,
+) -> None:
+    """Check whether the support/resistance level table holds better than controls."""
+    basket = basket.upper()
+    if basket not in ("A", "B"):
+        raise typer.BadParameter("--basket must be A or B")
+    settings = get_settings()
+    data_dir = settings.resolved_data_dir
+    manifest = json.loads(
+        (data_dir / "research" / "price_snapshots" / snapshot / "manifest.json").read_text()
+    )
+    sector_map = load_sector_signal_map()
+    core = load_backtest_core_config(sector_map=sector_map)
+    members = [m for m in core.symbols if m.basket == basket]
+    symbols = tuple(
+        dict.fromkeys(
+            [m.symbol for m in members] + [sector_map.signal_etf(m.sector) for m in members]
+        )
+    )
+    first = start.date() if start else date(2010, 1, 1)
+    last = end.date() if end else date.fromisoformat(manifest["end"])
+    repository = ParquetRepository(data_dir)
+    features = load_feature_history(
+        repository=repository,
+        database_path=data_dir / "db" / "levels_validation.duckdb",
+        symbols=symbols,
+        benchmark_symbol="QQQ",
+        start=first,
+        end=last,
+        snapshot_run_id=snapshot,
+        critical_gap_policy="block_session",
+    )
+    report, out_dir = run_levels_validation(
+        basket=basket,
+        snapshot_run_id=snapshot,
+        features=prepare_features(features, symbols),
+        symbols=symbols,
+        cfg=load_levels_config(PROJECT_ROOT / "configs" / "strategy" / "levels.yaml"),
+        data_dir=data_dir,
+        start=first,
+        end=last,
+        progress=lambda message: typer.echo(message, err=True),
+    )
+    typer.echo(json.dumps({"verdict": report["checkpoint_2b"], "report": str(out_dir)}, indent=2))
 
 
 @backtest_app.command("run")

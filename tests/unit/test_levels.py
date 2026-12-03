@@ -1,3 +1,4 @@
+import dataclasses
 import time
 
 import numpy as np
@@ -8,6 +9,7 @@ from quant_system.domain.clocks import NyseSessionClock
 from quant_system.features.levels import (
     LevelArrays,
     LevelsConfig,
+    _rows,
     compute_levels,
     compute_levels_series,
     levels_at,
@@ -172,14 +174,84 @@ def test_reward_risk_cases():
     )
     assert reward_risk(levels, 100.0, 95.0) == pytest.approx(15 / 5)  # C-grade 108 ignored
     assert reward_risk(levels.iloc[:2], 100.0, 95.0) == float("inf")
-    with pytest.raises(ValueError):
-        reward_risk(levels, 95.0, 95.0)
+    assert np.isnan(reward_risk(levels, 95.0, 95.0))
+    assert np.isnan(reward_risk(levels, 94.0, 95.0))
     levels["role"] = ["support", "resistance", "resistance"]
     levels["dist_atr"] = [-4.0, 8.0, 15.0]
     assert nearest(levels, "above", "B")["lower"] == 115.0
     assert nearest(levels, "below", "A")["lower"] == 96.0
     assert nearest(levels, "below", "C")["lower"] == 96.0
     assert nearest(levels.iloc[1:2], "above", "B") is None
+
+
+def test_config_rejects_inverted_grades():
+    with pytest.raises(ValueError, match="grade_b"):
+        LevelsConfig(grade_a=4.0, grade_b=5.0)
+
+
+def test_swing_low_flips_to_resistance():
+    (z,) = flip_zone({("close", slice(10, None)): 88.0}, pv=((5, "low", 90.0, 2),))
+    assert z.flip_count == 1 and z.sources == ("flip",) and z.role == "resistance"
+
+
+def test_touch_cap_truncates_strength_not_count():
+    rows = (8, 10, 12, 14, 16, 18)
+    e = {}
+    for r_ in rows:
+        e[("low", r_)], e[("high", r_)] = 110.2, 112.0
+    (z,) = flip_zone(e)
+    assert z.touches == 6
+    assert z.strength == pytest.approx((3 + 4 + 1) * 0.5 ** (12 / 60))
+
+
+def test_window_start_is_inclusive():
+    cfg = LevelsConfig(lookback=20)  # t=30 -> window rows 11..30
+    assert centers(levels_at(make_arrays(pivots=[(11, "high", 110.0, 8)]), 30, cfg)) == [110.0]
+    assert levels_at(make_arrays(pivots=[(10, "high", 110.0, 7)]), 30, cfg) == []
+
+
+def test_ma_on_zone_boundary_joins_zone_just_outside_does_not():
+    pv = [(5, "high", 110.0, 2)]  # zone 109.75..110.25
+    on = levels_at(make_arrays(pivots=pv, ma=(110.25, np.nan, np.nan)), 30, CFG)
+    assert len(on) == 1 and on[0].sources == ("ma", "pivot")
+    off = levels_at(make_arrays(pivots=pv, ma=(110.2501, np.nan, np.nan)), 30, CFG)
+    assert len(off) == 2 and off[1].sources == ("ma",)
+
+
+def test_same_day_confirmed_points_are_not_compared():
+    pv = [(5, "high", 110.0, 2), (5, "low", 109.8, 2)]
+    (z,) = levels_at(make_arrays(pivots=pv), 30, CFG)
+    assert z.n_points == 2
+
+
+def test_ma_only_zone_first_seen_is_nat():
+    rows = _rows(make_arrays(ma=(125.0, np.nan, np.nan)), 30, CFG)
+    assert len(rows) == 1 and pd.isna(rows[0]["first_seen"])
+
+
+def test_confirm_days_boundary_day_two_at_t_plus_one():
+    two = LevelsConfig(confirm_days=2)
+    e = {("close", slice(10, None)): 112.0}
+    assert flip_zone(e, cfg=two, t=10)[0].flip_count == 0  # only day 1 seen
+    assert flip_zone(e, cfg=two, t=11)[0].flip_count == 1
+
+
+def test_adjacency_uses_session_ordinals_not_rows():
+    two = LevelsConfig(confirm_days=2)
+
+    def gapped(arrays, row):  # a missing session between row-1 and row
+        ordinal = arrays.ordinal.copy()
+        ordinal[row:] += 1
+        return dataclasses.replace(arrays, ordinal=ordinal)
+
+    e = {("close", slice(10, 12)): 112.0, ("close", slice(12, None)): 110.0}
+    base = make_arrays(pivots=[(5, "high", 110.0, 2)], edits=e)
+    assert levels_at(gapped(base, 11), 30, two)[0].flip_count == 0
+    assert levels_at(base, 30, two)[0].flip_count == 1
+    t = {("low", 8): 110.2, ("high", 8): 112.0, ("low", 9): 110.2, ("high", 9): 112.0}
+    arrays = make_arrays(pivots=[(5, "high", 110.0, 2)], edits=t)
+    assert levels_at(arrays, 30, CFG)[0].touches == 1
+    assert levels_at(gapped(arrays, 9), 30, CFG)[0].touches == 2
 
 
 # --- full-pipeline properties on a random walk ---------------------------------------
@@ -220,21 +292,22 @@ def test_stateless_full_history_equals_truncated():
         asof = df["session_date_ny"].iloc[t]
         a, b = compute_levels(full, "AAA", asof), compute_levels(cut, "AAA", asof)
         seen += len(a)
-        pd.testing.assert_frame_equal(a, b, check_exact=False, rtol=1e-6)
+        pd.testing.assert_frame_equal(a, b, check_exact=False, rtol=1e-9)
     assert seen > 10
 
 
-def test_future_shuffle_and_deletion_do_not_change_table():
+@pytest.mark.parametrize("cfg", [CFG, LevelsConfig(confirm_days=2)])
+def test_future_shuffle_and_deletion_do_not_change_table(cfg):
     df = walk(1)
     t = 600
-    base = compute_levels(featurize(df), "AAA", df["session_date_ny"].iloc[t])
+    base = compute_levels(featurize(df), "AAA", df["session_date_ny"].iloc[t], cfg)
     shuffled = df.copy()
     cols = ["open", "high", "low", "close", "volume"]
     future = shuffled.loc[t + 1 :, cols].sample(frac=1, random_state=5)
     shuffled.loc[t + 1 :, cols] = future.to_numpy()
     cut = df.iloc[: t + 1]
     for variant in (shuffled, cut):
-        got = compute_levels(featurize(variant), "AAA", df["session_date_ny"].iloc[t])
+        got = compute_levels(featurize(variant), "AAA", df["session_date_ny"].iloc[t], cfg)
         pd.testing.assert_frame_equal(base, got)
     assert len(base) > 3
 
