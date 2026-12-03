@@ -489,6 +489,27 @@ CLI `backtest signals --strategy trend_pullback|buy_the_dip --exits common|nativ
 
 ---
 
+### 检查点 3 结果（2026-12-04，自动执行）：**不通过 → 跳过 Phase 4**
+
+快照 0ce41132，2010-03 至 2026-12，common 口径下两个策略都使用 buy_the_dip.yaml 的执行参数（持有期含入场日，与 engine 一致）。
+buy-the-dip 的成交路径与 BacktestEngine 逐笔交叉测试一致。
+
+| | TP 信号数 | BTD 信号数 | TP R 均值 / 中位 / 截尾 | BTD R 均值 / 中位 / 截尾 |
+|---|---|---|---|---|
+| 篮子 A | 722 | 142 | −0.052 / −0.036 / −0.048 | +0.086 / +0.089 / +0.088 |
+| 篮子 B | 452 | 84 | −0.070 / −0.085 / −0.067 | +0.042 / +0.010 / +0.044 |
+
+- 判据：信号数 ≥ 3 倍 ✓；平均 R > 0 ✗；不低于 BTD − 0.1 ✗；不只靠半导体和科技 ✗（两个篮子都是）。
+- 不依赖出场规则的前瞻收益（5/20/60 日）同样是 TP 低于 BTD。去掉 chased 后，TP 的平均 R 仍为负。
+- native 口径的 TP：均值为正（A +0.63，B +0.20），但中位数为负（−0.30 / −0.47），属于右偏分布；这不是事先约定的判据口径，不据此改判。
+- 统计强度：TP 平均 R < 0 约 1.7–2.1 个标准误；BTD 优于 TP 的证据中等（A 约 2.2 个标准误，B 约 1.4 个）。
+- 回放一致性（按触发日分层抽 20 日）：0 不一致。
+- **执行**：
+  - 跳过 Phase 4，每日扫描继续使用 buy-the-dip 作为主候选；trend_pullback 代码保留为研究工具。
+  - Phase 5 / 6 照常进行，路由中的 GREEN/YELLOW 分支仍走 buy-the-dip。
+  - Phase 6 的路由改为：恐慌窗口 → panic_reentry；GREEN/YELLOW → buy-the-dip（不是 trend_pullback）。
+- **待用户决定（不阻塞）**：是否继续迭代 trend_pullback（例如采用 native 出场，或调整参数）。若继续，必须预留未使用的样本外区间作为最终检验，避免在同一份历史数据上反复调参。
+
 ## Phase 4：`trend_pullback` 接入每日扫描
 
 - 每日工作台和 digest：用 `trend_pullback` 候选替换 buy-the-dip 的主列表；buy-the-dip 保留一行计数，作为对照。

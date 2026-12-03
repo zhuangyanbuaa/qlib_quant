@@ -16,10 +16,11 @@ import numpy as np
 import pandas as pd
 
 from quant_system.backtest.signal_outcomes import (
+    SKIPPED,
     Bars,
     Exits,
     corporate_action_block,
-    corporate_action_indices,
+    corporate_action_positions,
     default_corporate_actions,
     load_common_execution,
     simulate_trade,
@@ -43,7 +44,7 @@ SCAN_REPLAY_SESSIONS = 400
 @dataclass
 class LoopResult:
     events: pd.DataFrame  # every trigger with its decision (accepted / chased / ...)
-    outcomes: pd.DataFrame  # accepted triggers with entry status and exit fields
+    outcomes: pd.DataFrame  # fills and pending signals; entry_status tells them apart
     replay_start: date | None
     symbols: tuple[str, ...] = field(default_factory=tuple)
 
@@ -56,12 +57,28 @@ def prepare_frame(features: pd.DataFrame, cfg: TrendPullbackConfig) -> pd.DataFr
     frame = features.copy()
     frame["session_date_ny"] = pd.to_datetime(frame["session_date_ny"])
     frame = frame.sort_values(["symbol", "session_date_ny"]).reset_index(drop=True)
+    pivot_l = frame.attrs.get("pivot_l")
+    if "pivot_low_confirmed" in frame and pivot_l is None:  # externally supplied columns
+        want = pivot_columns(frame, pivot_l=cfg.pivot_l)
+        if any(
+            not np.array_equal(
+                frame[f"pivot_{side}_confirmed"].to_numpy(bool),
+                want[f"pivot_{side}_confirmed"].to_numpy(bool),
+            )
+            for side in ("low", "high")
+        ):
+            raise ValueError(f"pivot columns in the features do not match pivot_l={cfg.pivot_l}")
+        pivot_l = cfg.pivot_l
     if "atr14" not in frame:
         frame = add_structure_features(frame)
     if "atr20" not in frame:
         frame["atr20"] = average_true_range(frame, 20)
     if "pivot_low_confirmed" not in frame:
         frame = frame.join(pivot_columns(frame, pivot_l=cfg.pivot_l))
+        pivot_l = cfg.pivot_l
+    if pivot_l != cfg.pivot_l:
+        raise ValueError(f"features were prepared with pivot_l={pivot_l}, cfg has {cfg.pivot_l}")
+    frame.attrs["pivot_l"] = pivot_l
     return frame
 
 
@@ -70,7 +87,7 @@ def replay_start_for_scan(as_of: date, sessions: int = SCAN_REPLAY_SESSIONS) -> 
     return cal[cal.get_loc(pd.Timestamp(as_of)) - sessions].date()
 
 
-def _arrays(group, valid, ok, red, action_dates) -> tuple[SymbolArrays, list[int]]:
+def _arrays(group, valid, ok, red, reason, action_dates) -> tuple[SymbolArrays, list[int]]:
     dates = pd.DatetimeIndex(group["session_date_ny"])
     n = len(group)
     idx = group.index
@@ -87,7 +104,7 @@ def _arrays(group, valid, ok, red, action_dates) -> tuple[SymbolArrays, list[int
     by_date = np.full(n, np.nan)
     ok_hit = ph_conf & (ph_idx >= 0)
     by_date[ph_idx[ok_hit]] = ph_val[ok_hit]
-    corp = corporate_action_indices(dates, action_dates)
+    corp = corporate_action_positions(action_dates)
     return SymbolArrays(
         symbol=str(group["symbol"].iloc[0]),
         dates=dates,
@@ -103,7 +120,7 @@ def _arrays(group, valid, ok, red, action_dates) -> tuple[SymbolArrays, list[int
         valid=valid.loc[idx].to_numpy(bool),
         ok=ok.loc[idx].to_numpy(bool),
         red=red.loc[idx].to_numpy(bool),
-        corp_block=corporate_action_block(n, corp),
+        corp_block=corporate_action_block(dates, corp),
         pl_conf=pl_conf,
         pl_val=pl_val,
         pl_idx=pl_idx,
@@ -111,6 +128,7 @@ def _arrays(group, valid, ok, red, action_dates) -> tuple[SymbolArrays, list[int
         ph_val=ph_val,
         ph_idx=ph_idx,
         ph_by_date=by_date,
+        filter_reason=reason.loc[idx].to_numpy(object),
     ), corp
 
 
@@ -141,15 +159,23 @@ def run(
     actions = default_corporate_actions() if corporate_actions is None else corporate_actions
     frame = prepare_frame(features, cfg)
     frame = frame[frame["session_date_ny"] <= pd.Timestamp(end)]
-    valid, ok, red = filter_masks(frame, cfg, sector_map=sector_map, core=core, themes=themes)
+    valid, ok, red, reason = filter_masks(
+        frame, cfg, sector_map=sector_map, core=core, themes=themes
+    )
+    entry_ok = valid.copy()  # the entry bar must pass price quality and the critical gate
+    if "critical_prices_available" in frame:
+        entry_ok &= frame["critical_prices_available"].fillna(False).astype(bool)
     replay_ts = pd.Timestamp(replay_start or start)
     wanted = symbols or tuple(frame["symbol"].unique())
     event_rows: list[dict] = []
     for symbol, group in frame.groupby("symbol", sort=True):
         if symbol not in wanted:
             continue
-        arrays, corp = _arrays(group, valid, ok, red, actions.get(symbol, ()))
-        bars = Bars(arrays.dates, arrays.o, arrays.h, arrays.l, arrays.c, arrays.atr14)
+        arrays, corp = _arrays(group, valid, ok, red, reason, actions.get(symbol, ()))
+        bars = Bars(
+            arrays.dates, arrays.o, arrays.h, arrays.l, arrays.c, arrays.atr14,
+            entry_ok.loc[group.index].to_numpy(bool),
+        )  # fmt: skip
 
         def execute(i, S, bars=bars, arrays=arrays, corp=corp):
             trade = simulate_trade(bars, i, S, arrays.atr20[i], cfg, exits, common, corp)
@@ -169,7 +195,10 @@ def run(
         pd.Timestamp(start), pd.Timestamp(end)
     )
     events = events[in_range].reset_index(drop=True)
-    outcomes = events[events["decision"] == "accepted"].reset_index(drop=True)
+    # fills plus live signals (entry_status "pending": triggered on the last bar, no fill yet);
+    # gap_skip / stop_void / entry_invalid stay in events only
+    status = events.get("entry_status", pd.Series("", index=events.index))
+    outcomes = events[status.isin(["entered", "pending"])].reset_index(drop=True)
     return LoopResult(events, outcomes, replay_ts.date(), tuple(wanted))
 
 
@@ -188,12 +217,19 @@ def replay_consistency(
     first = frame["session_date_ny"].min().date()
     full = run(frame, cfg, start=first, end=frame["session_date_ny"].max().date(), **kwargs)
     cols = ["symbol", "trigger", "S", "decision"]
+    # a trigger on the day's last bar is "pending" there but gap_skip etc. in the full replay
+    unfilled = {"pending", *SKIPPED}
 
     def day_output(events: pd.DataFrame, day: date) -> list:
         if events.empty:
             return []
         rows = events[pd.to_datetime(events["signal_session"]) == pd.Timestamp(day)]
-        return sorted(map(tuple, rows[cols].round(8).itertuples(index=False)))
+        # On day t a scan only knows the trigger passed the strategy rules; whether the next open
+        # fills or skips (gap_skip/stop_void/entry_invalid) is decided at t+1, so treat them alike.
+        rows = rows[cols].assign(
+            decision=rows["decision"].where(~rows["decision"].isin(unfilled), "accepted")
+        )
+        return sorted(map(tuple, rows.round(8).itertuples(index=False)))
 
     cal = NyseSessionClock().calendar.sessions
     bad = 0

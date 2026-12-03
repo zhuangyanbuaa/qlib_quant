@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from quant_system.backtest.signal_outcomes import SKIPPED
 from quant_system.domain.enums import MarketRegime
 from quant_system.quality.prices import price_quality_mask
 from quant_system.strategy.config import TrendPullbackConfig
@@ -48,6 +49,7 @@ class SymbolArrays:
     ph_val: np.ndarray
     ph_idx: np.ndarray
     ph_by_date: np.ndarray  # swing-high value stored at the pivot's own row
+    filter_reason: np.ndarray | None = None  # first failed 3.1 filter per row, "" when ok
 
 
 @dataclass
@@ -80,6 +82,17 @@ def regime_by_date(frame: pd.DataFrame, cfg: TrendPullbackConfig) -> pd.Series:
     return pd.Series(regime.to_numpy(), index=pd.DatetimeIndex(bench["session_date_ny"]))
 
 
+FILTER_REASONS = (
+    "price_quality",
+    "critical",
+    "signal_etf_missing",
+    "liquidity",
+    "ma200",
+    "ma50_slope",
+    "relative_strength",
+)
+
+
 def filter_masks(
     frame: pd.DataFrame,
     cfg: TrendPullbackConfig,
@@ -87,49 +100,64 @@ def filter_masks(
     sector_map: SectorSignalMapConfig,
     core: BacktestCoreConfig,
     themes: dict[str, str | None] | None = None,
-) -> tuple[pd.Series, pd.Series, pd.Series]:
-    """Row-aligned (valid, ok, red). ok = 3.1 filters except regime, evaluated causally."""
+) -> tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
+    """Row-aligned (valid, ok, red, reason). ok = 3.1 filters except regime, causally.
+
+    reason is the first failed filter ("" when ok). A signal ETF that has no rows or no
+    return60 column in the frame raises; only a missing bar on one day filters that day.
+    """
     themes = themes or {}
     valid = price_quality_mask(frame)
-    reliable = valid.copy()
-    if "critical_prices_available" in frame:
-        reliable &= frame["critical_prices_available"].fillna(False).astype(bool)
     dates = pd.DatetimeIndex(frame["session_date_ny"])
     symbols = frame["symbol"].astype(str)
+    present = set(symbols.unique())
     good = {
-        s: set(dates[(symbols == s).to_numpy() & valid.to_numpy()]) for s in symbols.unique()
+        s: set(dates[(symbols == s).to_numpy() & valid.to_numpy()]) for s in present
     }
     etfs = etf_symbols(sector_map, cfg)
-    etf_ret = {
+    if "return60" not in frame:
+        raise ValueError("frame has no return60 column")
+    ret = {
         s: pd.Series(g["return60"].to_numpy(), index=pd.DatetimeIndex(g["session_date_ny"]))
         for s, g in frame[symbols.isin(etfs)].groupby("symbol")
     }
     ok = pd.Series(False, index=frame.index)
+    reason = pd.Series("", index=frame.index, dtype=object)
     for symbol, group in frame.groupby("symbol", sort=False):
-        etf = resolve_signal_etf(
-            symbol, themes.get(symbol), sector_map=sector_map, core=core
-        )
+        etf = resolve_signal_etf(symbol, themes.get(symbol), sector_map=sector_map, core=core)
+        if etf not in present:
+            raise ValueError(f"signal ETF {etf} of {symbol} is missing from the frame")
         d = pd.DatetimeIndex(group["session_date_ny"])
-        etf_present = d.isin(list(good.get(etf, ())))
         if symbol in etfs:
             rs = np.ones(len(group), dtype=bool)
         else:
-            ref = etf_ret[etf].reindex(d).to_numpy() if etf in etf_ret else np.full(len(d), np.nan)
+            ref = ret[etf].reindex(d).to_numpy() if etf in ret else np.full(len(d), np.nan)
             rs = (group["return60"].to_numpy() - ref) >= cfg.minimum_relative_return_60
-        ok.loc[group.index] = (
-            reliable.loc[group.index].to_numpy()
-            & etf_present
-            & rs
-            & (group["avg_dollar_volume20"] >= cfg.min_average_dollar_volume).to_numpy()
-            & (group["close"] > group["ma200"]).to_numpy()
-            & (group["ma50_slope20"] >= cfg.minimum_ma50_slope).to_numpy()
+        critical = (
+            group["critical_prices_available"].fillna(False).astype(bool).to_numpy()
+            if "critical_prices_available" in group
+            else np.ones(len(group), dtype=bool)
         )
+        checks = {
+            "price_quality": valid.loc[group.index].to_numpy(),
+            "critical": critical,
+            "signal_etf_missing": d.isin(list(good[etf])),
+            "liquidity": (group["avg_dollar_volume20"] >= cfg.min_average_dollar_volume).to_numpy(),
+            "ma200": (group["close"] > group["ma200"]).to_numpy(),
+            "ma50_slope": (group["ma50_slope20"] >= cfg.minimum_ma50_slope).to_numpy(),
+            "relative_strength": rs,
+        }
+        first = np.full(len(group), "", dtype=object)
+        for name in reversed(FILTER_REASONS):
+            first[~checks[name]] = name
+        reason.loc[group.index] = first
+        ok.loc[group.index] = first == ""
     regime = dates.map(regime_by_date(frame, cfg))
     red = pd.Series(
         (pd.isna(regime) | (np.asarray(regime, dtype=object) == MarketRegime.RED)),
         index=frame.index,
     )
-    return valid, ok, red
+    return valid, ok, red, reason
 
 
 Execute = Callable[[int, float], "object"]
@@ -201,6 +229,9 @@ def replay_symbol(
                 setup = None  # any trigger consumes the setup, accepted or not
                 if not a.ok[t]:
                     event["decision"] = "filtered"
+                    event["filter_reason"] = (
+                        a.filter_reason[t] if a.filter_reason is not None else "unspecified"
+                    )
                 elif a.red[t]:
                     event["decision"] = "regime_red"
                 elif a.corp_block[t]:
@@ -210,9 +241,10 @@ def replay_symbol(
                 elif (a.c[t] - S) / a.atr14[t] > cfg.max_entry_atr:
                     event["decision"] = "chased"
                 else:
-                    event["decision"] = "accepted"
-                    event["_trade"] = execute(t, S)
-                    free_from = event["_trade"].free_from
+                    trade = event["_trade"] = execute(t, S)
+                    # a trigger that never fills is reported as such, not as accepted
+                    event["decision"] = trade.status if trade.status in SKIPPED else "accepted"
+                    free_from = trade.free_from
                 events.append(event)
         if setup is None and t >= free_from and a.pl_conf[t] and a.ok[t]:
             d = a.pl_idx[t]
