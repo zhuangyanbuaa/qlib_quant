@@ -1,0 +1,25 @@
+benchmark_symbol: QQQ
+yellow_maximum_ma50_decline: 0.02
+# filters
+min_average_dollar_volume: 20000000
+minimum_ma50_slope: -0.02
+minimum_relative_return_60: 0.0
+# ETFs are exempt from the relative-strength filter: sector_signal_map ETFs + benchmark + these.
+extra_etf_symbols: [SOXX, QQQ, SPY]
+# setup
+pivot_l: 3
+top_lookback: 20
+pb_min: 0.03
+pb_max: 0.20
+setup_window: 20
+hl_window: 5
+# trigger and entry
+breakout_volume_mult: 1.2
+stop_atr_buffer: 0.5
+max_entry_atr: 4.0
+max_gap_up: 0.03
+slippage_bps: 5
+commission_bps: 2
+# native exit
+trail_atr: 3.0
+max_hold: 60
