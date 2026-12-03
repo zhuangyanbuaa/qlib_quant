@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
+from typing import Protocol
 
 import numpy as np
 import pandas as pd
@@ -52,7 +53,12 @@ class LoopResult:
         return self.outcomes.to_json(orient="records", date_format="iso")
 
 
-def prepare_frame(features: pd.DataFrame, cfg: TrendPullbackConfig) -> pd.DataFrame:
+class _HasPivotL(Protocol):
+    @property
+    def pivot_l(self) -> int: ...
+
+
+def prepare_frame(features: pd.DataFrame, cfg: _HasPivotL) -> pd.DataFrame:
     """Add atr14 / vol_ma20 / atr20 and pivot columns once; sorted per symbol by date."""
     frame = features.copy()
     frame["session_date_ny"] = pd.to_datetime(frame["session_date_ny"])

@@ -86,6 +86,15 @@ class Trade:
         return math.inf
 
 
+def buy_fill(open_price: float, slippage: float) -> float:
+    """Next-open buy price including one-sided slippage (shared by every strategy)."""
+    return open_price * (1 + slippage)
+
+
+def sell_fill(price: float, slippage: float) -> float:
+    return price * (1 - slippage)
+
+
 def session_positions(dates: pd.DatetimeIndex) -> np.ndarray:
     """Exchange-calendar position of each date (independent of which rows the data holds)."""
     return _SESSIONS.searchsorted(dates)
@@ -157,7 +166,7 @@ def simulate_trade(
     gap = b.o[e] / b.c[i] - 1
     if gap > gap_up or gap < -gap_down:
         return Trade("gap_skip", entry_idx=e, S=S, atr_ref=atr_ref)
-    entry = b.o[e] * (1 + slip)
+    entry = buy_fill(b.o[e], slip)
     if S is not None and entry <= S:
         return Trade("stop_void", entry_idx=e, S=S, atr_ref=atr_ref)
     trade = Trade("entered", e, entry, S, atr_ref)
@@ -174,7 +183,7 @@ def simulate_trade(
         runmax = max(runmax, b.c[j])
         if forced is not None and pos[j] >= forced:
             trade.exit_signal_idx = trade.exit_idx = j
-            trade.exit_price = b.c[j] * (1 - slip)
+            trade.exit_price = sell_fill(b.c[j], slip)
             trade.exit_reason = "corporate_action"
             return trade
         if exits == "common":
@@ -187,7 +196,7 @@ def simulate_trade(
             else:
                 continue
             trade.exit_signal_idx = trade.exit_idx = j
-            trade.exit_price, trade.exit_reason = raw * (1 - slip), reason
+            trade.exit_price, trade.exit_reason = sell_fill(raw, slip), reason
             return trade
         if S is not None and b.c[j] < S:
             reason = "stop"
@@ -199,7 +208,7 @@ def simulate_trade(
             continue
         trade.exit_signal_idx, trade.exit_reason = j, reason
         if j + 1 < n:  # decided at the close, filled at the next open
-            trade.exit_idx, trade.exit_price = j + 1, b.o[j + 1] * (1 - slip)
+            trade.exit_idx, trade.exit_price = j + 1, sell_fill(b.o[j + 1], slip)
         return trade
     return trade
 

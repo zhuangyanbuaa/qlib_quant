@@ -1,0 +1,26 @@
+# panic and rebound
+vix_th: 30
+dd_th: 0.25
+vol_mult: 2.0
+rebound_atr: 2.0
+zone_k: 0.5
+require_low_vol_pullback: false
+h0_lookback: 30
+pivot_l: 3
+# batches (hold / breakout-or-higher-low / trend)
+batch_pcts: [0.3, 0.3, 0.4]
+stage1_after_breakout_pct: 0.2
+# exits and windows (sessions)
+trail_atr: 3
+tp_r: 2
+alert_timeout: 40
+entry_window: 60
+stall_timeout: 20
+max_hold_sessions: 252
+max_entry_atr: 4.0
+hl_window: 5
+# events (must equal storage.events.LEAD: the shared blackout window is fixed)
+earn_pre: 3
+# fills
+slippage_bps: 5
+commission_bps: 2
