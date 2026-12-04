@@ -15,6 +15,7 @@ from typer.core import TyperGroup
 from quant_system import __version__
 from quant_system.backtest.daily_scan import run_daily_scan_research
 from quant_system.backtest.levels_validation import prepare_features, run_levels_validation
+from quant_system.backtest.panic_report import run_panic_report
 from quant_system.backtest.signal_report import STRATEGIES, run_signal_comparison
 from quant_system.backtest.workflow import (
     load_feature_history,
@@ -95,7 +96,11 @@ from quant_system.storage.duckdb import DuckDBAnalytics
 from quant_system.storage.events import cik_map, load_earnings_events
 from quant_system.storage.parquet import ParquetRepository
 from quant_system.storage.sqlite import OperationsRegistry
-from quant_system.strategy.config import load_buy_the_dip_config, load_trend_pullback_config
+from quant_system.strategy.config import (
+    load_buy_the_dip_config,
+    load_panic_reentry_config,
+    load_trend_pullback_config,
+)
 from quant_system.strategy.leverage_overlay import (
     load_leverage_overlay_config,
     load_leverage_overlay_universe_config,
@@ -106,6 +111,7 @@ from quant_system.universe.config import (
     load_daily_digest_config,
     load_sector_signal_map,
     load_watchlist_config,
+    resolve_signal_etf,
 )
 
 
@@ -1307,6 +1313,86 @@ def backtest_signals(
     typer.echo(
         json.dumps(
             {"run_id": report["run_id"], "signals": report["signals"], "report": str(out_dir)},
+            indent=2,
+        )
+    )
+
+
+@backtest_app.command("panic-reentry")
+def backtest_panic_reentry(
+    universe: Annotated[str, typer.Option("--universe", help="etf, A or B.")],
+    snapshot: Annotated[str, typer.Option("--snapshot", help="Price snapshot run_id.")],
+    start: Annotated[datetime | None, typer.Option("--start")] = None,
+    end: Annotated[datetime | None, typer.Option("--end")] = None,
+    batch_pcts: Annotated[
+        str | None, typer.Option("--batch-pcts", help="Override, e.g. 0.3,0.3,0.4.")
+    ] = None,
+) -> None:
+    """Panic re-entry backtest and checkpoint-5 report (Phase 5.4)."""
+    universe = universe if universe == "etf" else universe.upper()
+    if universe not in ("etf", "A", "B"):
+        raise typer.BadParameter("--universe must be etf, A or B")
+    cfg_path = PROJECT_ROOT / "configs" / "strategy" / "panic_reentry.yaml"
+    cfg = load_panic_reentry_config(cfg_path)
+    if batch_pcts:
+        pcts = tuple(float(x) for x in batch_pcts.split(","))
+        if len(pcts) != 3 or min(pcts) < 0 or abs(sum(pcts) - 1.0) > 1e-9:
+            raise typer.BadParameter("--batch-pcts needs three non-negative numbers summing to 1")
+        cfg = cfg.model_copy(update={"batch_pcts": pcts})
+    data_dir = get_settings().resolved_data_dir
+    manifest = json.loads(
+        (data_dir / "research" / "price_snapshots" / snapshot / "manifest.json").read_text()
+    )
+    sector_map = load_sector_signal_map()
+    core = load_backtest_core_config(sector_map=sector_map)
+    if universe == "etf":
+        symbols = tuple(
+            dict.fromkeys(("SOXX", "QQQ", "SPY", *sector_map.sector_signal_etf.values()))
+        )
+        signal_map = {s: ("QQQ" if s == "SPY" else s) for s in symbols}
+        sector_of = {s: s for s in symbols}
+        sector_of.update({v: k for k, v in sector_map.sector_signal_etf.items()})
+        sector_of.update({"QQQ": "index", "SPY": "index"})
+    else:
+        members = [m for m in core.symbols if m.basket == universe]
+        symbols = tuple(m.symbol for m in members)
+        signal_map = {
+            s: resolve_signal_etf(s, None, sector_map=sector_map, core=core) for s in symbols
+        }
+        sector_of = {m.symbol: m.sector for m in members}
+    load = tuple(dict.fromkeys((*symbols, *signal_map.values(), "QQQ", "SPY", "^VIX")))
+    first = start.date() if start else date(2010, 3, 1)
+    last = end.date() if end else date.fromisoformat(manifest["end"])
+    repository = ParquetRepository(data_dir)
+    features = load_feature_history(
+        repository=repository,
+        database_path=data_dir / "db" / "panic_backtest.duckdb",
+        symbols=load,
+        benchmark_symbol="QQQ",
+        start=first,
+        end=last,
+        snapshot_run_id=snapshot,
+        critical_gap_policy="block_session",
+    )
+    earnings = (
+        {}
+        if universe == "etf"
+        else {s: load_earnings_events(repository, s) for s in symbols}
+    )
+    report, out_dir = run_panic_report(
+        universe=universe, snapshot_run_id=snapshot, features=features, cfg=cfg,
+        cfg_path=cfg_path, symbols=symbols, signal_map=signal_map, sector_of=sector_of,
+        earnings=earnings, data_dir=data_dir, start=first, end=last,
+        progress=lambda message: typer.echo(message, err=True),
+    )  # fmt: skip
+    if report["data_warning"]:
+        typer.secho(
+            f"!!! WARNING: {report['data_warning']}", fg=typer.colors.RED, bold=True, err=True
+        )
+    typer.echo(
+        json.dumps(
+            {"run_id": report["run_id"], "episodes": report["summary"]["episodes"],
+             "report": str(out_dir)},
             indent=2,
         )
     )
