@@ -430,6 +430,52 @@ data/reports/daily/<date>/<run_id>/daily_index.json
 
 `daily_index.md` 是当天所有报告的目录。每天先看它，别在一堆 JSON/CSV 里迷路——这套系统已经够像小机场塔台了，不需要再加迷宫。
 
+### 3b. 恐慌再入场小节（模拟状态）
+
+workbench 的 `daily_index.md` 和 digest 末尾各有一节「恐慌再入场（模拟）」，与 buy-the-dip
+候选完全分开，不改变主候选列表。也可以单独运行：
+
+```bash
+uv run quant strategy panic-scan --as-of 2026-12-02          # ETF + 每日观察池个股
+uv run quant strategy panic-scan --as-of 2026-12-02 --universe etf
+```
+
+怎么读：
+
+- **`simulated_state: true`**：这是把规则从空仓开始、从 2010-03-01 起完整回放出来的**模拟状态**，
+  不是你的真实持仓，**不能作为下单依据**。真实持仓只看 `positions` 与交易日志。
+- **信号 ETF 状态**：IDLE（无恐慌）、ALERT（VIX 恐慌已触发，等待企稳）、ARMED（已企稳，可以找入场）。
+  路由 `route_mode`：信号 ETF 在 ALERT/ARMED → `panic_reentry`；否则大盘 GREEN/YELLOW →
+  `buy_the_dip`；否则 `none`。路由只管**新入场**，已开的回合照自己的规则走完。
+- **回合**：每个存活回合按 `alert_date` 列出 `B_sym`（恐慌低点）、`P`/`Z`（回踩位和区间）、
+  `H1`/`H0`（前高）、`S`（止损）、`batches`（已成交批次）。`trigger`/`decision` 是当天的触发和决定，
+  `pending` 表示信号已出、最早下单时间是 `earliest_order_time_utc`（下一交易日开盘），不是当天。
+- **数据门**：交易标的、它的信号 ETF、`^VIX` 当天缺失或过期 → 该标的 `BLOCKED`；QQQ 或 SPY
+  缺失 → 整个小节 `BLOCKED`。小节不可用（`UNAVAILABLE`）只影响这一节，不会让每日流程失败。
+- **没有映射的个股**：`unmapped_fallback_symbols` 里的个股没有行业映射，信号 ETF 回落到 QQQ。
+- **`earnings_data_available: false` / `needs_earnings_date`**：本地还没有个股财报事件时，所有个股的财报门
+  是 `earnings_unknown`（`needs_earnings_date`，不可执行）；ETF 免财报门。这是预期行为，不是故障。
+  人工录入下一次财报日期还没有做（Phase 6b）。
+
+要让个股有财报门，先一次性回填 SEC 财报事件：在 `.env` 里设置真实联系方式
+（`QUANT_SEC_USER_AGENT="qlib_quant yourname@yourdomain.com"`，含真实邮箱，不能是 example.com），然后：
+
+```bash
+uv run quant data sec-cik-map
+uv run quant data sec-earnings-backfill --start 2010-01-01
+```
+
+回填受 SEC 调用预算限制，预算用完会停止，次日重跑会跳过已完成标的（详见 2b）。
+- **历史缺口**：回放对旧缺口敏感（漏掉的 VIX 恐慌日会静默得到 IDLE）。`as_of` 之前 65 个交易日
+  （entry_window 60 + 冷却 5）内，QQQ/SPY 任何缺口整节 `BLOCKED`（`recent_critical_gap:<日期>`），
+  交易标的、信号 ETF、`^VIX` 缺 bar 则该标的 `BLOCKED`（`recent_gap:<标的>:<日期>`）；更早的缺口只列在
+  `blocked_critical_sessions`，不阻断。`BLOCKED`（价格门）与 `UNAVAILABLE`（运行出错，带 `error`）分开显示。
+- **工作台默认只扫 ETF 宇宙**：只有 `company_events` 里出现任一非 ETF 标的的财报事件，才自动加上每日观察池个股
+  （`quant strategy panic-scan --universe` 不受影响）。
+- **降级判定**：恐慌小节的状态写进 `digest.data_health.panic_reentry` 和 Telegram 摘要，但**不会**让日报
+  进入 `DEGRADED`；它失败只在这一节显示。
+全历史回放较慢：实测约 2.5 分钟（载入约 2 分钟，回放约 20 秒，约 250 个标的）。每日流程里这一节单独 try/except，失败或不可用只标记这一节，不影响其余日报。
+
 ### 4. 查看新闻研究 prompt
 
 打开：

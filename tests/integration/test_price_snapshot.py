@@ -266,3 +266,51 @@ def test_snapshot_branch_equals_default_branch(tmp_path) -> None:
         return frame[cols].sort_values(["symbol", "session_date_ny"]).reset_index(drop=True)
 
     pd.testing.assert_frame_equal(prep(raw), prep(snap))
+
+
+def live_case(tmp_path, missing_day):
+    """Same gap as gap_case but on the live DuckDB view: no snapshot at all."""
+    bars = tuple(
+        provider_bar(s, d, 101.0) for s in ALL for d in SESSIONS if (s, d) != ("SPY", missing_day)
+    )
+    repository, svc = make(tmp_path, bars=bars)
+    svc.run(ALL, now_utc=NOW)
+    return dict(
+        repository=repository,
+        database_path=tmp_path / "db" / "analytics.duckdb",
+        symbols=("AAA",),
+        benchmark_symbol="QQQ",
+        start=SESSIONS[0],
+        end=SESSIONS[2],
+    )
+
+
+def test_block_historical_blocks_only_the_old_session_without_snapshot(tmp_path) -> None:
+    kwargs = live_case(tmp_path, SESSIONS[1])
+    with pytest.raises(PriceDataBlocked):
+        load_feature_history(**kwargs)  # default policy still raises
+    frame = load_feature_history(**kwargs, critical_gap_policy="block_historical")
+    assert frame.attrs["blocked_critical_sessions"] == ["2026-06-29"]
+    day = pd.to_datetime(frame["session_date_ny"]).dt.date
+    assert not frame.loc[day == SESSIONS[1], "critical_prices_available"].any()
+    assert frame.loc[day != SESSIONS[1], "critical_prices_available"].all()
+
+
+def test_block_historical_still_raises_for_the_as_of_session(tmp_path) -> None:
+    kwargs = live_case(tmp_path, SESSIONS[2])
+    with pytest.raises(PriceDataBlocked, match="critical_price_not_current:SPY"):
+        load_feature_history(**kwargs, critical_gap_policy="block_historical")
+    from quant_system.decision.panic_scan import run_panic_scan
+
+    scan = run_panic_scan(
+        repository=kwargs["repository"], database_path=kwargs["database_path"],
+        as_of=SESSIONS[2], history_start=SESSIONS[0],
+    )  # fmt: skip
+    assert scan["status"] == "BLOCKED"
+    assert any("critical_price_not_current:SPY" in r for r in scan["blocked_reasons"])
+
+
+def test_unknown_gap_policy_is_rejected(tmp_path) -> None:
+    kwargs = live_case(tmp_path, SESSIONS[1])
+    with pytest.raises(ValueError, match="unknown critical_gap_policy"):
+        load_feature_history(**kwargs, critical_gap_policy="skip_all")

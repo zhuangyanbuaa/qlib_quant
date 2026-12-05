@@ -114,6 +114,7 @@ from quant_system.universe.config import (
     load_watchlist_config,
     resolve_signal_etf,
 )
+from quant_system.universe.lifecycle import LifecycleResolver
 
 
 class PriceGateGroup(TyperGroup):
@@ -1175,6 +1176,43 @@ def strategy_scan(
         news_lookback_hours=news_source_settings.risk.lookback_hours,
     )
     typer.echo(json.dumps({"date": as_of.date().isoformat(), "signals": signals}, indent=2))
+
+
+@strategy_app.command("panic-scan")
+def strategy_panic_scan(
+    as_of: Annotated[datetime, typer.Option("--as-of", help="Signal session, YYYY-MM-DD.")],
+    universe: Annotated[
+        str,
+        typer.Option("--universe", help="daily (ETFs + daily watchlist stocks), etf, A or B."),
+    ] = "daily",
+) -> None:
+    """Simulated panic re-entry state on one session (full-history replay; JSON on stdout)."""
+    from quant_system.decision.panic_scan import daily_stock_themes, run_panic_scan
+
+    kind = universe if universe in ("daily", "etf") else universe.upper()
+    if kind not in ("daily", "etf", "A", "B"):
+        raise typer.BadParameter("--universe must be daily, etf, A or B")
+    settings = get_settings()
+    repository = ParquetRepository(settings.resolved_data_dir)
+    day = as_of.date()
+    stocks: dict[str, str | None] = {}
+    if kind == "daily":
+        stocks = daily_stock_themes(
+            load_daily_digest_config().universe_paths,
+            as_of=day,
+            resolver=LifecycleResolver.from_repository(repository),
+        )
+    elif kind in ("A", "B"):
+        core = load_backtest_core_config(sector_map=load_sector_signal_map())
+        stocks = {m.symbol: None for m in core.symbols if m.basket == kind}
+    scan = run_panic_scan(
+        repository=repository,
+        database_path=settings.resolved_data_dir / "db" / "analytics.duckdb",
+        as_of=day,
+        stocks=stocks,
+        include_etfs=kind in ("daily", "etf"),
+    )
+    typer.echo(json.dumps(scan, indent=2, sort_keys=True))
 
 
 @backtest_app.command("daily-scan")

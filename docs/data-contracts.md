@@ -556,6 +556,71 @@ from aborting otherwise valid sector ETF ingestion. The emitted source version i
 `yfinance-<installed-version>/adapter-4`; fixed Good-Friday/multi-symbol fixtures verify
 the changed normalization. No successful raw record is rewritten or deleted.
 
+## Panic re-entry scan (Phase 6a)
+
+`quant strategy panic-scan --as-of DATE [--universe daily|etf|A|B]` prints one JSON document;
+the daily workbench writes the same document as `panic_scan.json` in its run directory and
+embeds a summary (`panic_reentry`) in `daily_index.json` and the digest. The scan reads the
+daily DuckDB views (not a price snapshot) and replays `replay_panic` from the fixed
+`FULL_HISTORY_START` (2010-03-01, warm-up before it) to `as_of`; a partial window is not
+guaranteed to match the full history. Historical sessions with a critical-price gap are
+blocked for the replay (`critical_gap_policy="block_historical"`) instead of aborting; a gap on
+`as_of` itself blocks the scan. The document contains no wall-clock time: the same data and
+`as_of` give identical output.
+
+Top level: `schema_version`, `status` (`COMPLETED` | `BLOCKED`), `as_of`, `history_start`,
+`earliest_order_session`, `earliest_order_time_utc` (open of the next session, UTC),
+`simulated_state` (always `true`) with `simulated_state_note`, `earnings_data_available`
+(`false` when no stock has any earnings event: every stock is then `earnings_unknown`),
+`market_regime` (QQQ, buy-the-dip definition), `rearm_cooldown`, `blocked_reasons`,
+`unmapped_fallback_symbols` (stocks without core/symbol/theme sector mapping whose signal ETF
+falls back to the default QQQ), `signal_etf_states` (`state` IDLE/ALERT/ARMED and frozen
+`B_sig`), `counts`, and `symbols`.
+
+The simulated state is a replay of the rules from an empty book; it is not the user's
+position and must not be used as an order instruction.
+
+Per symbol: `symbol`, `signal_etf`, `signal_etf_fallback_to_default`, `price_gate`
+(`symbol` / `signal_etf` / `vix`: a valid, non-stale bar on `as_of`), `status` (`OK` |
+`BLOCKED`, with `blocked_reasons` such as `price_unavailable:SOXX`), and for `OK` rows
+`signal_state`, `B_sig`, `route_mode` (`panic_reentry` | `buy_the_dip` | `none`, new entries
+only), `earnings_gate` (`status`, `executable`, `tags`) and `episodes`.
+
+History gaps: the replay is also sensitive to old gaps (a missed `^VIX` spike day would
+silently stay IDLE). `blocked_critical_sessions` lists every session in the history where QQQ
+or SPY had no reliable bar. Inside the last `entry_window + rearm_cooldown` sessions before
+`as_of` (60 + 5 = 65) the gap matters: any QQQ/SPY gap blocks the scan
+(`recent_critical_gap:<dates>`), and a missing or unreliable bar of a traded symbol, its signal
+ETF or `^VIX` blocks that symbol (`recent_gap:<symbol>:<dates>`). Older gaps are listed only.
+When every symbol is blocked, the de-duplicated row reasons are copied into the top-level
+`blocked_reasons`. A workbench summary of a failed section is `UNAVAILABLE` with `error_type`
+and `error`; `BLOCKED` (price gates) and `UNAVAILABLE` (run error) are rendered separately.
+The digest carries `panic_reentry` plus `data_health.panic_reentry = {status, reasons}` and a
+Telegram line. The panic section never turns the daily report `DEGRADED`: it is a separate,
+simulated section, and its failure is only shown, not escalated.
+
+The workbench and digest scan the ETF universe by default; they add the daily stocks only once
+`company_events` holds an earnings event of a non-ETF symbol (`quant strategy panic-scan
+--universe` is unaffected).
+
+Critical price gate: a missing, stale or invalid `as_of` bar for the traded symbol, its signal
+ETF or `^VIX` blocks that symbol; a missing QQQ or SPY bar blocks the whole scan
+(`status: BLOCKED`, `symbols: []`).
+
+`episodes` lists the live (watch / holding) episodes of that symbol on `as_of`, one per
+`alert_date`, plus an episode that traded today: `state` (`watch` | `holding` | `flat` when it
+exited today), `B_sym`, `P` (hold pivot), `Z` (`[lower, upper]` of the hold zone around P), `H1`
+(latest swing high after B), `H0` (pre-B high), `S` (stop), `batches` (filled batch numbers,
+e.g. `12`), `trigger` and `decision` of today (`pending` = accepted but the order time is
+the next session; `chased` / `earnings` = vetoed), `fill` (a fill that happened today),
+`exit_signal`, `earliest_order_time_utc` (set only when `pending` or exiting). Levels are
+`null` when not defined yet. Signal time, earliest order time and fill time stay distinct: the
+scan is a signal on the `as_of` close; nothing can be ordered before the next open.
+
+The route only governs new entries. Episodes already open run to their own exits whatever
+the route says. Earnings events come from `raw/company_events`; manual earnings dates are
+not implemented yet (Phase 6b).
+
 ## Known limitations: price revisions
 
 - A revision's `available_at_utc` is its fetch time, so historical replay
