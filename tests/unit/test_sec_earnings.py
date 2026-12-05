@@ -231,8 +231,6 @@ def test_unknown_etf_and_availability_filter():
     assert status(E0, [ev()], cutoff=utc(2024, 1, 31, 22)) == EarningsStatus.BLOCKED
     with pytest.raises(ValueError):
         status(date(2024, 2, 3), [ev()])  # Saturday
-    with pytest.raises(NotImplementedError):
-        status(E0, [ev()], manual_next_earnings=date(2024, 5, 1))
 
 
 def naive_status(events, session_pos, cutoff, tol=5):

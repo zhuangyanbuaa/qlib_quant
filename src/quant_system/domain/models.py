@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import (
@@ -167,3 +167,12 @@ class ReferenceCik(IngestionMetadata):
     symbol: Symbol
     cik: NonEmptyString
     company_name: str
+
+
+class EarningsSchedule(IngestionMetadata):
+    """A human-entered next earnings reaction day (raw/earnings_schedule)."""
+
+    symbol: Symbol
+    reaction_date: date
+    timing: Literal["amc", "bmo"]
+    source_url: HttpUrl

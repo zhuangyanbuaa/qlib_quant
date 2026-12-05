@@ -16,6 +16,7 @@ from quant_system import __version__
 from quant_system.backtest.daily_scan import run_daily_scan_research
 from quant_system.backtest.levels_validation import prepare_features, run_levels_validation
 from quant_system.backtest.panic_report import run_panic_report
+from quant_system.backtest.routed_report import run_routed_report
 from quant_system.backtest.signal_report import STRATEGIES, run_signal_comparison
 from quant_system.backtest.workflow import (
     load_feature_history,
@@ -50,6 +51,7 @@ from quant_system.decision.rotation import run_rotation_diagnostics_workflow
 from quant_system.decision.workbench import run_daily_workbench_workflow
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.domain.companies import ReviewedCompanyMapping
+from quant_system.domain.models import EarningsSchedule
 from quant_system.domain.securities import SecurityLifecycleEvent
 from quant_system.features.levels import load_levels_config
 from quant_system.ingestion.budgets import SQLiteDailyCallBudget
@@ -93,7 +95,7 @@ from quant_system.sentiment.coverage import load_coverage
 from quant_system.sentiment.risk import assess_news_risk
 from quant_system.settings import PROJECT_ROOT, get_settings
 from quant_system.storage.duckdb import DuckDBAnalytics
-from quant_system.storage.events import cik_map, load_earnings_events
+from quant_system.storage.events import cik_map, load_earnings_events, session_position
 from quant_system.storage.parquet import ParquetRepository
 from quant_system.storage.sqlite import OperationsRegistry
 from quant_system.strategy.config import (
@@ -833,6 +835,56 @@ def sec_cik_map(
     typer.echo(json.dumps({"rows_written": rows, "unmapped_core_symbols": unmapped}, indent=2))
 
 
+@data_app.command("add-earnings-date")
+def add_earnings_date(
+    symbol: Annotated[str, typer.Option("--symbol")],
+    reaction_date: Annotated[str, typer.Option("--reaction-date", help="YYYY-MM-DD session.")],
+    timing: Annotated[str, typer.Option("--timing", help="amc (after close) or bmo.")],
+    source_url: Annotated[str, typer.Option("--source-url", help="Where the date was read.")],
+) -> None:
+    """Append a manually confirmed next earnings reaction day (raw/earnings_schedule)."""
+    timing = timing.strip().lower()
+    if timing not in ("amc", "bmo"):
+        raise typer.BadParameter("--timing must be amc or bmo")
+    try:
+        day = date.fromisoformat(reaction_date)
+        session_position(day)  # must be an NYSE session inside the calendar
+    except ValueError as error:
+        raise typer.BadParameter(f"--reaction-date: {error}") from None
+    now = datetime.now(UTC)
+    run_id = uuid4()
+    try:
+        record = EarningsSchedule(
+            symbol=symbol, reaction_date=day, timing=timing, source_url=source_url,
+            source="manual", source_version="manual-earnings-v1", fetched_at_utc=now,
+            available_at_utc=now, ingestion_run_id=run_id, is_stale=False,
+            quality_flags=("manual_entry",),
+        )  # fmt: skip
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from None
+    settings = get_settings()
+    # no pipeline lock: a unique new file, so it cannot collide with a running pipeline
+    ParquetRepository(settings.resolved_data_dir).write_earnings_schedule([record], run_id=run_id)
+    typer.echo(
+        f"reaction day = {day} (timing={timing}; for amc confirm it is the session "
+        "after the announcement)",
+        err=True,
+    )
+    if day < now.date():
+        typer.secho(
+            f"WARNING: reaction day {day} is before today; recorded anyway.",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+    typer.echo(
+        json.dumps(
+            {"symbol": record.symbol, "reaction_date": day.isoformat(), "timing": timing,
+             "available_at_utc": now.isoformat(), "ingestion_run_id": str(run_id)},
+            indent=2,
+        )
+    )
+
+
 @data_app.command("sec-earnings-backfill")
 def sec_earnings_backfill(
     start: Annotated[str, typer.Option("--start")] = "2010-01-01",
@@ -1357,6 +1409,26 @@ def backtest_signals(
     )
 
 
+def _panic_universe(universe: str, sector_map, core) -> tuple[tuple[str, ...], dict, dict]:
+    """(symbols, signal_map, sector_of) for the etf / A / B panic and routed backtests."""
+    if universe == "etf":
+        symbols = tuple(
+            dict.fromkeys(("SOXX", "QQQ", "SPY", *sector_map.sector_signal_etf.values()))
+        )
+        signal_map = {s: ("QQQ" if s == "SPY" else s) for s in symbols}
+        sector_of = {s: s for s in symbols}
+        sector_of.update({v: k for k, v in sector_map.sector_signal_etf.items()})
+        sector_of.update({"QQQ": "index", "SPY": "index"})
+    else:
+        members = [m for m in core.symbols if m.basket == universe]
+        symbols = tuple(m.symbol for m in members)
+        signal_map = {
+            s: resolve_signal_etf(s, None, sector_map=sector_map, core=core) for s in symbols
+        }
+        sector_of = {m.symbol: m.sector for m in members}
+    return symbols, signal_map, sector_of
+
+
 @backtest_app.command("panic-reentry")
 def backtest_panic_reentry(
     universe: Annotated[str, typer.Option("--universe", help="etf, A or B.")],
@@ -1404,21 +1476,7 @@ def backtest_panic_reentry(
     )
     sector_map = load_sector_signal_map()
     core = load_backtest_core_config(sector_map=sector_map)
-    if universe == "etf":
-        symbols = tuple(
-            dict.fromkeys(("SOXX", "QQQ", "SPY", *sector_map.sector_signal_etf.values()))
-        )
-        signal_map = {s: ("QQQ" if s == "SPY" else s) for s in symbols}
-        sector_of = {s: s for s in symbols}
-        sector_of.update({v: k for k, v in sector_map.sector_signal_etf.items()})
-        sector_of.update({"QQQ": "index", "SPY": "index"})
-    else:
-        members = [m for m in core.symbols if m.basket == universe]
-        symbols = tuple(m.symbol for m in members)
-        signal_map = {
-            s: resolve_signal_etf(s, None, sector_map=sector_map, core=core) for s in symbols
-        }
-        sector_of = {m.symbol: m.sector for m in members}
+    symbols, signal_map, sector_of = _panic_universe(universe, sector_map, core)
     load = tuple(dict.fromkeys((*symbols, *signal_map.values(), "QQQ", "SPY", "^VIX")))
     first = start.date() if start else FULL_HISTORY_START
     last = end.date() if end else date.fromisoformat(manifest["end"])
@@ -1452,6 +1510,65 @@ def backtest_panic_reentry(
     typer.echo(
         json.dumps(
             {"run_id": report["run_id"], "episodes": report["summary"]["episodes"],
+             "report": str(out_dir)},
+            indent=2,
+        )
+    )
+
+
+@backtest_app.command("routed")
+def backtest_routed(
+    universe: Annotated[str, typer.Option("--universe", help="etf, A or B.")],
+    snapshot: Annotated[str, typer.Option("--snapshot", help="Price snapshot run_id.")],
+    start: Annotated[
+        datetime | None,
+        typer.Option("--start", help="Only trims the report; the replay starts at 2010-03-01."),
+    ] = None,
+    end: Annotated[datetime | None, typer.Option("--end")] = None,
+) -> None:
+    """Routed portfolio backtest: panic_reentry in panic windows, else buy_the_dip."""
+    universe = universe if universe == "etf" else universe.upper()
+    if universe not in ("etf", "A", "B"):
+        raise typer.BadParameter("--universe must be etf, A or B")
+    data_dir = get_settings().resolved_data_dir
+    manifest = json.loads(
+        (data_dir / "research" / "price_snapshots" / snapshot / "manifest.json").read_text()
+    )
+    sector_map = load_sector_signal_map()
+    core = load_backtest_core_config(sector_map=sector_map)
+    symbols, signal_map, _ = _panic_universe(universe, sector_map, core)
+    load = tuple(dict.fromkeys((*symbols, *signal_map.values(), "QQQ", "SPY", "^VIX")))
+    last = end.date() if end else date.fromisoformat(manifest["end"])
+    repository = ParquetRepository(data_dir)
+    features = load_feature_history(
+        repository=repository,
+        database_path=data_dir / "db" / "routed_backtest.duckdb",
+        symbols=load,
+        benchmark_symbol="QQQ",
+        start=FULL_HISTORY_START,
+        end=last,
+        snapshot_run_id=snapshot,
+        critical_gap_policy="block_session",
+    )
+    earnings = (
+        {} if universe == "etf" else {s: load_earnings_events(repository, s) for s in symbols}
+    )
+    report, out_dir = run_routed_report(
+        universe=universe, snapshot_run_id=snapshot, features=features,
+        panic_cfg=load_panic_reentry_config(PROJECT_ROOT / "configs/strategy/panic_reentry.yaml"),
+        exec_cfg=load_trend_pullback_config(PROJECT_ROOT / "configs/strategy/trend_pullback.yaml"),
+        symbols=symbols, signal_map=signal_map, earnings=earnings, data_dir=data_dir, end=last,
+        start=start.date() if start else FULL_HISTORY_START,
+        progress=lambda message: typer.echo(message, err=True),
+    )  # fmt: skip
+    if report["data_warning"]:
+        typer.secho(
+            f"!!! WARNING: {report['data_warning']}", fg=typer.colors.RED, bold=True, err=True
+        )
+    typer.echo(
+        json.dumps(
+            {"run_id": report["run_id"], "by_mode": {
+                m: v["entered"] for m, v in report["by_mode"].items()},
              "report": str(out_dir)},
             indent=2,
         )

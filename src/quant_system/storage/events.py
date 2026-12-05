@@ -71,7 +71,8 @@ def _closes() -> dict[date, datetime]:
     return {ts.date(): c.to_pydatetime() for ts, c in _calendar().closes.items()}
 
 
-def _position(day: date) -> int:
+def session_position(day: date) -> int:
+    """Calendar position of an NYSE session; ValueError when `day` is not one."""
     _, index = _sessions()
     if day not in index:
         raise ValueError(
@@ -150,9 +151,40 @@ def _decide(anchors: Sequence[int], fi: int, tolerance: int) -> EarningsStatus:
         base = estimate  # cap reached without a new E: roll to the next cycle
 
 
-def _check(manual_next_earnings: date | None) -> None:
-    if manual_next_earnings is not None:
-        raise NotImplementedError("manual earnings schedule is a Phase 6 feature")
+@dataclass(frozen=True)
+class ManualEarnings:
+    """Human-entered reaction day E (raw/earnings_schedule); window is [E-3, E]."""
+
+    reaction_day: date
+    available_at_utc: datetime
+
+
+def load_manual_earnings(repository, symbol: str) -> tuple[ManualEarnings, ...]:
+    return tuple(
+        sorted(
+            (
+                ManualEarnings(r["reaction_date"], r["available_at_utc"])
+                for r in repository.read_earnings_schedule().to_pylist()
+                if r["symbol"] == symbol.upper()
+            ),
+            key=lambda m: (m.reaction_day, m.available_at_utc),
+        )
+    )
+
+
+def _manual_decision(visible: Sequence[int], fi: int) -> EarningsStatus | None:
+    """Manual verdict, or None to fall back to the estimate.
+
+    Only records with E >= fi count (a passed E is expired) and E within one PERIOD of fi
+    (a far-future date must not silence the estimate for the nearer report). Any window
+    [E-3, E] containing fi blocks; shortcut: an amended date does not retire the old one.
+    """
+    live = [e for e in visible if 0 <= e - fi <= PERIOD]
+    if not live:
+        return None
+    return (
+        EarningsStatus.BLOCKED if any(e - LEAD <= fi for e in live) else EarningsStatus.CLEAR
+    )
 
 
 def _is_etf(symbol: str, etf_symbols: Collection[str]) -> bool:
@@ -167,16 +199,27 @@ def earnings_blackout(
     events: Sequence[EarningsEvent],
     etf_symbols: Collection[str] = (),
     tolerance: int = 5,
-    manual_next_earnings: date | None = None,  # reserved for raw/earnings_schedule (Phase 6)
+    manual: Sequence[ManualEarnings] = (),
 ) -> EarningsGate:
-    """Gate for ordering on ``fill_session``; only CLEAR and ETF_EXEMPT are executable."""
-    _check(manual_next_earnings)
+    """Gate for ordering on ``fill_session``; only CLEAR and ETF_EXEMPT are executable.
+
+    A live manual record visible at the cutoff takes priority over the 8-K based estimate.
+    """
     if _is_etf(symbol, etf_symbols):
         return _gate(EarningsStatus.ETF_EXEMPT)
-    fi = _position(fill_session)
+    fi = session_position(fill_session)
     cutoff = cutoff_utc.astimezone(UTC)
-    anchors = _anchors([_position(e.reaction_day) for e in events if e.available_at_utc <= cutoff])
-    return _gate(_decide(anchors, fi, tolerance))
+    anchors = _anchors(
+        [session_position(e.reaction_day) for e in events if e.available_at_utc <= cutoff]
+    )
+    verdict = _manual_decision(
+        [session_position(m.reaction_day) for m in manual if m.available_at_utc <= cutoff], fi
+    )
+    estimate = _decide(anchors, fi, tolerance)
+    gate = _gate(verdict or estimate)
+    if verdict is EarningsStatus.CLEAR and estimate is EarningsStatus.BLOCKED:
+        return EarningsGate(gate.status, gate.executable, (*gate.tags, "manual_overrides_estimate"))
+    return gate
 
 
 def earnings_blackout_series(
@@ -187,29 +230,33 @@ def earnings_blackout_series(
     events: Sequence[EarningsEvent],
     etf_symbols: Collection[str] = (),
     tolerance: int = 5,
-    manual_next_earnings: date | None = None,
+    manual: Sequence[ManualEarnings] = (),
 ) -> EarningsGateSeries:
     """Incremental batch version: sessions and cutoffs must be non-decreasing (as in a backtest).
 
     Events are admitted once, in availability order; the anchor list is rebuilt only when
     a new event becomes visible (shortcut: O(n) rebuild per event, n is ~60 per symbol).
     """
-    _check(manual_next_earnings)
     if len(fill_sessions) != len(cutoffs_utc):
         raise ValueError("fill_sessions and cutoffs_utc must align")
     if _is_etf(symbol, etf_symbols):
         n = len(fill_sessions)
         return EarningsGateSeries([EarningsStatus.ETF_EXEMPT] * n, [True] * n)
     pending = sorted(
-        (e.available_at_utc.astimezone(UTC), _position(e.reaction_day)) for e in events
+        (e.available_at_utc.astimezone(UTC), session_position(e.reaction_day)) for e in events
     )
+    pending_manual = sorted(
+        (m.available_at_utc.astimezone(UTC), session_position(m.reaction_day)) for m in manual
+    )
+    visible_manual: list[int] = []
+    next_manual = 0
     visible: list[int] = []
     anchors: list[int] = []
     nxt = 0
     status: list[EarningsStatus] = []
     prev_fi, prev_cut = -1, None
     for session, cutoff in zip(fill_sessions, cutoffs_utc, strict=True):
-        fi, cut = _position(session), cutoff.astimezone(UTC)
+        fi, cut = session_position(session), cutoff.astimezone(UTC)
         if fi < prev_fi or (prev_cut is not None and cut < prev_cut):
             raise ValueError("fill_sessions and cutoffs_utc must be non-decreasing")
         prev_fi, prev_cut = fi, cut
@@ -220,7 +267,10 @@ def earnings_blackout_series(
             grew = True
         if grew:
             anchors = _anchors(visible)
-        status.append(_decide(anchors, fi, tolerance))
+        while next_manual < len(pending_manual) and pending_manual[next_manual][0] <= cut:
+            visible_manual.append(pending_manual[next_manual][1])
+            next_manual += 1
+        status.append(_manual_decision(visible_manual, fi) or _decide(anchors, fi, tolerance))
     return EarningsGateSeries(status, [s in _EXECUTABLE for s in status])
 
 

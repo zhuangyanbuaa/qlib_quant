@@ -17,13 +17,20 @@ from quant_system.domain.companies import ReviewedCompanyMapping
 from quant_system.domain.coverage import NewsCoverageObservation
 from quant_system.domain.manual_research import ManualResearchObservation
 from quant_system.domain.market_context import MarketObservation
-from quant_system.domain.models import CompanyEvent, DailyPrice, NewsArticle, ReferenceCik
+from quant_system.domain.models import (
+    CompanyEvent,
+    DailyPrice,
+    EarningsSchedule,
+    NewsArticle,
+    ReferenceCik,
+)
 from quant_system.domain.securities import SecurityLifecycleEvent
 from quant_system.domain.snapshots import IntradaySnapshot
 from quant_system.storage.schemas import (
     COMPANY_EVENT_SCHEMA,
     COMPANY_MAPPING_SCHEMA,
     DAILY_PRICE_SCHEMA,
+    EARNINGS_SCHEDULE_SCHEMA,
     INTRADAY_SNAPSHOT_SCHEMA,
     MANUAL_RESEARCH_SCHEMA,
     MARKET_OBSERVATION_SCHEMA,
@@ -88,6 +95,7 @@ class ParquetRepository:
         self.company_events_root = self.data_root / "raw" / "company_events"
         self.security_lifecycle_root = self.data_root / "raw" / "security_lifecycle"
         self.reference_cik_root = self.data_root / "raw" / "reference_cik"
+        self.earnings_schedule_root = self.data_root / "raw" / "earnings_schedule"
         self.news_coverage_root = self.data_root / "raw" / "news_coverage"
         self.company_mappings_root = self.data_root / "raw" / "company_mappings"
         self.manual_research_root = self.data_root / "raw" / "manual_research"
@@ -229,6 +237,29 @@ class ParquetRepository:
 
     def read_reference_cik(self) -> pa.Table:
         return self._read_table(self.reference_cik_root, REFERENCE_CIK_SCHEMA)
+
+    def write_earnings_schedule(
+        self, records: Iterable[EarningsSchedule], *, run_id: UUID, batch_id: str = "manual"
+    ) -> list[Path]:
+        rows = []
+        for record in records:
+            row = record.model_dump(mode="python")
+            row["source_url"] = str(record.source_url)
+            row["ingestion_run_id"] = str(record.ingestion_run_id)
+            row["quality_flags"] = list(record.quality_flags)
+            rows.append(row)
+        return self._write_partitioned_table(
+            pa.Table.from_pylist(rows, schema=EARNINGS_SCHEDULE_SCHEMA),
+            root=self.earnings_schedule_root,
+            schema=EARNINGS_SCHEDULE_SCHEMA,
+            partition_source_column="available_at_utc",
+            dataset_name="earnings-schedule",
+            run_id=run_id,
+            batch_id=batch_id,
+        )
+
+    def read_earnings_schedule(self) -> pa.Table:
+        return self._read_table(self.earnings_schedule_root, EARNINGS_SCHEDULE_SCHEMA)
 
     def write_security_lifecycle(
         self,

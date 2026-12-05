@@ -185,3 +185,14 @@ REFERENCE_CIK_SCHEMA = pa.schema(
     ],
     metadata={b"schema_name": b"reference_cik", b"schema_version": SCHEMA_VERSION.encode()},
 )
+
+EARNINGS_SCHEDULE_SCHEMA = pa.schema(
+    [
+        pa.field("symbol", pa.string(), nullable=False),
+        pa.field("reaction_date", pa.date32(), nullable=False),
+        pa.field("timing", pa.string(), nullable=False),
+        pa.field("source_url", pa.string(), nullable=False),
+        *INGESTION_FIELDS,
+    ],
+    metadata={b"schema_name": b"earnings_schedule", b"schema_version": SCHEMA_VERSION.encode()},
+)

@@ -113,6 +113,17 @@ that the CIK is currently valid, not that the ticker pointed at it historically 
 re-used tickers, CIK changes such as GOOGL or AVGO). A snapshot with a duplicate ticker is
 rejected at write time; readers pick the row with the greatest `(available_at_utc, cik)`.
 
+Manually entered next-earnings dates live under `data/raw/earnings_schedule/` (append-only,
+written by `quant data add-earnings-date`). Columns: `symbol`, `reaction_date` (the NYSE session in
+which the market reacts; for an after-close report the next session), `timing` (`amc` | `bmo`,
+informational), `source_url`, plus the standard lineage fields. `source = manual`,
+`source_version = manual-earnings-v1`, `fetched_at_utc = available_at_utc = entry time`,
+`is_stale = false`, `quality_flags = [manual_entry]`. A record is visible only at or after its
+`available_at_utc`, so historical backtests never see it. Readers: `storage.events.load_manual_earnings`.
+`earnings_blackout` / `earnings_blackout_series` give a live record (E at or after the fill session,
+within 63 sessions) priority over the 8-K estimate, with window `[E-3, E]`; once E has passed the
+estimate applies again. An amended date does not retire the older record (both windows block).
+
 `event_type = EARNINGS` is assigned only to 8-K filings whose items include 2.02
 (Results of Operations); such rows carry the quality flag `sec_item_2.02`. Other filings stay
 `SEC_FILING`. The reaction session of an EARNINGS event is the NYSE session of acceptance

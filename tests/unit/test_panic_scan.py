@@ -163,6 +163,23 @@ def test_stock_without_earnings_is_unknown_and_not_executable():
     assert out["counts"]["stocks_without_earnings"] == 1
 
 
+def test_manual_earnings_turns_unknown_into_clear_or_blocked():
+    from datetime import UTC, datetime
+
+    from quant_system.storage.events import ManualEarnings
+
+    feats = frame(extra=("AAA",))
+    trading = {"SOXX": "SOXX", "AAA": "SOXX"}
+    base = scan(feats, 70, trading=trading)
+    nxt = date.fromisoformat(base["earliest_order_session"])
+    seen = datetime(2000, 1, 1, tzinfo=UTC)
+    for reaction, status in ((SESSIONS[71].date(), "blocked"), (SESSIONS[100].date(), "clear")):
+        assert nxt == SESSIONS[71].date()
+        out = scan(feats, 70, trading=trading, manual={"AAA": [ManualEarnings(reaction, seen)]})
+        assert row(out, "AAA")["earnings_gate"]["status"] == status
+        assert out["earnings_data_available"] is True
+
+
 def test_open_episode_is_reported_whatever_the_route():
     feats = frame(regime_green=True)
     d = full_daily(feats)
