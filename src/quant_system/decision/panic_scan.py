@@ -23,7 +23,11 @@ from quant_system.quality.prices import (
     price_quality_mask,
 )
 from quant_system.settings import PROJECT_ROOT
-from quant_system.storage.events import earnings_blackout, load_earnings_events
+from quant_system.storage.events import (
+    earnings_blackout,
+    load_earnings_events,
+    load_manual_earnings,
+)
 from quant_system.strategy.config import (
     PanicReentryConfig,
     load_buy_the_dip_config,
@@ -72,14 +76,16 @@ def daily_stock_themes(
 def workbench_stocks(
     repository, universe_paths, *, as_of: date, resolver=None
 ) -> dict[str, str | None]:
-    """Stocks for the daily sections: none (ETF universe) until a stock has an earnings event.
+    """Stocks for the daily sections: none (ETF universe) until a stock has an earnings event
+    or any manual earnings record exists.
 
     Without earnings events every stock is `needs_earnings_date` and not executable, and the
     replay over hundreds of stocks is slow, so the ETF universe is the default.
     """
     etfs = set(etf_trading_symbols())
     events = repository.read_company_events().select(["symbol", "event_type"]).to_pylist()
-    if not any(e["event_type"] == "EARNINGS" and e["symbol"] not in etfs for e in events):
+    has_events = any(e["event_type"] == "EARNINGS" and e["symbol"] not in etfs for e in events)
+    if not has_events and repository.read_earnings_schedule().num_rows == 0:
         return {}
     return daily_stock_themes(universe_paths, as_of=as_of, resolver=resolver)
 
@@ -136,11 +142,13 @@ def run_panic_scan(
     gaps = list(features.attrs.get("blocked_critical_sessions", []))
     etfs = set(etf_trading_symbols())
     earnings = {s: load_earnings_events(repository, s) for s in trading if s not in etfs}
+    manual = {s: load_manual_earnings(repository, s) for s in trading if s not in etfs}
     return scan_panic(
         features,
         as_of=as_of,
         trading=trading,
         earnings=earnings,
+        manual=manual,
         fallback_symbols=fallback,
         history_start=history_start,
         cfg=cfg,
@@ -154,6 +162,7 @@ def scan_panic(
     as_of: date,
     trading: Mapping[str, str],
     earnings: Mapping[str, Any] | None = None,
+    manual: Mapping[str, Any] | None = None,
     fallback_symbols=(),
     history_start: date = FULL_HISTORY_START,
     cfg: PanicReentryConfig | None = None,
@@ -253,6 +262,7 @@ def scan_panic(
         gate = earnings_blackout(
             symbol, next_session, _clock.available_at_utc(as_of),
             events=earnings.get(symbol, ()), etf_symbols=etfs,
+            manual=(manual or {}).get(symbol, ()),
         )  # fmt: skip
         rows.append(
             {
@@ -280,7 +290,9 @@ def scan_panic(
         "earliest_order_time_utc": earliest,
         "simulated_state": True,
         "simulated_state_note": SIMULATED_NOTE,
-        "earnings_data_available": any(len(v) > 0 for v in earnings.values()),
+        "earnings_data_available": any(
+            len(v) > 0 for v in (*earnings.values(), *(manual or {}).values())
+        ),
         "market_regime": regime,
         "rearm_cooldown": cfg.rearm_cooldown,
         "blocked_reasons": sorted({r for rs in blocked.values() for r in rs})

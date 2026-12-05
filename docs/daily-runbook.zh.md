@@ -390,6 +390,22 @@ uv run quant data sec-earnings-backfill --start 2010-01-01
   留给每日流程；预算用完或失败即停止，下次重跑会跳过已完成的标的（`--no-skip-done` 可强制重跑）。
   结束时会列出「首个财报日晚于起点 120 天」的标的，提示可能存在 CIK 变更（如 GOOGL、AVGO）。
 
+### 2c. 人工录入下一次财报日期
+
+SEC 回填只给出历史财报；下一次财报日期可人工确认后录入（不联网）：
+
+```bash
+uv run quant data add-earnings-date --symbol MU --reaction-date 2026-12-17 \
+  --timing amc --source-url https://investors.micron.com/...
+```
+
+- `--reaction-date`：市场的**反应日**（NYSE 交易日）。`amc`（盘后）公布的，填公布日的下一个交易日；
+  `bmo`（盘前）填公布当天。`--timing` 只接受 `amc` / `bmo`，`--source-url` 必填。
+- 只追加写入 `raw/earnings_schedule`，不修改旧记录；`available_at` = 录入时刻，所以回测和更早的
+  cutoff 看不到它。改日期就再录入一条（旧记录不会被撤销，两个窗口都会拦截，偏保守）。
+- 财报避让：录入后，反应日 E 之前 3 个交易日到 E 为拦截窗口 `[E−3, E]`，优先于 8-K 估计；
+  E 已过后恢复为估计逻辑。E 距离成交日超过 63 个交易日的记录不生效。
+
 ### 3. 生成每日 workbench
 
 没有更新新闻时的保守默认命令：
@@ -455,7 +471,7 @@ uv run quant strategy panic-scan --as-of 2026-12-02 --universe etf
 - **没有映射的个股**：`unmapped_fallback_symbols` 里的个股没有行业映射，信号 ETF 回落到 QQQ。
 - **`earnings_data_available: false` / `needs_earnings_date`**：本地还没有个股财报事件时，所有个股的财报门
   是 `earnings_unknown`（`needs_earnings_date`，不可执行）；ETF 免财报门。这是预期行为，不是故障。
-  人工录入下一次财报日期还没有做（Phase 6b）。
+  人工录入见下文 `data add-earnings-date`；扫描会读取 `raw/earnings_schedule`，有人工记录的个股优先按人工日期判门（窗口 [E-3, E]，判为 CLEAR 而 8-K 估计为 BLOCKED 时带 `manual_overrides_estimate` 标签）。
 
 要让个股有财报门，先一次性回填 SEC 财报事件：在 `.env` 里设置真实联系方式
 （`QUANT_SEC_USER_AGENT="qlib_quant yourname@yourdomain.com"`，含真实邮箱，不能是 example.com），然后：
@@ -835,3 +851,16 @@ T+30/T+60 盘中确认视为通过。因此执行保持 no-fill，完整策略�
 `QUANT_PORTFOLIO_CASH` 与 `QUANT_PORTFOLIO_CASH_AS_OF`，并在
 `configs/portfolio/risk_limits.yaml` 配置风险限额。输出 `data/reports/briefs/<session>.md` 和追加的
 `data/reports/briefs/predictions.jsonl`；数字只来自 `portfolio_risk.md`。
+
+## 组合回测 routed
+
+```bash
+uv run quant backtest routed --universe etf|A|B --snapshot RUN_ID [--start --end]
+```
+
+路由：信号 ETF 处于恐慌窗口 → `panic_reentry`；否则 QQQ regime 为 GREEN/YELLOW → `buy_the_dip`；
+否则不出新信号。回放起点固定为 2010-03-01（`--start` 只裁剪报告）。输出
+`data/reports/routed/<run_id>/report.json` 与 `report.md`：按模式拆分的信号数、R、已部署资金收益、
+持有天数，「RED 且无恐慌」的天数及其之后的前向收益（t 日收盘打标签、统计 t+1 收益；含按日期聚类的均值与标准误，当日收益只作同步参照），被路由拒绝的 `buy_the_dip` 信号统计（n、R 均值/中位数、胜率、标准误），以及只有 `buy_the_dip` 的对照。
+命令是 `backtest routed --universe etf|A|B`，有意偏离 plan 里的 `signals --strategy routed`。`rejected_red_no_panic` 按构造恒为 0（`buy_the_dip` 规则本身排除 RED）。
+个股没有财报数据时，panic 部分被拦截（报告顶部有数据警告和 A/B 说明：被拒的 `buy_the_dip` 信号没有替代，路由前后的差异只描述被拒样本，不代表路由效果），`buy_the_dip` 不看财报，照常运行。

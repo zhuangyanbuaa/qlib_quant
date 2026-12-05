@@ -78,19 +78,13 @@ def trend_pullback_events(
     return result.events
 
 
-def buy_the_dip_events(
-    features: pd.DataFrame,
-    cfg: TrendPullbackConfig,
-    *,
-    symbols: tuple[str, ...],
-    start: date,
-    end: date,
+def buy_the_dip_signal_rows(
+    features: pd.DataFrame, *, symbols: tuple[str, ...], start: date, end: date
 ) -> pd.DataFrame:
-    """Rule signals -> the shared entry/exit simulation (dedup: one open signal per symbol)."""
+    """Raw rule signals (before routing and dedup) inside [start, end]."""
     config = load_buy_the_dip_config(BUY_THE_DIP_CONFIG)
-    frame = features[features["symbol"].isin(symbols)]
     signals = BuyTheDipStrategy(config.strategy).generate_signals(features)  # needs the benchmark
-    rows = pd.DataFrame(
+    return pd.DataFrame(
         [
             {"symbol": s.symbol, "signal_session": s.signal_session, "atr20": s.atr20}
             for s in signals
@@ -98,6 +92,25 @@ def buy_the_dip_events(
         ],
         columns=["symbol", "signal_session", "atr20"],
     )
+
+
+def buy_the_dip_events(
+    features: pd.DataFrame,
+    cfg: TrendPullbackConfig,
+    *,
+    symbols: tuple[str, ...],
+    start: date,
+    end: date,
+    rows: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Rule signals -> the shared entry/exit simulation (dedup: one open signal per symbol).
+
+    `rows` lets the router pass an already filtered subset of `buy_the_dip_signal_rows`.
+    """
+    config = load_buy_the_dip_config(BUY_THE_DIP_CONFIG)
+    frame = features[features["symbol"].isin(symbols)]
+    if rows is None:
+        rows = buy_the_dip_signal_rows(features, symbols=symbols, start=start, end=end)
     if rows.empty:
         return pd.DataFrame(columns=EVENT_COLUMNS)
     out = evaluate_signal_outcomes(

@@ -727,7 +727,7 @@ ETF 宇宙，默认分批，快照 0ce41132：
   - 否则 regime 为 GREEN / YELLOW → 新入场走 **buy-the-dip**（检查点 3 的结论）。Phase 3b 若有版本通过判据，再替换为该版本，并重跑 `routed` 组合回测；
   - 否则不出新信号。
   已开的信号按各自规则走完；在它离场之前，该标的不接受另一种策略的新入场。
-- **组合回测**：`backtest signals --strategy routed --basket A|B`。另报告「RED 且无恐慌」的天数，以及这些时段内标的的涨跌。
+- **组合回测**：`backtest routed --universe etf|A|B`（有意偏离原定的 `signals --strategy routed`）。另报告「RED 且无恐慌」的天数，以及这些时段内标的的涨跌。
 - **人工录入财报日期**：`data add-earnings-date --symbol --reaction-date --timing amc|bmo --source-url`，
   以 append-only 方式写入 `raw/earnings_schedule`，带全套元数据，`available_at` = 录入时刻。
 - **扫描 JSON**：模式、状态、价位、今日触发、t+1 最早下单时间、财报窗口、`needs_earnings_date`、数据门；
@@ -741,6 +741,21 @@ ETF 宇宙，默认分批，快照 0ce41132：
 贴：组合回测摘要；「RED 且无恐慌」时段的报告；最近交易日的扫描 JSON；测试结果。
 
 ---
+
+### 检查点 6 结果（2026-12-05）
+
+- **6a**：每日工作台新增「恐慌再入场（模拟）」小节，只扫 ETF，直到有个股财报数据（8-K 或人工录入）。
+  - 最近 65 个交易日内出现关键价格缺口时整体阻断；状态进入 data_health 和 Telegram。
+  - 2026-12-02 实测：除 SOXX（ALERT）外，各 ETF 都是 ARMED，XLU 有一个 trend 触发，状态 pending。
+- **6b**：`data add-earnings-date`（append-only，人工优先，过期后回到估计或 UNKNOWN）已接入扫描的 gate；`backtest routed --universe etf|A|B`。
+- **routed 结果**（快照 0ce41132）：
+  - ETF：panic 226 笔，平均 R +0.98，已部署收益 +7.9%；buy_the_dip 只有 13 笔，样本太小。
+  - 前向一日收益（按日期聚类）：
+    - panic 日 0.13%–0.15%，在各路由中最高；
+    - 「RED 且无恐慌」日与全部日无显著差别（篮子 A：0.13% 对 0.09%，se 0.08%）。
+    - 之前「等待期间下跌 40%」的说法来自同日标签的同步效应，已作废。
+  - 篮子 A 和 B：panic 腿因缺少财报数据全部被拦截。被路由拒绝的 buy_the_dip 信号：A 23 笔，+0.29R（se 0.18）；B 18 笔，−0.05R（se 0.11），方向相反。**目前不能判断路由对个股的效果**，需要在配置 SEC 联系方式、回填财报后重跑。
+- buy_the_dip 在 GREEN/YELLOW 日的结果，路由前后逐笔一致。
 
 ## Phase 3b：趋势回调改进（用户决定 2026-12-05；在 Phase 6 之后执行；v2 已合并审查意见）
 

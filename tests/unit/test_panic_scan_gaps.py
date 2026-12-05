@@ -69,6 +69,7 @@ def test_attrs_gaps_are_trusted_and_reported(monkeypatch):
     feats.attrs["blocked_critical_sessions"] = [OLD]
     monkeypatch.setattr(panic_scan, "load_scan_features", lambda **_: feats)
     monkeypatch.setattr(panic_scan, "load_earnings_events", lambda *_: ())
+    monkeypatch.setattr(panic_scan, "load_manual_earnings", lambda *_: ())
     out = run_panic_scan(
         repository=None, database_path=None, as_of=SESSIONS[70].date(), history_start=START,
         include_etfs=False, stocks={"SOXX": None}, cfg=panic_scan_cfg(),
@@ -92,6 +93,7 @@ def test_run_panic_scan_fallback_flag_and_case(monkeypatch):
     core_symbol = load_backtest_core_config().symbols[0].symbol
     monkeypatch.setattr(panic_scan, "load_scan_features", lambda **_: frame())
     monkeypatch.setattr(panic_scan, "load_earnings_events", lambda *_: ())
+    monkeypatch.setattr(panic_scan, "load_manual_earnings", lambda *_: ())
     out = run_panic_scan(
         repository=None, database_path=None, as_of=SESSIONS[70].date(), history_start=START,
         include_etfs=False, stocks={"ZZZZ": None, core_symbol.lower(): None},
@@ -144,8 +146,12 @@ def test_unavailable_summary_keeps_the_error_text():
 
 
 class Repo:
-    def __init__(self, rows):
+    def __init__(self, rows, schedule_rows=0):
         self.rows = rows
+        self.schedule_rows = schedule_rows
+
+    def read_earnings_schedule(self):
+        return pa.table({"symbol": ["AAA"] * self.schedule_rows})
 
     def read_company_events(self):
         return pa.table({
@@ -165,6 +171,12 @@ def test_workbench_universe_is_etf_until_a_stock_has_earnings(monkeypatch, event
     monkeypatch.setattr(panic_scan, "daily_stock_themes", lambda *a, **k: {"AAA": "t"})
     got = workbench_stocks(Repo(events), (), as_of=SESSIONS[70].date())
     assert got == ({"AAA": "t"} if expect_stocks else {})
+
+
+def test_workbench_universe_switches_on_manual_earnings_record(monkeypatch):
+    monkeypatch.setattr(panic_scan, "daily_stock_themes", lambda *a, **k: {"AAA": "t"})
+    got = workbench_stocks(Repo([], schedule_rows=1), (), as_of=SESSIONS[70].date())
+    assert got == {"AAA": "t"}
 
 
 def test_panic_lines_three_renderings():
