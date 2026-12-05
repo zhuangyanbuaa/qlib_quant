@@ -128,6 +128,8 @@ class PanicReentryConfig(BaseModel):
     require_low_vol_pullback: bool
     h0_lookback: int = Field(ge=1)
     pivot_l: int = Field(ge=1)
+    # sessions after an episode ends before panic alone may open a new ALERT; None = needs calm day
+    rearm_cooldown: int | None = Field(ge=1)
     # batches
     batch_pcts: tuple[float, float, float]
     stage1_after_breakout_pct: float = Field(ge=0, le=1)

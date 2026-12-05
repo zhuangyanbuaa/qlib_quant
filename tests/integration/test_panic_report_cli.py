@@ -333,3 +333,66 @@ def test_common_entries_compares_only_episodes_closed_in_both():
     out = common_entries(a, b)
     assert out["n"] == 1 and out["this_run"] == {"mean_r": 1.0, "mean_return": 0.1}
     assert out["batch_100_0_0"] == {"mean_r": -1.0, "mean_return": -0.1}
+
+
+def test_rearm_cooldown_option_segments_dev_split_and_compare_to(cli_env):
+    old, old_dir = invoke("etf", "--rearm-cooldown", "none")
+    new, new_dir = invoke("etf", "--compare-to", str(old_dir))
+    assert old["rearm_cooldown"] is None and new["rearm_cooldown"] == 5  # default from config
+    assert invoke("etf", "--rearm-cooldown", "7")[0]["rearm_cooldown"] == 7
+    assert {"panic_segments", "dev_split"} <= set(new) and "compare_to" not in old
+    assert {"year_2022_by_symbol", "worst_trade"} <= set(new["summary"])
+    cmp_ = new["compare_to"]
+    assert cmp_["old_run_id"] == old["run_id"] and {"added", "removed", "changed"} <= set(cmp_)
+    assert "## Consecutive-panic segments" in (new_dir / "report.md").read_text()
+    assert "## Comparison with old run" in (new_dir / "report.md").read_text()
+    bad = CliRunner().invoke(app, ["backtest", "panic-reentry", "--universe", "etf", "--snapshot",
+                                   SNAPSHOT, "--rearm-cooldown", "0"])  # fmt: skip
+    assert bad.exit_code != 0
+
+
+def _trade(sym, alert, r, reason="stop", status="closed"):
+    return {"symbol": sym, "alert_date": alert, "r_multiple": r, "exit_reason": reason, "status": status}
+
+
+def test_compare_runs_flags_negative_dev_mean_and_worse_worst_trade():
+    old = [_trade("A", "2020-03-02", 1.0), _trade("A", "2022-01-05", -1.0)]
+    new = [*old, _trade("B", "2020-03-20", -1.5), _trade("B", "2022-06-01", 2.0, status="open")]
+    c = panic_report.compare_runs(new, old)
+    assert [x["symbol"] for x in c["added"]] == ["B"] and c["removed"] == [] and c["changed"] == []
+    assert c["added_dev_mean_r"] == -1.5 and len(c["warnings"]) == 3  # net <= 0, dev mean <= 0, worst worse
+    assert len(c["focus"]["2020-03"]["added"]) == 1
+    ok = panic_report.compare_runs([*old, _trade("B", "2020-03-20", 0.4)], old)
+    assert ok["warnings"] == [] and ok["added_r"]["mean"] == 0.4
+
+
+def test_panic_segments_merge_alerts_within_entry_window():
+    sig = pd.DataFrame({"alert_date": [SESSIONS[0].date(), SESSIONS[10].date(), SESSIONS[100].date()]})
+    done = pd.DataFrame({"alert_date": [SESSIONS[0].date(), SESSIONS[10].date(), SESSIONS[100].date()],
+                         "r_multiple": [1.0, 2.0, -1.0]})  # fmt: skip
+    seg = panic_report.panic_segments(sig, done, 60)
+    assert [(g["alert_days"], g["rounds"], g["sum_r"]) for g in seg] == [(2, 2, 3.0), (1, 1, -1.0)]
+
+
+def test_compare_runs_net_r_segments_and_comparability():
+    old = [_trade("A", "2020-03-02", 1.0), _trade("A", "2022-01-05", -1.0)]
+    new = [_trade("A", "2020-03-02", 1.0), _trade("B", "2020-03-10", 0.5), _trade("A", "2022-01-05", -1.0)]
+    c = panic_report.compare_runs(new, [*old[:1], _trade("C", "2022-01-06", 3.0)])
+    assert (c["added_sum_r"], c["removed_sum_r"], c["net_sum_r"]) == (-0.5, 3.0, -3.5)
+    assert c["removed_r"]["n"] == 1 and any("net R" in w for w in c["warnings"])
+    seg = {g["first_alert"]: g for g in c["segments"]}
+    assert seg["2022-01-05"]["removed"] == {"n": 1, "sum_r": 3.0}
+    base = {k: 1 for k in panic_report.COMPARABLE_FIELDS}
+    panic_report.check_comparable(base, dict(base))
+    with pytest.raises(ValueError, match="lacks fields"):
+        panic_report.check_comparable(base, {})
+    with pytest.raises(ValueError, match="not comparable"):
+        panic_report.check_comparable(base, {**base, "end": 2})
+
+
+def test_rearm_cooldown_garbage_is_a_bad_parameter_and_none_run_id(cli_env):
+    bad = CliRunner().invoke(app, ["backtest", "panic-reentry", "--universe", "etf", "--snapshot",
+                                   SNAPSHOT, "--rearm-cooldown", "abc"])  # fmt: skip
+    assert bad.exit_code == 2
+    report, _ = invoke("etf", "--rearm-cooldown", "none")
+    assert "-cdnone-" in report["run_id"] and report["overrides"] == {"rearm_cooldown": None}

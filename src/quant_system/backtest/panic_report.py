@@ -178,6 +178,11 @@ def summarize_trades(trades: pd.DataFrame, sector_of: Mapping[str, str]) -> dict
         "by_sector": by(sector) if len(done) else {},
         "by_year": by(year) if len(done) else {},
         "year_2022_sum_r": _num(done.loc[year == 2022, "r_multiple"].sum()) if len(done) else 0.0,
+        "year_2022_by_symbol": {
+            str(k): {"n": int(v["n"]), "sum_r": _num(v["sum"]), "mean_r": _num(v["mean"])}
+            for k, v in done[year == 2022].groupby("symbol")["r_multiple"].agg(["count", "sum", "mean"]).rename(columns={"count": "n"}).iterrows()
+        } if len(done) else {},
+        "worst_trade": (lambda w: {"symbol": w["symbol"], "alert_date": str(w["alert_date"])[:10], "r_multiple": _num(w["r_multiple"]), "exit_reason": w["exit_reason"]})(done.loc[done["r_multiple"].idxmin()]) if len(done) and done["r_multiple"].notna().any() else None,
     }
 
 
@@ -385,7 +390,129 @@ def period_summaries(trades: pd.DataFrame, result: PanicResult) -> dict:
     return out
 
 
+# ---- clusters, split, comparison with an older run ------------------------------------------
+
+DEV_END = date(2020, 12, 31)
+
+
+def panic_segments(sig: pd.DataFrame, done: pd.DataFrame, entry_window: int) -> list[dict]:
+    """Consecutive-panic segments: ALERT days (any signal ETF) at most `entry_window` sessions apart."""
+    if sig.empty:
+        return []
+    days = pd.DatetimeIndex(sorted(set(pd.to_datetime(sig["alert_date"]))))
+    pos = session_positions(days)
+    cut = np.flatnonzero(np.diff(pos) > entry_window) + 1
+    out = []
+    for part in np.split(np.arange(len(days)), cut):
+        lo, hi = days[part[0]], days[part[-1]]
+        t = done[(pd.to_datetime(done["alert_date"]) >= lo) & (pd.to_datetime(done["alert_date"]) <= hi)] if len(done) else done
+        r = t["r_multiple"].dropna() if len(t) else pd.Series(dtype=float)
+        out.append({"first_alert": lo.date().isoformat(), "last_alert": hi.date().isoformat(),
+                    "alert_days": len(part), "rounds": len(r),
+                    "sum_r": _num(r.sum()), "mean_r": _num(r.mean()) if len(r) else None})  # fmt: skip
+    return out
+
+
+def dev_split(done: pd.DataFrame) -> dict:
+    d = pd.to_datetime(done["alert_date"]) if len(done) else pd.Series(dtype="datetime64[ns]")
+    cut = pd.Timestamp(DEV_END)
+    return {"dev_alert_le_2020_12_31": _stats(done[d <= cut]), "after_2020": _stats(done[d > cut])}
+
+
+def _rstats_list(x: pd.Series) -> dict:
+    x = pd.to_numeric(x, errors="coerce").dropna()
+    if x.empty:
+        return {"n": 0, "mean": None, "median": None, "min": None, "max": None, "quantiles": {}}
+    q = x.quantile([0.1, 0.25, 0.5, 0.75, 0.9])
+    return {"n": len(x), "mean": _num(x.mean()), "median": _num(x.median()), "min": _num(x.min()),
+            "max": _num(x.max()), "quantiles": {f"{k:g}": _num(v) for k, v in q.items()},
+            "share_negative": _num((x < 0).mean())}  # fmt: skip
+
+
+COMPARABLE_FIELDS = ("snapshot_run_id", "universe", "batch_pcts", "start", "end", "symbols")
+
+
+def check_comparable(new: dict, old: dict) -> None:
+    missing = [k for k in COMPARABLE_FIELDS if k not in old]
+    if missing:
+        raise ValueError(f"old report lacks fields needed for a comparison: {missing}")
+    diff = [f"{k}: old {old[k]!r} != new {new[k]!r}" for k in COMPARABLE_FIELDS if old[k] != new[k]]
+    if diff:
+        raise ValueError("reports are not comparable: " + "; ".join(diff))
+
+
+def _segment_rows(added, removed, new, old, gap: int) -> list[dict]:
+    """New/old R per consecutive-panic segment built from every ALERT day of both runs."""
+    alerts = sorted({a for a in (*(k[1] for k in new), *(k[1] for k in old))})
+    if not alerts:
+        return []
+    sig = pd.DataFrame({"alert_date": pd.to_datetime(alerts).date})
+    rng = [(g["first_alert"], g["last_alert"]) for g in panic_segments(sig, pd.DataFrame(), gap)]
+
+    def agg(rows, lo, hi, field):
+        v = [r[field] for r in rows if lo <= r["alert_date"] <= hi and r[field] is not None]
+        return {"n": len(v), "sum_r": _num(sum(v))}
+
+    def agg_t(d, lo, hi):
+        v = [t["r_multiple"] for k, t in d.items() if lo <= k[1] <= hi and t["r_multiple"] is not None]
+        return {"n": len(v), "sum_r": _num(sum(v))}
+
+    return [{"first_alert": lo, "last_alert": hi, "new": agg_t(new, lo, hi), "old": agg_t(old, lo, hi),
+             "added": agg(added, lo, hi, "r_new"), "removed": agg(removed, lo, hi, "r_old")}
+            for lo, hi in rng]  # fmt: skip
+
+
+def compare_runs(new_trades: Sequence[dict], old_trades: Sequence[dict], gap: int = 60) -> dict:
+    """Closed trades keyed by (symbol, ALERT day): added, removed and changed rounds."""
+    key = lambda t: (t["symbol"], str(t["alert_date"])[:10])  # noqa: E731
+    new = {key(t): t for t in new_trades if t["status"] == "closed"}
+    old = {key(t): t for t in old_trades if t["status"] == "closed"}
+    row = lambda k, n, o: {  # noqa: E731
+        "symbol": k[0], "alert_date": k[1],
+        "r_new": _num(n["r_multiple"]) if n else None, "r_old": _num(o["r_multiple"]) if o else None,
+        "exit_new": n.get("exit_reason") if n else None, "exit_old": o.get("exit_reason") if o else None,
+    }  # fmt: skip
+    added = [row(k, new[k], None) for k in sorted(new.keys() - old.keys(), key=lambda k: (k[1], k[0]))]
+    removed = [row(k, None, old[k]) for k in sorted(old.keys() - new.keys(), key=lambda k: (k[1], k[0]))]
+    changed = [
+        row(k, new[k], old[k]) for k in sorted(new.keys() & old.keys(), key=lambda k: (k[1], k[0]))
+        if abs((new[k]["r_multiple"] or 0) - (old[k]["r_multiple"] or 0)) > 1e-9
+        or new[k].get("exit_reason") != old[k].get("exit_reason")
+    ]  # fmt: skip
+    inside = lambda rows, lo, hi: [r for r in rows if lo.isoformat() <= r["alert_date"] <= hi.isoformat()]  # noqa: E731
+    focus = {n: {k: inside(v, *PERIODS[n]) for k, v in (("added", added), ("removed", removed), ("changed", changed))} for n in ("2020-03", "2022")}  # fmt: skip
+    add_r = pd.Series([r["r_new"] for r in added], dtype=float)
+    add_dev = pd.Series([r["r_new"] for r in added if r["alert_date"] <= DEV_END.isoformat()], dtype=float)
+    worst = lambda d: min((t["r_multiple"] for t in d.values() if t["r_multiple"] is not None), default=None)  # noqa: E731
+    worst_new, worst_old = worst(new), worst(old)
+    added_dev_mean = _num(add_dev.mean()) if len(add_dev) else None
+    rem_r = pd.Series([r["r_old"] for r in removed], dtype=float)
+    added_sum, removed_sum = _num(add_r.sum()), _num(rem_r.sum())
+    net_sum = _num(add_r.sum() - rem_r.sum())
+    reasons = []
+    if net_sum is not None and net_sum <= 0:
+        reasons.append(f"net R sum (added - removed) is {net_sum:.3f} <= 0")
+    if added_dev_mean is not None and added_dev_mean <= 0:
+        reasons.append(f"mean R of added rounds in the development period (alert <= {DEV_END}) is {added_dev_mean:.3f} <= 0")
+    if worst_new is not None and worst_old is not None and worst_new < worst_old - 1e-12:
+        reasons.append(f"worst single trade is worse than the old run ({worst_new:.3f}R vs {worst_old:.3f}R)")
+    return {
+        "n_new": len(new), "n_old": len(old),
+        "added": added, "removed": removed, "changed": changed, "focus": focus,
+        "added_r": _rstats_list(add_r), "removed_r": _rstats_list(rem_r),
+        "added_sum_r": added_sum, "removed_sum_r": removed_sum, "net_sum_r": net_sum,
+        "segments": _segment_rows(added, removed, new, old, gap), "added_dev_r": _rstats_list(add_dev),
+        "added_dev_mean_r": added_dev_mean, "worst_r_new": _num(worst_new), "worst_r_old": _num(worst_old),
+        "warnings": reasons,
+    }  # fmt: skip
+
+
 # ---- driver -----------------------------------------------------------------------------------
+
+
+def _old_headline(s: dict) -> dict:
+    keys = ("n", "sum_r", "worst_r", "year_2022_sum_r", "year_2022_by_symbol", "worst_trade", "alert_day_clusters")
+    return {"mean_r": s["r"]["mean"], "median_r": s["r"]["median"], **{k: s.get(k) for k in keys}}
 
 
 def _variant(features, cfg, args: dict, sector_of) -> tuple[PanicResult, pd.DataFrame, dict]:
@@ -396,6 +523,7 @@ def _variant(features, cfg, args: dict, sector_of) -> tuple[PanicResult, pd.Data
 
 def run_panic_report(
     *,
+    overrides: Mapping[str, object] | None = None,
     universe: str,
     snapshot_run_id: str,
     features: pd.DataFrame,
@@ -409,6 +537,7 @@ def run_panic_report(
     start: date,
     end: date,
     etf_symbols: Collection[str] = (),
+    compare_to: Path | None = None,
     run_id: str | None = None,
     progress: Callable[[str], None] = lambda message: None,
 ) -> tuple[dict, Path]:
@@ -433,7 +562,7 @@ def run_panic_report(
     sig_rows = result.signal_episodes
     cfg_json = cfg.model_dump_json()
     report = {
-        "run_id": run_id or f"{universe}-{'_'.join(f'{p:g}' for p in cfg.batch_pcts)}-{datetime.now(UTC):%Y%m%dT%H%M%S}",
+        "run_id": run_id or f"{universe}-{'cd' + ('none' if cfg.rearm_cooldown is None else str(cfg.rearm_cooldown)) + '-'}{'_'.join(f'{p:g}' for p in cfg.batch_pcts)}-{datetime.now(UTC):%Y%m%dT%H%M%S}",
         "universe": universe,
         "snapshot_run_id": snapshot_run_id,
         "start": start.isoformat(),
@@ -470,6 +599,13 @@ def run_panic_report(
             "common_entries": common_entries(trades, trades100),
         },
         "periods": period_summaries(trades, result),
+        "rearm_cooldown": cfg.rearm_cooldown,
+        "overrides": dict(overrides or {}),
+        "panic_segments_gap": cfg.entry_window,
+        "panic_segments": panic_segments(
+            sig_rows, trades[trades["status"] == "closed"] if len(trades) else trades, cfg.entry_window
+        ),
+        "dev_split": dev_split(trades[trades["status"] == "closed"] if len(trades) else trades),
         "data_notes": {
             "soxx_2010_05_06_flash_crash": {
                 "note": "SOXX 2010-05-06 low is a bad print (close 4.42 vs low 2.177); episodes live that day:",
@@ -477,6 +613,13 @@ def run_panic_report(
             }
         },
     }  # fmt: skip
+    if compare_to is not None:
+        old = json.loads((Path(compare_to) / "report.json").read_text(encoding="utf-8"))
+        check_comparable(report, old)
+        cmp = compare_runs(report["trades"], old["trades"], cfg.entry_window)
+        cmp.update(old_run_id=old["run_id"], old_rearm_cooldown=old.get("rearm_cooldown"),
+                   old_summary=_old_headline(old["summary"]), new_summary=_old_headline(summary))  # fmt: skip
+        report["compare_to"] = cmp
     out_dir = data_dir / "reports" / "panic" / report["run_id"]
     out_dir.mkdir(parents=True, exist_ok=False)
     (out_dir / "report.json").write_text(
@@ -500,9 +643,16 @@ STAT_HEADER = ["", "n", "win rate", "mean R", "median R", "trimmed mean R (1/99)
 
 def render_markdown(r: dict) -> str:
     s = r["summary"]
+    cmp_ = r.get("compare_to")
+    alarm = (
+        ["> **REVIEW REQUIRED (no automatic rollback): " + "; ".join(cmp_["warnings"]) + "**", ""]
+        if cmp_ and cmp_["warnings"] else []
+    )
     lines = [
         f"# panic_reentry / universe {r['universe']} / batch_pcts {r['batch_pcts']}",
         "",
+        *alarm,
+        f"- rearm_cooldown: {r.get('rearm_cooldown')}",
         f"- run_id: {r['run_id']}",
         f"- snapshot_run_id: {r['snapshot_run_id']}",
         f"- range: {r['start']} .. {r['end']}",
@@ -528,6 +678,47 @@ def render_markdown(r: dict) -> str:
         f"- mean / median return per closed trade: {_fmt(s['mean_return'], 4)} / {_fmt(s['median_return'], 4)}",
         "",
     ]
+    wt = s.get("worst_trade")
+    lines += [
+        f"- worst single trade: {wt['symbol']} ALERT {wt['alert_date']} {_fmt(wt['r_multiple'], 2)}R ({wt['exit_reason']})" if wt else "- worst single trade: -",
+        "",
+        "## 2022 by symbol (closed trades by ALERT year)",
+        "",
+        *_table(["symbol", "n", "sum R", "mean R"], [[k, v["n"], _fmt(v["sum_r"]), _fmt(v["mean_r"])] for k, v in s.get("year_2022_by_symbol", {}).items()]),
+        f"## Consecutive-panic segments (ALERT days at most {r.get('panic_segments_gap', 'entry_window')} sessions apart merged): {len(r['panic_segments'])}",
+        "",
+        *_table(["first ALERT", "last ALERT", "ALERT days", "rounds", "sum R", "mean R"], [[g["first_alert"], g["last_alert"], g["alert_days"], g["rounds"], _fmt(g["sum_r"]), _fmt(g["mean_r"])] for g in r["panic_segments"]]),
+        "## Development period (ALERT <= 2020-12-31) vs after",
+        "",
+        *_table(STAT_HEADER, [_stat_row("development", r["dev_split"]["dev_alert_le_2020_12_31"]), _stat_row("after 2020", r["dev_split"]["after_2020"])]),
+    ]  # fmt: skip
+    if cmp_:
+        ar, ad = cmp_["added_r"], cmp_["added_dev_r"]
+        lines += [
+            f"## Comparison with old run {cmp_['old_run_id']} (rearm_cooldown {cmp_['old_rearm_cooldown']} -> {r.get('rearm_cooldown')})",
+            "",
+            f"- closed rounds: old {cmp_['n_old']}, new {cmp_['n_new']}; added {len(cmp_['added'])}, removed {len(cmp_['removed'])}, changed {len(cmp_['changed'])}",
+            f"- worst single trade R: old {_fmt(cmp_['worst_r_old'])}, new {_fmt(cmp_['worst_r_new'])}",
+            f"- R sum: added {_fmt(cmp_['added_sum_r'])}, removed {_fmt(cmp_['removed_sum_r'])}, net {_fmt(cmp_['net_sum_r'])}",
+            f"- removed rounds R: n {cmp_['removed_r']['n']}, mean {_fmt(cmp_['removed_r']['mean'])}, median {_fmt(cmp_['removed_r']['median'])}",
+            f"- added rounds R: n {ar['n']}, mean {_fmt(ar['mean'])}, median {_fmt(ar['median'])}, min {_fmt(ar['min'])}, max {_fmt(ar['max'])}, quantiles {json.dumps(ar['quantiles'])}, share negative {_fmt(ar.get('share_negative'))}",
+            f"- added rounds in the development period (alert <= {DEV_END}): n {ad['n']}, mean R {_fmt(ad['mean'])}",
+            "",
+        ]
+        lines += [
+            "### By consecutive-panic segment (new vs old closed-round R)",
+            "",
+            *_table(
+                ["first ALERT", "last ALERT", "n new", "R new", "n old", "R old", "added n", "added R", "removed n", "removed R"],
+                [[g["first_alert"], g["last_alert"], g["new"]["n"], _fmt(g["new"]["sum_r"]), g["old"]["n"], _fmt(g["old"]["sum_r"]), g["added"]["n"], _fmt(g["added"]["sum_r"]), g["removed"]["n"], _fmt(g["removed"]["sum_r"])] for g in cmp_["segments"]],
+            ),
+            "- note: added rounds inside one segment are not independent samples (same panic, correlated symbols and ALERTs).",
+            "",
+        ]
+        for name, f in cmp_["focus"].items():
+            lines += [f"### {name}: round differences", ""]
+            rows = [[kind, x["symbol"], x["alert_date"], _fmt(x["r_old"]), x["exit_old"] or "-", _fmt(x["r_new"]), x["exit_new"] or "-"] for kind in ("added", "removed", "changed") for x in f[kind]]
+            lines += _table(["kind", "symbol", "ALERT", "R old", "exit old", "R new", "exit new"], rows)
     for title, key in (("symbol", "by_symbol"), ("sector", "by_sector"), ("alert year", "by_year")):
         lines += [f"## By {title}", "", *_table([title, *STAT_HEADER[1:]], [_stat_row(k, v) for k, v in s[key].items()])]
     b, e = r["panic_b_alone"], r["earnings_blocked"]

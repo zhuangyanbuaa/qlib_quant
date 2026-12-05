@@ -7,6 +7,8 @@ zone_k: 0.5
 require_low_vol_pullback: false
 h0_lookback: 30
 pivot_l: 3
+# sessions after an episode ends before a new ALERT needs no calm day (null = old rule)
+rearm_cooldown: 5
 # batches (hold / breakout-or-higher-low / trend)
 batch_pcts: [0.3, 0.3, 0.4]
 stage1_after_breakout_pct: 0.2
