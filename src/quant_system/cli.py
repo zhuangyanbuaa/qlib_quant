@@ -18,6 +18,7 @@ from quant_system.backtest.levels_validation import prepare_features, run_levels
 from quant_system.backtest.panic_report import run_panic_report
 from quant_system.backtest.routed_report import run_routed_report
 from quant_system.backtest.signal_report import STRATEGIES, run_signal_comparison
+from quant_system.backtest.tp_diagnostics import DEV_START, LOAD_END, run_diagnostics
 from quant_system.backtest.workflow import (
     load_feature_history,
     run_backtest_workflow,
@@ -1404,6 +1405,56 @@ def backtest_signals(
     typer.echo(
         json.dumps(
             {"run_id": report["run_id"], "signals": report["signals"], "report": str(out_dir)},
+            indent=2,
+        )
+    )
+
+
+@backtest_app.command("tp-diagnostics")
+def backtest_tp_diagnostics(
+    basket: Annotated[str, typer.Option("--basket", help="Backtest basket: A or B.")],
+    snapshot: Annotated[str, typer.Option("--snapshot", help="Price snapshot run_id.")],
+) -> None:
+    """Development-period (2010-03..2020-12) trend_pullback diagnostics (Phase 3b step 1)."""
+    basket = basket.upper()
+    if basket not in ("A", "B"):
+        raise typer.BadParameter("--basket must be A or B")
+    data_dir = get_settings().resolved_data_dir
+    sector_map = load_sector_signal_map()
+    core = load_backtest_core_config(sector_map=sector_map)
+    members = [m for m in core.symbols if m.basket == basket]
+    symbols = tuple(
+        dict.fromkeys(
+            [m.symbol for m in members]
+            + [sector_map.signal_etf(m.sector) for m in members]
+            + ["QQQ", "SPY", "^VIX"]
+        )
+    )
+    features = load_feature_history(
+        repository=ParquetRepository(data_dir),
+        database_path=data_dir / "db" / "signals_backtest.duckdb",
+        symbols=symbols,
+        benchmark_symbol="QQQ",
+        start=DEV_START,
+        end=LOAD_END,
+        snapshot_run_id=snapshot,
+        critical_gap_policy="block_session",
+    )
+    report, out_dir = run_diagnostics(
+        basket=basket,
+        snapshot_run_id=snapshot,
+        features=features,
+        cfg=load_trend_pullback_config(
+            PROJECT_ROOT / "configs" / "strategy" / "trend_pullback.yaml"
+        ),
+        core=core,
+        sector_map=sector_map,
+        data_dir=data_dir,
+        progress=lambda message: typer.echo(message, err=True),
+    )
+    typer.echo(
+        json.dumps(
+            {"run_id": report["run_id"], "fills": report["fills"], "report": str(out_dir)},
             indent=2,
         )
     )
