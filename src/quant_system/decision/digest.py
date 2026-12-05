@@ -95,6 +95,7 @@ class DailyDigest(StrictModel):
     pending_candidates: tuple[DigestStock, ...] = ()
     data_health: dict[str, Any] = Field(default_factory=dict)
     research: dict[str, Any] = Field(default_factory=dict)
+    panic_reentry: dict[str, Any] = Field(default_factory=dict)  # simulated, separate section
     artifacts: dict[str, str] = Field(default_factory=dict)
     status: str = "DEGRADED"
     blocked_reasons: tuple[str, ...] = ()

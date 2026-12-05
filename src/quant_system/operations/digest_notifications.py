@@ -47,6 +47,10 @@ def render_digest_notifications(digest, *, label="美股日报", max_units=3800)
     if stamp:
         observed = datetime.fromisoformat(stamp).astimezone(ZoneInfo("America/New_York"))
         summary.insert(1, f"评估：{observed:%m-%d %H:%M} 纽约｜状态：{value.status}")
+    panic = value.data_health.get("panic_reentry")
+    if panic:
+        reasons = "；".join(panic.get("reasons", []))[:200]
+        summary.append(f"恐慌小节（模拟）：{panic['status']}" + (f"｜{reasons}" if reasons else ""))
     gate = value.data_health.get("latest_gate", {})
     if gate:
         summary += ["", "本次检查明细（入场资格仍以筛选状态为准）"]

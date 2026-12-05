@@ -383,6 +383,7 @@ def render_digest_markdown(digest, *, base_dir, previous_success=None):
             "```",
             "",
         ]
+    lines += _panic_lines(value.panic_reentry)
     lines += [
         "## 覆盖与审计",
         "",
@@ -401,6 +402,52 @@ def render_digest_markdown(digest, *, base_dir, previous_success=None):
         if path:
             lines += ["", _link(path, base_dir, name)]
     return "\n".join(lines) + "\n"
+
+
+def _panic_lines(panic):
+    """Separate simulated-state section; never merged into the buy-the-dip candidates."""
+    if not panic:
+        return []
+    lines = [
+        "## 恐慌再入场（模拟）",
+        "",
+        "**模拟状态，非真实持仓，不作为下单依据。**与 buy-the-dip 候选分开。",
+        "",
+        f"状态：{_cell(panic.get('status'))}；截至：{_cell(panic.get('as_of'))}。",
+        "",
+    ]
+    gaps = panic.get("blocked_critical_sessions") or []
+    if panic.get("status") == "UNAVAILABLE":
+        detail = f"{panic.get('error_type', '')}: {panic.get('error', '')}"
+        return [*lines, f"本节不可用（运行出错）：{_cell(detail)}", ""]
+    if panic.get("status") == "BLOCKED":
+        reasons = ", ".join(panic.get("blocked_reasons") or [])
+        return [
+            *lines, f"本节被价格门阻断：{_cell(reasons)}",
+            f"历史关键价缺口：{len(gaps)} 个", "",
+        ]  # fmt: skip
+    if gaps:
+        lines += [f"历史关键价缺口（不阻断）：{len(gaps)} 个，最近 {_cell(gaps[-1])}", ""]
+    if not panic.get("earnings_data_available"):
+        lines += [
+            "**earnings_data_available: false**：个股没有财报门（needs_earnings_date，不可执行）。",
+            "",
+        ]
+    states = "、".join(
+        f"{etf}={v['state']}" for etf, v in panic.get("signal_etf_states", {}).items()
+    )
+    lines += [f"大盘 regime：{_cell(panic.get('market_regime'))}；信号 ETF：{_cell(states)}", ""]
+    for row in panic.get("active", []):
+        for ep in row.get("episodes", []):
+            lines.append(
+                f"- {_cell(row['symbol'])}（信号 {_cell(row['signal_etf'])}，路由 "
+                f"{_cell(row.get('route_mode'))}）：回合 {_cell(ep['alert_date'])} "
+                f"{_cell(ep['state'])}，批次 {_cell(ep['batches'])}，"
+                f"{_cell(ep['trigger'])} {_cell(ep['decision'])} {_cell(ep['exit_signal'])}"
+            )
+    if not panic.get("active"):
+        lines.append("今日没有存活回合或触发。")
+    return [*lines, ""]
 
 
 def _instant(value):

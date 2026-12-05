@@ -99,6 +99,34 @@ def require_critical_prices(
     return report
 
 
+def critical_gap_sessions(
+    frame: pd.DataFrame,
+    sessions,
+    *,
+    benchmark_symbol: str = "QQQ",
+    clock: NyseSessionClock | None = None,
+) -> set[date]:
+    """Sessions where `require_critical_prices` would block, computed in one grouped pass."""
+    clock = clock or NyseSessionClock()
+    sessions = list(sessions)
+    symbols = critical_symbols(benchmark_symbol)
+    if frame.empty or "symbol" not in frame:
+        return set(sessions)
+    rows = frame.loc[frame["symbol"].isin(symbols)]
+    day = pd.to_datetime(rows["session_date_ny"]).dt.date
+    keep = day.isin(set(sessions))
+    rows, day = rows.loc[keep], day.loc[keep]
+    if "available_at_utc" in rows:
+        cutoff = pd.to_datetime(day.map({s: clock.available_at_utc(s) for s in sessions}), utc=True)
+        visible = pd.to_datetime(rows["available_at_utc"], utc=True) <= cutoff
+        rows, day = rows.loc[visible], day.loc[visible]
+    if rows.empty:
+        return set(sessions)
+    passed = price_quality_mask(rows).groupby([rows["symbol"].to_numpy(), day.to_numpy()]).all()
+    good = set(passed[passed].index)
+    return {s for s in sessions if any((sym, s) not in good for sym in symbols)}
+
+
 def split_basis_mismatches(
     latest: pd.DataFrame,
     lookback_sessions: int = 30,

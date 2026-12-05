@@ -58,7 +58,7 @@ EPISODE_COLUMNS = [
 DAILY_COLUMNS = [
     "symbol", "signal_symbol", "alert_date", "session_date", "signal_state", "sig_episode", "state",
     "B_sym",
-    "S", "batches", "trigger", "decision", "fill", "exit_signal",
+    "S", "batches", "trigger", "decision", "fill", "exit_signal", "P", "Z_lo", "Z_hi", "H1", "H0",
 ]  # fmt: skip
 
 
@@ -483,12 +483,32 @@ def _replay_episode(arr, sig, cfg, e, a0, end_i, gate_ok, signal_symbol, view):
             row["state"] = "holding" if tr.fills else "watch"
             row["B_sym"], row["S"] = tr.B, tr.S
             row["batches"] = "".join(str(b) for b in sorted(tr.batches))
+            h1t, _, p, h0 = _levels(arr, tr, cfg, kl, kh)
+            row["P"], row["H0"] = p, h0
+            row["H1"] = h1t[1] if h1t else None
+            if p is not None and math.isfinite(arr.atr14[t]):
+                half = cfg.zone_k * arr.atr14[t]
+                row["Z_lo"], row["Z_hi"] = p - half, p + half
         daily.append(row)
         if tr is None:
             break
     if tr is not None and tr.fills and not tr.done:
         finalize(tr, min(end_i, n - 1))
     return episodes, fills_out, daily
+
+
+def _levels(arr, tr, cfg, kl, kh):
+    """Key levels at the current bar: (latest swing-high pivot H1, latest swing-low pivot,
+    hold pivot P, pre-B high H0). Shared by entry decisions and the daily state."""
+    pl, ph = arr.pl, arr.ph
+    h1t = ph[kh - 1] if kh and ph[kh - 1][0] > tr.b_idx else None
+    low_t = pl[kl - 1] if kl and pl[kl - 1][0] > tr.b_idx else None
+    p = tr.h1_broken if tr.h1_broken is not None else (low_t[1] if low_t else None)
+    lo = arr.cal[tr.b_idx] - cfg.h0_lookback
+    window = np.flatnonzero((arr.cal >= lo) & (np.arange(len(arr.cal)) < tr.b_idx))
+    highs = [x[1] for x in ph[:kh] if window.size and window[0] <= x[0] < tr.b_idx]
+    h0 = max(highs) if highs else (arr.h[window].max() if window.size else None)
+    return h1t, low_t, p, h0
 
 
 def _entry_decision(arr, tr, cfg, t, kl, kh, gate_ok, pct, n_last):
@@ -500,9 +520,8 @@ def _entry_decision(arr, tr, cfg, t, kl, kh, gate_ok, pct, n_last):
     """
     pl, ph = arr.pl, arr.ph
     c, atr = arr.c, arr.atr14[t]
-    h1t = ph[kh - 1] if kh and ph[kh - 1][0] > tr.b_idx else None
+    h1t, low_t, p_hold, h0 = _levels(arr, tr, cfg, kl, kh)
     h1 = h1t[1] if h1t else None
-    low_t = pl[kl - 1] if kl and pl[kl - 1][0] > tr.b_idx else None
     filled = tr.batches
 
     def fire_second():
@@ -530,7 +549,7 @@ def _entry_decision(arr, tr, cfg, t, kl, kh, gate_ok, pct, n_last):
     def fire_hold():
         if 1 in filled or pct[0] <= 0:
             return None
-        p = tr.h1_broken if tr.h1_broken is not None else (low_t[1] if low_t else None)
+        p = p_hold
         if p is None:
             return None
         zu, zl = p + cfg.zone_k * atr, p - cfg.zone_k * atr
@@ -548,10 +567,6 @@ def _entry_decision(arr, tr, cfg, t, kl, kh, gate_ok, pct, n_last):
     def fire_trend():
         if 3 in filled or pct[2] <= 0:
             return None
-        lo = arr.cal[tr.b_idx] - cfg.h0_lookback
-        window = np.flatnonzero((arr.cal >= lo) & (np.arange(len(arr.cal)) < tr.b_idx))
-        highs = [x[1] for x in ph[:kh] if window.size and window[0] <= x[0] < tr.b_idx]
-        h0 = max(highs) if highs else (arr.h[window].max() if window.size else None)
         if (
             h0 is not None and c[t] > h0 >= c[t - 1] and c[t] > arr.ma50[t] and arr.slope5[t] > 0
         ):  # fmt: skip

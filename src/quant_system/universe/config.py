@@ -371,6 +371,22 @@ def signal_backfill_symbols(sector_map: SectorSignalMapConfig) -> tuple[str, ...
 SIGNAL_BACKFILL_SYMBOLS = signal_backfill_symbols(load_sector_signal_map())
 
 
+def resolve_signal_route(
+    symbol: str,
+    theme: str | None,
+    *,
+    sector_map: SectorSignalMapConfig | None = None,
+    core: BacktestCoreConfig | None = None,
+) -> tuple[str, bool]:
+    """(signal ETF, fell_back_to_default): core member sector > symbol_sector > theme > default."""
+    sector_map = sector_map or load_sector_signal_map()
+    core = core or load_backtest_core_config(sector_map=sector_map)
+    symbol = symbol.upper()
+    sector = next((m.sector for m in core.symbols if m.symbol == symbol), None)
+    sector = sector or sector_map.symbol_sector.get(symbol) or sector_map.sector_for_theme(theme)
+    return sector_map.signal_etf(sector), sector not in sector_map.sector_signal_etf
+
+
 def resolve_signal_etf(
     symbol: str,
     theme: str | None,
@@ -379,12 +395,7 @@ def resolve_signal_etf(
     core: BacktestCoreConfig | None = None,
 ) -> str:
     """Signal ETF by priority: core member sector > symbol_sector > theme_sector > default."""
-    sector_map = sector_map or load_sector_signal_map()
-    core = core or load_backtest_core_config(sector_map=sector_map)
-    symbol = symbol.upper()
-    sector = next((m.sector for m in core.symbols if m.symbol == symbol), None)
-    sector = sector or sector_map.symbol_sector.get(symbol) or sector_map.sector_for_theme(theme)
-    return sector_map.signal_etf(sector)
+    return resolve_signal_route(symbol, theme, sector_map=sector_map, core=core)[0]
 
 
 def backtest_core_backfill_symbols(config: BacktestCoreConfig) -> tuple[str, ...]:
