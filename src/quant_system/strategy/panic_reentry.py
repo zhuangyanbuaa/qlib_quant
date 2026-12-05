@@ -28,6 +28,10 @@ from quant_system.universe.config import load_sector_signal_map
 
 IDLE, ALERT, ARMED = 0, 1, 2
 STATE_NAMES = {IDLE: "IDLE", ALERT: "ALERT", ARMED: "ARMED"}
+# Scans and backtests must both replay the full history from this fixed start. A partial-window
+# replay is not guaranteed to match the full history (measured signal-layer drift about 250
+# trading days, about 500 including positions), so it must not be used for live signals.
+FULL_HISTORY_START = date(2010, 3, 1)
 BREAKOUT_VOLUME_MULT = 1.2
 WICK_MIN = 0.5
 STOP_ATR_BUFFER = 0.5
@@ -144,6 +148,7 @@ def signal_layer(
     b_sig = np.full(n, np.nan)
     end_reason = np.full(n, "", dtype=object)
     cur, rearm, B, e, a_idx = IDLE, True, math.nan, -1, -1
+    last_end = -1  # signal-layer bar where the previous episode ended (-1: replay start)
     episodes: list[dict] = []
     for t in range(start_i, end_i + 1):
         ended = ""
@@ -156,8 +161,14 @@ def signal_layer(
             )
             panic = bool(cond_a or cond_b)  # NaN comparisons are False
             if cur == IDLE:
+                # (b) cooldown: end day is day 0; invalid bars never open an ALERT but the
+                # calendar position still advances. Not applicable before the first episode.
+                if rearm and panic and cfg.rearm_cooldown is not None and last_end >= 0 and (
+                    arr.cal[t] - arr.cal[last_end] >= cfg.rearm_cooldown
+                ):
+                    rearm = False
                 if rearm:
-                    rearm = rearm and panic  # needs one calm day, then a fresh panic
+                    rearm = rearm and panic  # (a) needs one calm day, then a fresh panic
                 elif panic:
                     e, a_idx, B, cur = e + 1, t, arr.l[t], ALERT
                     episodes.append(
@@ -180,7 +191,7 @@ def signal_layer(
             if ended:
                 episodes[e].update(end_idx=t, end_reason=ended, B_sig=B)
             if ended:
-                cur, rearm = IDLE, True
+                cur, rearm, last_end = IDLE, True, t
         state[t] = cur
         episode[t] = e if (cur != IDLE or ended) else -1
         b_sig[t] = B if (cur != IDLE or ended) else math.nan

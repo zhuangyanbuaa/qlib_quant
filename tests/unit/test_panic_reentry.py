@@ -161,23 +161,113 @@ def test_panic_condition_b_needs_drawdown_volume_and_wick():
 
 
 def test_rearm_is_required_at_start_and_after_every_end():
+    cfg = CFG.model_copy(update={"rearm_cooldown": None})  # rule (a) only
     n = 140
     vix = np.full(n, 15.0)
     vix[0:20] = 35.0  # panic already on when the replay starts
     frame = world({"SOXX": path([(0, 100), (130, 40)])}, vix=vix)
-    assert go(frame).signal_episodes.empty
+    assert go(frame, cfg=cfg).signal_episodes.empty
     vix[20:25] = 15.0
     vix[25:80] = 35.0  # one calm stretch, then a new panic: one ALERT, ended by timeout
     frame = world({"SOXX": path([(0, 100), (130, 40)])}, vix=vix)
-    eps = go(frame).signal_episodes
+    eps = go(frame, cfg=cfg).signal_episodes
     assert list(eps["alert_date"]) == [SESSIONS[25].date()]
     assert eps.iloc[0]["end_date"] == SESSIONS[65].date()  # panic stays on: no second ALERT
     vix[80:83] = 15.0
     vix[83:] = 35.0  # calm again -> a second episode is allowed
     frame = world({"SOXX": path([(0, 100), (130, 40)])}, vix=vix)
-    assert list(go(frame).signal_episodes["alert_date"]) == [
+    assert list(go(frame, cfg=cfg).signal_episodes["alert_date"]) == [
         SESSIONS[25].date(), SESSIONS[83].date(),
     ]  # fmt: skip
+
+
+def cooldown_world(*, vix_from=25, n=140):
+    vix = np.full(n, 15.0)
+    vix[vix_from:] = 35.0  # panic never lets go: only the cooldown can open the next ALERT
+    return world({"SOXX": path([(0, 100), (n - 1, 40)])}, vix=vix)
+
+
+@pytest.mark.parametrize("cooldown", [4, 5, 6])
+def test_cooldown_opens_the_next_alert_exactly_at_end_plus_cooldown(cooldown):
+    cfg = CFG.model_copy(update={"rearm_cooldown": cooldown})
+    eps = go(cooldown_world(), cfg=cfg).signal_episodes
+    assert eps.iloc[0]["end_date"] == SESSIONS[65].date()  # day 0 of the cooldown
+    assert eps.iloc[1]["alert_date"] == SESSIONS[65 + cooldown].date()  # not a day earlier
+
+
+def test_cooldown_none_is_the_old_rule_row_for_row_and_never_reopens_under_constant_panic():
+    frame = cooldown_world()
+    old = go(frame, cfg=CFG.model_copy(update={"rearm_cooldown": None}))
+    huge = go(frame, cfg=CFG.model_copy(update={"rearm_cooldown": 10_000}))
+    assert list(old.signal_episodes["alert_date"]) == [SESSIONS[25].date()]
+    pd.testing.assert_frame_equal(old.signal_states, huge.signal_states)
+    pd.testing.assert_frame_equal(old.signal_episodes, huge.signal_episodes)
+    pd.testing.assert_frame_equal(old.daily_state, huge.daily_state)
+
+
+def test_cooldown_with_calm_day_inside_it_alerts_on_first_panic_day_before_end_plus_cooldown():
+    vix = np.full(140, 15.0)
+    vix[25:] = 35.0
+    vix[67:69] = 15.0  # calm days inside the cooldown (end is day 65, cooldown 5)
+    vix[69:] = 35.0
+    cfg = CFG.model_copy(update={"rearm_cooldown": 5})
+    eps = go(world({"SOXX": path([(0, 100), (139, 40)])}, vix=vix), cfg=cfg).signal_episodes
+    assert eps.iloc[0]["end_date"] == SESSIONS[65].date()
+    assert eps.iloc[1]["alert_date"] == SESSIONS[69].date()  # rule (a): calm, then first panic day
+
+
+def test_cooldown_does_not_apply_before_the_first_episode():
+    frame = world({"SOXX": path([(0, 100), (130, 40)])}, vix=np.full(140, 35.0))
+    assert go(frame).signal_episodes.empty  # initial state: still needs a calm day (a)
+
+
+def test_cooldown_invalid_bars_do_not_open_an_alert_but_the_calendar_advances():
+    cfg = CFG.model_copy(update={"rearm_cooldown": 5})
+    frame = cooldown_world()
+    frame["price_quality_pass"] = True
+    frame["critical_prices_available"] = True
+    edit(frame, "^VIX", 70, price_quality_pass=False)  # day end+5 itself is invalid
+    eps = go(frame, cfg=cfg).signal_episodes
+    assert eps.iloc[1]["alert_date"] == SESSIONS[71].date()  # next valid bar (position 6)
+    frame = cooldown_world()
+    frame["critical_prices_available"] = True
+    for d in (66, 67, 68):  # invalid bars inside the cooldown are not calm days either
+        edit(frame, "SOXX", d, critical_prices_available=False)
+    eps = go(frame, cfg=cfg).signal_episodes
+    assert eps.iloc[1]["alert_date"] == SESSIONS[70].date()
+
+
+def test_cooldown_chain_of_structure_failures_each_episode_has_its_own_b_sig():
+    vix = np.full(200, 15.0)
+    vix[30:] = 35.0
+    pts = [*HEAD, (46, 84), (50, 78), (55, 70), (62, 90), (68, 65), (75, 60), (82, 85), (90, 50),
+           (130, 50)]  # fmt: skip
+    res = go(world({"SOXX": path(pts)}, vix=vix[:131]), cfg=CFG)
+    eps = res.signal_episodes
+    assert list(eps["end_reason"][:3]) == ["structure_fail"] * 3 and len(eps) == 4
+    assert list(eps["B_sig"].round(1)[:4]) == [79.7, 69.7, 59.7, 49.7]
+    ends = [day(d) for d in eps["end_date"][:3]]
+    assert [day(d) for d in eps["alert_date"][1:]] == [e + 5 for e in ends]
+
+
+def test_cooldown_old_position_leaves_only_by_its_own_b_sig_pos_after_the_chain():
+    vix = np.full(200, 15.0)
+    vix[30:] = 35.0
+    soxx = path([*HEAD, (46, 84), (60, 87), (61, 84.5), (62, 85.6), (75, 95), (94, 100), (100, 100),
+                 (110, 112), (115, 90), (140, 70), (160, 70)])  # fmt: skip
+    cfg = LOOSE.model_copy(
+        update={"stall_timeout": 400, "max_hold_sessions": 400, "trail_atr": 100}
+    )
+    ev = {"MU": [EarningsEvent(SESSIONS[10].date(), datetime(2023, 1, 17, 21, tzinfo=UTC))]}
+    res = go(world({"SOXX": soxx, "MU": soxx * 0.5}, vix=vix[:161]), cfg=cfg, symbols=("MU",),
+             signal_map={"MU": "SOXX", "SOXX": "SOXX"}, earnings=ev)  # fmt: skip
+    eps, pos = res.signal_episodes, res.episodes.iloc[0]
+    assert list(eps["end_reason"][:2]) == ["entry_window", "structure_fail"]
+    assert eps.iloc[1]["B_sig"] > 99  # the second episode runs on its own, much higher B_sig
+    assert pos["B_sig_pos"] == pytest.approx(eps.iloc[0]["B_sig"])
+    assert day(pos["exit_signal_session"]) > day(eps.iloc[1]["end_date"])  # survived its failure
+    assert day(pos["exit_signal_session"]) == 126
+    assert day(pos["exit_session"]) == 127 and pos["exit_reason"] == "stop"
 
 
 def test_signal_layer_ignores_the_trading_symbol_set():
@@ -714,9 +804,26 @@ def shift_inconsistency(window, seeds=30):
 
 def test_replay_start_shift_is_exactly_consistent_for_long_windows():
     bad, checked = shift_inconsistency(60)
-    assert checked > 30 and bad == 0
+    assert checked > 30 and bad == 0  # holds on these random worlds only; see the test below
 
 
 def test_replay_start_shift_is_detected_for_a_short_window():
     bad, _ = shift_inconsistency(5)
     assert bad > 0  # the check can fail: a 5-session window loses ALERT episodes
+
+
+def test_replay_from_the_fixed_full_history_start_is_deterministic():
+    frame = cooldown_world()
+    a, b = go(frame, start=0), go(frame, start=0)
+    pd.testing.assert_frame_equal(a.signal_episodes, b.signal_episodes)
+    pd.testing.assert_frame_equal(a.daily_state, b.daily_state)
+
+
+def test_partial_replay_differs_from_full_history_under_cooldown_known_limitation():
+    # Known limitation: with the cooldown, a replay that starts inside a surviving panic regime
+    # needs a calm day first and never re-arms, while the full history re-opens ALERTs after
+    # each end + cooldown. Scans and backtests must therefore replay from FULL_HISTORY_START.
+    frame = cooldown_world()
+    full = go(frame).signal_episodes
+    part = go(frame, start=40).signal_episodes
+    assert len(full) >= 2 and part.empty

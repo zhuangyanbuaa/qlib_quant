@@ -66,3 +66,9 @@ def test_fixture_to_panic_reentry_json(tmp_path) -> None:
             "exit_reason", "B_sym", "batch1_price", "r_multiple"} <= set(rows[0])  # fmt: skip
     assert rows[0]["batch1_fill_session"] is not None
     assert result.signal_episodes.iloc[0]["end_reason"] == "entry_window"
+    assert cfg.rearm_cooldown == 5
+    old = replay_panic(
+        features, cfg.model_copy(update={"rearm_cooldown": None}), symbols=("SOXX",),
+        signal_map={"SOXX": "SOXX"}, start=date(2025, 6, 2), end=date(2026, 6, 30),
+    )  # fmt: skip
+    assert old.to_json() == result.to_json()  # no panic after the episode ends: rule is inert here

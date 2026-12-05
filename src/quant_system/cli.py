@@ -105,6 +105,7 @@ from quant_system.strategy.leverage_overlay import (
     load_leverage_overlay_config,
     load_leverage_overlay_universe_config,
 )
+from quant_system.strategy.panic_reentry import FULL_HISTORY_START
 from quant_system.universe.config import (
     backtest_core_backfill_symbols,
     load_backtest_core_config,
@@ -1327,6 +1328,14 @@ def backtest_panic_reentry(
     batch_pcts: Annotated[
         str | None, typer.Option("--batch-pcts", help="Override, e.g. 0.3,0.3,0.4.")
     ] = None,
+    rearm_cooldown: Annotated[
+        str | None,
+        typer.Option("--rearm-cooldown", help="Sessions (int) or none; default from the config."),
+    ] = None,
+    compare_to: Annotated[
+        Path | None,
+        typer.Option("--compare-to", exists=True, file_okay=False, help="Older report directory."),
+    ] = None,
 ) -> None:
     """Panic re-entry backtest and checkpoint-5 report (Phase 5.4)."""
     universe = universe if universe == "etf" else universe.upper()
@@ -1334,11 +1343,23 @@ def backtest_panic_reentry(
         raise typer.BadParameter("--universe must be etf, A or B")
     cfg_path = PROJECT_ROOT / "configs" / "strategy" / "panic_reentry.yaml"
     cfg = load_panic_reentry_config(cfg_path)
+    overrides: dict = {}
     if batch_pcts:
         pcts = tuple(float(x) for x in batch_pcts.split(","))
         if len(pcts) != 3 or min(pcts) < 0 or abs(sum(pcts) - 1.0) > 1e-9:
             raise typer.BadParameter("--batch-pcts needs three non-negative numbers summing to 1")
         cfg = cfg.model_copy(update={"batch_pcts": pcts})
+    if rearm_cooldown is not None:
+        text = rearm_cooldown.strip().lower()
+        msg = "--rearm-cooldown must be a positive integer or none"
+        try:
+            value = None if text == "none" else int(text)
+        except ValueError:
+            raise typer.BadParameter(msg) from None
+        if value is not None and value < 1:
+            raise typer.BadParameter(msg)
+        cfg = cfg.model_copy(update={"rearm_cooldown": value})
+        overrides["rearm_cooldown"] = value
     data_dir = get_settings().resolved_data_dir
     manifest = json.loads(
         (data_dir / "research" / "price_snapshots" / snapshot / "manifest.json").read_text()
@@ -1361,7 +1382,7 @@ def backtest_panic_reentry(
         }
         sector_of = {m.symbol: m.sector for m in members}
     load = tuple(dict.fromkeys((*symbols, *signal_map.values(), "QQQ", "SPY", "^VIX")))
-    first = start.date() if start else date(2010, 3, 1)
+    first = start.date() if start else FULL_HISTORY_START
     last = end.date() if end else date.fromisoformat(manifest["end"])
     repository = ParquetRepository(data_dir)
     features = load_feature_history(
@@ -1382,7 +1403,8 @@ def backtest_panic_reentry(
     report, out_dir = run_panic_report(
         universe=universe, snapshot_run_id=snapshot, features=features, cfg=cfg,
         cfg_path=cfg_path, symbols=symbols, signal_map=signal_map, sector_of=sector_of,
-        earnings=earnings, data_dir=data_dir, start=first, end=last,
+        earnings=earnings, data_dir=data_dir, start=first, end=last, compare_to=compare_to,
+        overrides=overrides,
         progress=lambda message: typer.echo(message, err=True),
     )  # fmt: skip
     if report["data_warning"]:
