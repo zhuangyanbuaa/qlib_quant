@@ -1567,6 +1567,49 @@ def backtest_panic_reentry(
     )
 
 
+@backtest_app.command("panic-sensitivity")
+def backtest_panic_sensitivity(
+    universe: Annotated[str, typer.Option("--universe", help="etf only.")],
+    snapshot: Annotated[str, typer.Option("--snapshot", help="Price snapshot run_id.")],
+    start: Annotated[datetime | None, typer.Option("--start")] = None,
+    end: Annotated[datetime | None, typer.Option("--end")] = None,
+) -> None:
+    """One-at-a-time panic re-entry sensitivity and per-period report (descriptive only)."""
+    from quant_system.backtest.panic_sensitivity import run_panic_sensitivity
+
+    if universe != "etf":
+        raise typer.BadParameter("--universe must be etf")
+    cfg_path = PROJECT_ROOT / "configs" / "strategy" / "panic_reentry.yaml"
+    cfg = load_panic_reentry_config(cfg_path)
+    data_dir = get_settings().resolved_data_dir
+    manifest = json.loads(
+        (data_dir / "research" / "price_snapshots" / snapshot / "manifest.json").read_text()
+    )
+    sector_map = load_sector_signal_map()
+    core = load_backtest_core_config(sector_map=sector_map)
+    symbols, signal_map, _ = _panic_universe(universe, sector_map, core)
+    load = tuple(dict.fromkeys((*symbols, *signal_map.values(), "QQQ", "SPY", "^VIX")))
+    first = start.date() if start else FULL_HISTORY_START
+    last = end.date() if end else date.fromisoformat(manifest["end"])
+    features = load_feature_history(
+        repository=ParquetRepository(data_dir),
+        database_path=data_dir / "db" / "panic_backtest.duckdb",
+        symbols=load,
+        benchmark_symbol="QQQ",
+        start=first,
+        end=last,
+        snapshot_run_id=snapshot,
+        critical_gap_policy="block_session",
+    )
+    report, out_dir = run_panic_sensitivity(
+        universe=universe, snapshot_run_id=snapshot, features=features, cfg=cfg,
+        cfg_path=cfg_path, symbols=symbols, signal_map=signal_map, data_dir=data_dir,
+        start=first, end=last, progress=lambda m: typer.echo(m, err=True),
+    )  # fmt: skip
+    typer.echo(json.dumps({"run_id": report["run_id"], "variants": report["n_variants"],
+                           "elapsed_seconds": report["elapsed_seconds"], "report": str(out_dir)}))
+
+
 @backtest_app.command("routed")
 def backtest_routed(
     universe: Annotated[str, typer.Option("--universe", help="etf, A or B.")],
