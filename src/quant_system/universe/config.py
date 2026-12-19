@@ -402,6 +402,20 @@ def backtest_core_backfill_symbols(config: BacktestCoreConfig) -> tuple[str, ...
     return tuple(dict.fromkeys((*SIGNAL_BACKFILL_SYMBOLS, *(m.symbol for m in config.symbols))))
 
 
+class E1Config(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    cooldown_sessions: int = Field(default=5, ge=0)
+
+
+class ExitsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    max_hold_sessions: int = Field(default=252, gt=0)
+    chandelier_ks: tuple[int, ...] = (3, 4)
+    hold_sessions: tuple[int, ...] = (5, 252)
+
+
 class RotationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -413,6 +427,8 @@ class RotationConfig(BaseModel):
     rank_change_lookback: int = Field(gt=0)
     breadth_ma_window: int = Field(gt=0)
     credit_ma_window: int = Field(gt=0)
+    e1: E1Config = E1Config()
+    exits: ExitsConfig = ExitsConfig()
 
     @model_validator(mode="after")
     def validate_members(self):
