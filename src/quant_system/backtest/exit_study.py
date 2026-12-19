@@ -1,9 +1,11 @@
 """R1.2 exit study (dev period only): E1 entry x exit rules vs buy-and-hold.
 
-Decisions are made on the close of t and filled at the open of t+1. Every feature frame is
-computed over the symbol's full history, aligned to the complete NYSE session calendar (a missing
-bar stays NaN and is unavailable) so that row position equals session index, and only then handed
-to ``strategy.trend_entry`` / ``strategy.exits``. No bar after ``data_end`` is ever read.
+Decisions are made on the close of t and filled at the open of t+1. Raw bars are first aligned
+to the complete NYSE session calendar (a missing or quality-failing bar stays NaN, never filled)
+via ``features.session_bars``, and only then turned into features, so that row position equals
+session index and no rolling window spans a gap. No bar after ``data_end`` is ever read. A symbol
+must have a valid bar at the dev end and warmed-up inputs at the entry start, otherwise it is
+reported as ``insufficient_coverage`` and counts against the eligible share.
 """
 
 from __future__ import annotations
@@ -22,6 +24,8 @@ import pandas as pd
 from quant_system.backtest.levels_validation import bootstrap_diff, by_quarter
 from quant_system.backtest.signal_outcomes import buy_fill, sell_fill
 from quant_system.domain.clocks import NyseSessionClock
+from quant_system.features.session_bars import prepare_session_bars
+from quant_system.features.technical import build_technical_features
 from quant_system.quality.prices import price_quality_mask
 from quant_system.settings import PROJECT_ROOT
 from quant_system.strategy.config import load_trend_pullback_config
@@ -111,6 +115,24 @@ def align_to_sessions(frame: pd.DataFrame, sessions: pd.DatetimeIndex) -> pd.Dat
     aligned = values.reindex(sessions)
     aligned.insert(0, "session_date_ny", sessions)
     return aligned.reset_index(drop=True)
+
+
+def coverage_gap(frame: pd.DataFrame, params: StudyParams) -> str | None:
+    """Reason a session-aligned frame cannot serve the dev study, or None when it covers it.
+
+    ``frame`` must end at the dev data end. ``early_end``: no valid bar there (the series ended
+    or went stale before the dev end). ``late_start``: E1 / atr20 inputs are not available on the
+    signal session before the entry start.
+    """
+    sessions = pd.DatetimeIndex(frame["session_date_ny"])
+    usable = np.isfinite(frame[["open", "close"]].to_numpy(float)).all(axis=1)
+    inputs = np.isfinite(frame[["ma50", "ma50_slope20", "atr20"]].to_numpy(float)).all(axis=1)
+    entry = int(sessions.searchsorted(pd.Timestamp(params.entry_start)))
+    if entry == 0 or entry >= len(frame) or not (usable[entry - 1] and inputs[entry - 1]):
+        return "late_start"
+    if not usable[-1]:
+        return "early_end"
+    return None
 
 
 def _chain(
@@ -577,16 +599,25 @@ def run_exit_study(
     frame = frame.assign(symbol=frame["symbol"].astype(str).str.upper())
     needed = sorted({s for members in populations.values() for s in members})
     series: dict[str, SymbolSeries] = {}
+    insufficient: list[dict] = []
     all_trades: list[dict] = []
     for symbol in needed:
         part = frame[frame["symbol"] == symbol].sort_values("session_date_ny")
         if part.empty:
             continue
         first = pd.to_datetime(part["session_date_ny"]).min().date()
-        last = pd.to_datetime(part["session_date_ny"]).max().date()
-        sessions = _calendar(first, last)
-        result = study_symbol(symbol, align_to_sessions(part, sessions), params, snapshot_run_id)
+        sessions = _calendar(first, params.data_end)
+        bars = prepare_session_bars(part, sessions)
+        features_ = build_technical_features(bars, benchmark_symbol=symbol)
+        aligned = features_[["session_date_ny", *FEATURE_COLUMNS]].reset_index(drop=True)
+        reason = coverage_gap(aligned, params)
+        if reason is not None:
+            insufficient.append({"symbol": symbol, "reason": reason})
+            progress(f"{symbol}: insufficient coverage ({reason})")
+            continue
+        result = study_symbol(symbol, aligned, params, snapshot_run_id)
         if result is None:
+            insufficient.append({"symbol": symbol, "reason": "late_start"})
             continue
         series[symbol], rows = result
         all_trades.extend(rows)
@@ -629,9 +660,13 @@ def run_exit_study(
                 "members": list(members),
                 "decides": name in DECIDING_POPULATIONS,
                 "missing": [s for s in members if s not in series],
+                "insufficient_coverage": [
+                    item for item in insufficient if item["symbol"] in members
+                ],
             }
             for name, members in populations.items()
         },
+        "insufficient_coverage": insufficient,
         "metrics": metric_rows(series),
         "availability": availability_rows(series),
         "mfe_giveback": mfe_rows(trades, populations),
@@ -781,6 +816,9 @@ def render_markdown(report: dict) -> str:
     if missing:
         lines += ["", "## Symbols without usable data", ""]
         lines += [f"- {n}: {', '.join(m)}" for n, m in missing.items()]
+    if report["insufficient_coverage"]:
+        lines += ["", "## Insufficient coverage (excluded, counted in the eligible share)", ""]
+        lines += [f"- {i['symbol']}: {i['reason']}" for i in report["insufficient_coverage"]]
     return "\n".join(lines) + "\n"
 
 

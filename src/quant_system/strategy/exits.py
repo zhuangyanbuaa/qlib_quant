@@ -56,7 +56,8 @@ def _positions(frame: pd.DataFrame, fill_session, t) -> tuple[int, int]:
 def _with_max_hold(decision: ExitDecision, held: int, max_hold: int) -> ExitDecision:
     if decision.exit:
         return decision
-    if held >= max_hold:
+    # A decision at t fills at the t+1 open: exit and entry fills end up max_hold sessions apart.
+    if held >= max_hold - 1:
         return ExitDecision(True, MAX_HOLD_REASON, decision.stop_level)
     return decision
 
@@ -116,10 +117,10 @@ def ma50_break(
     *,
     max_hold: int = MAX_HOLD_SESSIONS,
 ) -> ExitDecision:
-    """Exit when the last two valid sessions since fill both closed below ma50.
+    """Exit when t and the calendar-previous session (both since fill) closed below ma50.
 
-    "Two consecutive days" counts valid sessions only: a missing row in between neither
-    breaks nor adds to the streak. On a missing day t the result is ``input_unavailable``.
+    The frame must hold one row per exchange session. Both rows must be valid: a missing or
+    quality-invalid row breaks the streak. On a missing day t the result is ``input_unavailable``.
     """
     fill, now = _positions(frame, fill_session, t)
     close, ma50 = _series(frame, "close"), _series(frame, "ma50")
@@ -127,8 +128,8 @@ def ma50_break(
     held = now - fill
     if not ok[now]:
         return _unavailable(None, held, max_hold)
-    valid = np.flatnonzero(ok[fill : now + 1]) + fill
-    if len(valid) >= 2 and (close[valid[-2:]] < ma50[valid[-2:]]).all():
+    previous = now - 1
+    if previous >= fill and ok[previous] and (close[[previous, now]] < ma50[[previous, now]]).all():
         return ExitDecision(True, "ma50_break", None)
     return _with_max_hold(ExitDecision(False, "hold", None), held, max_hold)
 
@@ -185,7 +186,7 @@ def hold_n(
 ) -> ExitDecision:
     fill, now = _positions(frame, fill_session, t)
     held = now - fill
-    if held >= n:
+    if held >= n - 1:
         return ExitDecision(True, f"hold_{n}", None)
     return _with_max_hold(ExitDecision(False, "hold", None), held, max_hold)
 

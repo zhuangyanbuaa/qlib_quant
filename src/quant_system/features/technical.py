@@ -88,8 +88,11 @@ def build_technical_features(
             lambda values: values.rolling(config.dip_ma, min_periods=config.dip_ma).mean()
         )
     )
-    frame["rsi14"] = grouped["close"].transform(
-        lambda values: _wilder_rsi(values, config.rsi_period)
+    frame["rsi14"] = _segmented(
+        frame["close"],
+        frame,
+        np.isfinite(frame["close"]),
+        lambda values: _wilder_rsi(values, config.rsi_period),
     )
     frame["atr20"] = average_true_range(frame, config.atr_period)
     frame["adx14"] = _average_directional_index(frame, config.adx_period)
@@ -126,6 +129,23 @@ def build_technical_features(
     return frame.sort_values(["session_date_ny", "symbol"]).reset_index(drop=True)
 
 
+def _segmented(values: pd.Series, frame: pd.DataFrame, valid: pd.Series, function) -> pd.Series:
+    """Apply a recursive smoother separately to each run of valid rows within a symbol.
+
+    A missing row restarts the recursion, so no value carries state across a gap and results
+    stay NaN until a full period of consecutive valid rows has accumulated again.
+    """
+    segment = (~valid).groupby(frame["symbol"], sort=False).cumsum()
+    return values.where(valid).groupby([frame["symbol"], segment], sort=False).transform(function)
+
+
+def _bar_valid(frame: pd.DataFrame) -> pd.Series:
+    return pd.Series(
+        np.isfinite(frame[["high", "low", "close"]].to_numpy(dtype=float)).all(axis=1),
+        index=frame.index,
+    )
+
+
 def _wilder_rsi(close: pd.Series, period: int) -> pd.Series:
     delta = close.diff()
     gains = delta.clip(lower=0)
@@ -148,8 +168,11 @@ def average_true_range(frame: pd.DataFrame, period: int) -> pd.Series:
         ],
         axis=1,
     ).max(axis=1)
-    return true_range.groupby(frame["symbol"], sort=False).transform(
-        lambda values: values.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+    return _segmented(
+        true_range,
+        frame,
+        _bar_valid(frame),
+        lambda values: values.ewm(alpha=1 / period, adjust=False, min_periods=period).mean(),
     )
 
 
@@ -181,10 +204,11 @@ def _average_directional_index(frame: pd.DataFrame, period: int) -> pd.Series:
     def smooth(values: pd.Series) -> pd.Series:
         return values.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
 
-    smoothed_tr = true_range.groupby(frame["symbol"], sort=False).transform(smooth)
-    smoothed_plus = plus_dm.groupby(frame["symbol"], sort=False).transform(smooth)
-    smoothed_minus = minus_dm.groupby(frame["symbol"], sort=False).transform(smooth)
+    valid = _bar_valid(frame)
+    smoothed_tr = _segmented(true_range, frame, valid, smooth)
+    smoothed_plus = _segmented(plus_dm, frame, valid, smooth)
+    smoothed_minus = _segmented(minus_dm, frame, valid, smooth)
     plus_di = 100 * smoothed_plus / smoothed_tr.replace(0, np.nan)
     minus_di = 100 * smoothed_minus / smoothed_tr.replace(0, np.nan)
     dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
-    return dx.groupby(frame["symbol"], sort=False).transform(smooth)
+    return _segmented(dx, frame, valid, smooth)
