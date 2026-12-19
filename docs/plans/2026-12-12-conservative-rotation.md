@@ -2,7 +2,8 @@
 
 Status: draft v3.1 (2026-12-19). This version folds in the v3 cross-review (Sonnet, effort high,
 2026-12-12; 30 findings), the display and options decisions of 2026-12-12, and a code-vs-plan
-check of 2026-12-19. Finding numbers `[#n]` refer to that review. **v3.1 needs one cross-review
+check of 2026-12-19, and the v3.1 cross-review (gpt-6.1-sol, 2026-12-19, two rounds; 9 + 3
+findings, all absorbed). Finding numbers `[#n]` refer to the v3 review. **v3.1 needs one cross-review
 (non-Claude model) before code beyond R0.** Predecessor: `2026-12-03-right-side-structure.md`
 (trend_pullback FAIL, levels FAIL, panic re-entry reference-only).
 
@@ -74,11 +75,17 @@ results are pasted back into this plan.
 - **Dev limits.** 2010-2019 holds ~4 stress episodes; every report lists 2011-07..10,
   2015-08..2016-02, 2018-10..12 separately. Down-trend rules (R2b) cannot be validated on dev.
 - **Episode robustness** (R1, R2 pass criteria): the sign of each pass comparison must not
-  reverse when any single listed episode is removed from the dev sample. [#10]
+  reverse when any single listed episode is removed from the dev sample. Removal is defined on
+  daily returns: the episode's sessions are dropped from both the system and the comparator daily
+  return series, the remaining returns are chained, and CAGR / max DD / MAR are recomputed.
+  Per-trade statistics are not part of this test. [#10]
 - **Pre-registered candidates only.** Anything outside the lists below needs a plan amendment.
 - **Multiplicity** (deciding dev comparisons, stated up front) [#6]: R1 4 exit rules × 2
-  populations = 8; R2 2 gates × 2 exit variants = 4; R3 1 pre-named default (other ranking and
-  setup combinations are descriptive). Total deciding comparisons: 13. Reports print this number.
+  populations = 8; R2 gate checks 3 timing systems (SPY, QQQ, SOXX) × 2 sub-periods × gate
+  variants tested (1-2) = 6-12; R2 rotation 2 gates × 2 exit variants = 4, plus the gate +
+  equal-weight fallback = 1; R3 1 pre-named default (other ranking and setup combinations are
+  descriptive). Total: 20-26, depending on whether G2 is kept at Checkpoint R0. Reports print the
+  actual number.
 - **Ties.** One threshold everywhere: MAR within **0.05** of the best is a tie; the simpler
   candidate wins. [#26]
 - **Benchmarks:** buy-and-hold of the comparator over the same window (entry fill to exit fill):
@@ -122,10 +129,19 @@ R0.2 Data. Add to the price config and backfill through the existing Yahoo path 
 `bootstrap_start: 2021-01-01`; backfill with
 `quant data update-prices --symbols '<list>' --backfill-start 2009-01-01` on the data device.
 Cash earns 0% in every study (SGOV starts 2020, so it is display only).
-Adjustment seams [#16]: `ingestion/prices.py` leaves dividend-adjustment seams unrepaired. For the
-research snapshot, every gate and ranking symbol (SPY, QQQ, the 12 ETFs, HYG, IEF, ^VIX, ^VIX3M,
-SOXL, SOXS) is fetched over its full history in one run. R4 re-fetches the same symbols' full
-history weekly before gate computation.
+Adjustment seams [#16]: `ingestion/prices.py` leaves dividend-adjustment seams unrepaired, and
+`PriceUpdateService._apply_write_rules` (`prices.py:344-377`) keeps old raw values when a refetch
+differs by ≤ 2% even under `full_refresh`, so refetching does not remove seams from the raw layer.
+For the research snapshot, every gate and ranking symbol (SPY, QQQ, the 12 ETFs, HYG, IEF, ^VIX,
+^VIX3M, SOXL, SOXS) is fetched over its full history in one run. **Seam sensitivity check**
+(Checkpoint R0, data device): compute R0.3 features and both gates' raw conditions once from the
+raw layer (as the live scan reads it) and once from a fresh one-run full fetch; report the
+maximum absolute difference per feature and the number of sessions where **any rule input**
+differs: raw gate conditions (both gates, G1 and G2 terms), `composite_rank` ≤ 3 membership,
+sign of `composite_rank_change20`, `composite_rank` > 6, `absolute_filter`, close > MA50, and
+breadth ≥ 50%. Zero differing sessions → live code reads the raw layer. Any differing session →
+R4 gate and rotation code is blocked until an amendment defines the live input path. No change to raw write
+rules in this plan.
 **Data gate** (part of Checkpoint R0, before any R1 run) [#15]: per new symbol, first date,
 zero-OHLC share from `price_quality_mask`, and SOXL / SOXS split check (adjusted close continuous
 across each known split date, |1-day return| < 50% at the split). If `^VIX3M` starts after
@@ -145,6 +161,10 @@ R0.3 Features (`features/`, shared):
   - Missing-data policy: missing bars are never filled; if any member lacks a bar or a full window
     at session t, every cross-sectional metric at t is unavailable (no shrinking denominator); a
     gate or rule reading an unavailable metric treats it as condition not met.
+  - Quality policy: a bar that fails `price_quality_mask` (stale, zero OHLC, or other quality
+    flag) counts as missing for every R0.3 feature. `relative_strength.py` and `risk_appetite.py`
+    (which today drop quality metadata) are changed to apply the mask before computing; test: a
+    stale member row makes the cross-sectional metric unavailable.
 - `features/risk_appetite.py` (done): `vix_term` = ^VIX / ^VIX3M, `credit_ratio` = HYG / IEF,
   `credit_ratio_ma50` over 50 consecutive valid ratios; matching sessions only, no forward fill.
 - `vol_ma20` stays in `features/structure.py`. Swing highs for R2b use `pivot_columns` computed
@@ -160,12 +180,13 @@ different BUY labels while open → `mixed` until flat. Reopening from flat rese
 target, and strategy. Exit routing unchanged in R0. [#1]
 
 R0.5 Forward signal log (**todo**, SQLite operational state) [#3]. New append-only table
-`signal_log`: `log_id` (uuid5 of strategy, symbol, signal_session, rule_version), `strategy`,
-`symbol`, `signal_kind` (entry / exit / gate_change / alert), `signal_session`,
+`signal_log`: `log_id` (uuid5 of strategy, symbol, signal_kind, event_code, signal_session,
+rule_version), `strategy`, `symbol`, `signal_kind` (entry / exit / gate_change / alert),
+`event_code` (e.g. exit reason, alert type, gate name and new state), `signal_session`,
 `available_at_utc`, `earliest_order_session`, `gate_market`, `gate_semis`, `snapshot_run_id` or
 `data_cutoff_utc`, `rule_version`, `payload_json`, `created_at_utc`. Insert-or-ignore on
-`log_id`; no update or delete API. Tests: idempotent insert, append-only, round trip. Writers come
-in R4.
+`log_id`; no update or delete API. Tests: idempotent insert, append-only, round trip, an `exit`
+and an `alert` for the same symbol and session both kept. Writers come in R4.
 
 R0.6 Universe files (**todo**).
 - `backtest_core.yaml` baskets unchanged (A optimistic, B decides); B label per D3.
@@ -176,7 +197,7 @@ R0.6 Universe files (**todo**).
   user fills the names.
 
 **Checkpoint R0:** snapshot ID, data gate table (first date, zero-OHLC share, split check per new
-symbol), G2 kept or dropped.
+symbol), G2 kept or dropped, seam sensitivity result.
 
 ## Phase R1 — Exit rules (highest value, independent of entry edge)
 
@@ -187,6 +208,15 @@ R1.1 `strategy/exits.py`, pure functions, close-based, `atr20`. Candidates (4 + 
   ≥ entry fill + 2R → stop = max(stop, entry fill); ≥ entry fill + 4R → stop = max(stop,
   chandelier k=3). [#29]
 - Controls `hold_252`, `hold_5` (D2). Every rule also exits at 252 sessions.
+- **Signal session** of a position = the exchange session before its first-fill session (in
+  backtests this equals the E1 signal session; live it is derived the same way for every
+  position, manual included). R and every "at the signal session" value use that session's bars.
+- **Common contract** (used by backtest and R1.4 alike): features (`atr20`, MA50, …) are
+  computed by the `features/` functions over the symbol's full available history up to t (never
+  over a slice starting at entry, since ATR and MAs need warm-up). Each rule is a pure function of
+  the position's entry fill, signal session, and that feature frame, returning at t
+  `exit: bool`, `reason`, and `stop_level: float | None` (the close-judged price level, or `None`
+  for rules without one: `ma50_break`, `hold_*`). [#13]
 Per trade: reason, MFE (highest close since entry / entry fill − 1), realized return, giveback =
 (MFE − realized) / MFE when MFE > 0; MFE ≤ 0 trades counted separately.
 These exits are independent of the existing `signal_outcomes.simulate_trade` trail (`trail_atr`
@@ -221,10 +251,15 @@ R1.4 (after R1 passes) `decision/positions.py`:
   trail rule and the 252-session cap; the fixed target and time exit are dropped for them.
 - Trail rules are close-based, unlike today's low / high touch; this difference is intended and
   shown in the output.
-- `_load_daily_bars` loads only the `as_of` bar; trail positions load bars from the first-fill
-  session to `as_of`.
+- `_load_daily_bars` loads only the `as_of` bar; trail positions load the symbol's full history
+  up to `as_of` (cutoff-respecting) and compute features with the same functions as the backtest.
+  Test: identical bars from the signal session on, different earlier history → different
+  `profit_lock` R and different decision.
 - Entry = average entry price; trail base and MFE = highest close since the first-fill session.
-  A manual `stop_price` is kept: effective stop = max(manual stop, trail level).
+  R1.4 calls the R1.1 rule function unchanged (entry = average entry, signal session as defined
+  in R1.1). A manual `stop_price` is kept: `EXIT_TRAIL` when the rule returns `exit`, or close <
+  manual stop; the displayed stop = max(manual stop, `stop_level`) when `stop_level` exists, else
+  the manual stop. Test: `ma50_break` one close below MA50 does not exit; two do.
 - New actions `PROTECT_PROFIT` (trail above entry) and `EXIT_TRAIL` (trail hit on the close),
   both added to `ACTION_REQUIRED` (`decision/positions.py:22`). [#17] Workbench and Telegram show
   gain, MFE, trail level, distance to trail per position.
@@ -255,7 +290,12 @@ State machine [#7] (same for both gates):
 | S | inputs unavailable at t | S; counter reset to 0 (a gap breaks a run) |
 
 The gate runs from the snapshot start; dev / holdout only masks entries. Unit test per row, plus
-UP → DOWN direct, broken run, and gap.
+UP → DOWN direct, broken run, and gap. The gate output at t also carries `inputs_available`:
+every input symbol of that gate (SPY and breadth members; SOXX; plus HYG, IEF, ^VIX, ^VIX3M for
+G2) has a bar at t that passes `price_quality_mask`, and every derived input is available. **Any entry at t requires the gate state UP and
+`inputs_available` true at t**; a held state over a gap never permits an entry (AGENTS.md: a
+missing or stale critical price blocks recommendations). Tests: UP state, SPY bar missing at t,
+ETF conditions met → no entry; UP state, SOXX bar present but `is_stale` → no SOXL entry.
 - New **long** entries in R2-R3 only while the market gate is UP. UNCLEAR and DOWN: no new long
   entries; held positions follow their exits. (SOXS in R2b is governed by its own rules.) [#23]
 - Gate checks (pre-registered, dev): `index_timing` = hold SPY (and separately QQQ) only while the
@@ -264,9 +304,11 @@ UP → DOWN direct, broken run, and gap.
   R2.3 still runs, but **a failed gate check stops R3**. [#10]
 
 R2.2 `strategy/sector_rotation.py`:
-- Signal at t: market gate UP **and** `composite_rank` ≤ 3 **and** `composite_rank_change20` ≤ 0
-  **and** `absolute_filter` **and** close > MA50. Entry trigger: first session all hold after one
-  when they did not.
+- Signal state at t: market gate UP with inputs available **and** `composite_rank` ≤ 3 **and**
+  `composite_rank_change20` ≤ 0 **and** `absolute_filter` **and** close > MA50. An ETF is
+  **triggered** at t when its signal state is true, it is not held, and at least 5 sessions have
+  passed since its last exit fill (state-based, as E1; no "first session" transition, so an ETF
+  stopped out while still strong can re-enter). [#4]
 - Slot allocator [#8], 3 slots, run each session after exits:
 
   ```
@@ -303,8 +345,11 @@ Pass (dev, conjunctive; exit variant by higher MAR, tie → (a); gate variant pe
 4. 1–3 hold in both 2010-14 and 2015-19;
 5. episode robustness holds.
 Diagnostics (do not decide): MAR above the random control's 75th percentile; MAR above
-`index_timing`. If it passes but beats neither, the report concludes "the gate does the work" and
-R3 / R4 use gate + equal-weight ETFs instead of ranks.
+`index_timing`. If the ranked system passes but beats neither, the pre-registered fallback
+**gate + equal-weight** (all 12 ETFs passing `absolute_filter` and close > MA50, equal weight,
+monthly rebalance, only while the market gate is UP with inputs available) is evaluated against
+the same criteria 1-5. It replaces ranks in R3 / R4 only if it passes; otherwise the ranked system
+is kept, labelled "ranks add no measured value".
 
 **Checkpoint R2:** if it fails, stop before R2b and R3.
 
@@ -313,9 +358,11 @@ R3 / R4 use gate + equal-weight ETFs instead of ranks.
 `strategy/leveraged_semis.py`. All levels are computed on **SOXX** bars; the product is only
 priced for returns.
 - SOXL entry: market gate UP and semis gate UP, and SOXX close > MA50 > MA200, and the last
-  confirmed swing high > the previous one (`pivot_columns`); trigger = first session all hold.
+  confirmed swing high > the previous one (`pivot_columns`).
 - SOXS entry: market gate DOWN and semis gate DOWN, and SOXX close < MA50 < MA200, and the last
-  confirmed swing high < the previous one; trigger = first session all hold.
+  confirmed swing high < the previous one.
+- Trigger (both): all conditions true at t with both gates' inputs available, flat in that
+  product, and ≥ 5 sessions since its last exit fill (state-based, as E1).
 - Stop set at entry: 2 × SOXX atr20 against the position (≈ 6× that move in the product, shown);
   trail = chandelier k=3 on SOXX in the trade direction; hard max hold **20 sessions**; also exit
   when the triggering gate leaves its state. Close-judged, next-open filled. No parameter grid.
@@ -484,7 +531,8 @@ re-entry rules, rebound-catching rules in a DOWN state, new data providers outsi
 
 ## Implementation order (development machine, code + unit tests only)
 
-1. R0 remainder: R0.2 config symbols, R0.3 todo items and `rotation.yaml`, R0.5 `signal_log`,
+1. R0 remainder: R0.2 config symbols, R0.3 todo items (composite, rank change, quality mask)
+   and `rotation.yaml`, R0.5 `signal_log`,
    R0.6 leaders schema + loader, `by_quarter` helper, R0 integration smoke test. Commit R0.
 2. R1 code: `trend_entry.py`, `exits.py`, `exit_study.py`, CLI, tests (hand-built bars,
    future-shuffle, truncation, smoke). Research run on the data device.
