@@ -2,6 +2,17 @@
 
 import pandas as pd
 
+from quant_system.quality.prices import price_quality_mask
+
+_QUALITY_COLUMNS = (
+    "open",
+    "high",
+    "low",
+    "volume",
+    "is_stale",
+    "price_quality_pass",
+    "quality_flags",
+)
 RISK_SYMBOLS = ("^VIX", "^VIX3M", "HYG", "IEF")
 
 
@@ -12,12 +23,15 @@ def build_risk_appetite_features(prices: pd.DataFrame) -> pd.DataFrame:
     if missing:
         raise ValueError(f"prices are missing required columns: {sorted(missing)}")
 
-    frame = prices.loc[:, ["symbol", "session_date_ny", "close"]].copy()
+    keep = ["symbol", "session_date_ny", "close", *(c for c in _QUALITY_COLUMNS if c in prices)]
+    frame = prices.loc[:, keep].copy()
     frame["symbol"] = frame["symbol"].astype("string").str.upper()
     frame["session_date_ny"] = pd.to_datetime(frame["session_date_ny"])
     sessions = pd.DatetimeIndex(frame["session_date_ny"].unique()).sort_values()
+    # Bars failing the quality mask count as missing but keep their session row.
+    valid = frame.loc[price_quality_mask(frame)]
     closes = (
-        frame.loc[frame["symbol"].isin(RISK_SYMBOLS)]
+        valid.loc[valid["symbol"].isin(RISK_SYMBOLS)]
         .pivot(index="session_date_ny", columns="symbol", values="close")
         .reindex(index=sessions, columns=RISK_SYMBOLS)
     )

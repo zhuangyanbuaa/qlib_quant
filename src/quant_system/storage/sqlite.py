@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
+
+SIGNAL_KINDS = ("entry", "exit", "gate_change", "alert")
+_SIGNAL_LOG_NAMESPACE = UUID("6f0c2b5e-3d1a-5b7e-9c44-2a8d1e7f0b13")
 
 
 class OperationsRegistry:
@@ -24,6 +27,7 @@ class OperationsRegistry:
         """Create operational registry tables if needed."""
         self.initialize_model_registry()
         self.initialize_journal()
+        self.initialize_signal_log()
         self.connection.commit()
 
     def initialize_model_registry(self) -> None:
@@ -124,6 +128,158 @@ class OperationsRegistry:
             """
         )
         self.connection.commit()
+
+    def initialize_signal_log(self) -> None:
+        """Create the append-only forward signal log if needed."""
+        kinds = ", ".join(f"'{kind}'" for kind in SIGNAL_KINDS)
+        self.connection.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS signal_log (
+                log_id TEXT PRIMARY KEY,
+                strategy TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                signal_kind TEXT NOT NULL CHECK (signal_kind IN ({kinds})),
+                event_code TEXT NOT NULL,
+                signal_session TEXT NOT NULL,
+                available_at_utc TEXT NOT NULL,
+                earliest_order_session TEXT,
+                gate_market TEXT,
+                gate_semis TEXT,
+                snapshot_run_id TEXT,
+                data_cutoff_utc TEXT,
+                rule_version TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL,
+                CHECK (snapshot_run_id IS NOT NULL OR data_cutoff_utc IS NOT NULL)
+            )
+            """
+        )
+        for operation in ("UPDATE", "DELETE"):
+            self.connection.execute(
+                f"""
+                CREATE TRIGGER IF NOT EXISTS signal_log_no_{operation.lower()}
+                BEFORE {operation} ON signal_log
+                BEGIN
+                    SELECT RAISE(ABORT, 'signal_log is append-only');
+                END
+                """
+            )
+        self.connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_signal_log_symbol_session
+            ON signal_log(symbol, signal_session)
+            """
+        )
+        self.connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_signal_log_strategy_session
+            ON signal_log(strategy, signal_session)
+            """
+        )
+        self.connection.commit()
+
+    def append_signal_log(
+        self,
+        *,
+        strategy: str,
+        symbol: str,
+        signal_kind: str,
+        event_code: str,
+        signal_session: date,
+        available_at_utc: datetime,
+        rule_version: str,
+        earliest_order_session: date | None = None,
+        gate_market: str | None = None,
+        gate_semis: str | None = None,
+        snapshot_run_id: str | None = None,
+        data_cutoff_utc: datetime | None = None,
+        payload: dict[str, Any] | None = None,
+        created_at_utc: datetime | None = None,
+    ) -> tuple[str, bool]:
+        """Append one signal; return (log_id, inserted). Duplicate log_id is ignored."""
+        if signal_kind not in SIGNAL_KINDS:
+            raise ValueError(f"signal_kind must be one of {SIGNAL_KINDS}: {signal_kind!r}")
+        if snapshot_run_id is None and data_cutoff_utc is None:
+            raise ValueError("snapshot_run_id or data_cutoff_utc is required")
+        for name, value in (("strategy", strategy), ("symbol", symbol),
+                            ("event_code", event_code), ("rule_version", rule_version)):
+            if not value:
+                raise ValueError(f"{name} must be non-empty")
+        self.initialize_signal_log()
+        symbol = symbol.upper()
+        log_id = str(
+            uuid5(
+                _SIGNAL_LOG_NAMESPACE,
+                "|".join(
+                    [strategy, symbol, signal_kind, event_code,
+                     signal_session.isoformat(), rule_version]
+                ),
+            )
+        )
+        record = {
+            "log_id": log_id,
+            "strategy": strategy,
+            "symbol": symbol,
+            "signal_kind": signal_kind,
+            "event_code": event_code,
+            "signal_session": signal_session.isoformat(),
+            "available_at_utc": _require_aware_utc(available_at_utc).isoformat(),
+            "earliest_order_session": (
+                earliest_order_session.isoformat() if earliest_order_session else None
+            ),
+            "gate_market": gate_market,
+            "gate_semis": gate_semis,
+            "snapshot_run_id": snapshot_run_id,
+            "data_cutoff_utc": (
+                _require_aware_utc(data_cutoff_utc).isoformat() if data_cutoff_utc else None
+            ),
+            "rule_version": rule_version,
+            "payload_json": json.dumps(payload or {}, sort_keys=True, default=str),
+            "created_at_utc": _require_aware_utc(
+                created_at_utc or datetime.now(UTC)
+            ).isoformat(),
+        }
+        columns = ", ".join(record)
+        placeholders = ", ".join(f":{key}" for key in record)
+        cursor = self.connection.execute(
+            f"INSERT OR IGNORE INTO signal_log ({columns}) VALUES ({placeholders})", record
+        )
+        self.connection.commit()
+        return log_id, cursor.rowcount == 1
+
+    def signal_log(
+        self,
+        *,
+        symbol: str | None = None,
+        strategy: str | None = None,
+        start_session: date | None = None,
+        end_session: date | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query signals, optionally by symbol, strategy, and inclusive session range."""
+        self.initialize_signal_log()
+        clauses: list[str] = []
+        params: list[str] = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if strategy:
+            clauses.append("strategy = ?")
+            params.append(strategy)
+        if start_session:
+            clauses.append("signal_session >= ?")
+            params.append(start_session.isoformat())
+        if end_session:
+            clauses.append("signal_session <= ?")
+            params.append(end_session.isoformat())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.connection.execute(
+            f"""
+            SELECT * FROM signal_log {where}
+            ORDER BY signal_session, symbol, signal_kind, event_code, log_id
+            """,
+            params,
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def _has_fill_strategy(self, table: str) -> bool:
         return any(
@@ -498,4 +654,10 @@ class OperationsRegistry:
 def _ensure_utc(value: datetime) -> datetime:
     if value.utcoffset() is None:
         return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _require_aware_utc(value: datetime) -> datetime:
+    if value.utcoffset() is None:
+        raise ValueError("datetime must be timezone-aware")
     return value.astimezone(UTC)
