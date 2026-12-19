@@ -31,3 +31,13 @@ return_windows:
 rank_change_lookback: 20
 breadth_ma_window: 50
 credit_ma_window: 50
+e1:
+  cooldown_sessions: 5
+exits:
+  max_hold_sessions: 252
+  chandelier_ks:
+    - 3
+    - 4
+  hold_sessions:
+    - 5
+    - 252
