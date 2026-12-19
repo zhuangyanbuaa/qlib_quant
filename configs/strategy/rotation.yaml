@@ -1,0 +1,33 @@
+version: rotation-v3.1
+benchmark: SPY
+sector_etfs:
+  - SOXX
+  - XLK
+  - VOX
+  - XLY
+  - XLP
+  - XLV
+  - XLF
+  - XLI
+  - XLE
+  - XLU
+  - XLB
+  - VNQ
+breadth_members:
+  - XLK
+  - VOX
+  - XLY
+  - XLP
+  - XLV
+  - XLF
+  - XLI
+  - XLE
+  - XLU
+  - XLB
+  - VNQ
+return_windows:
+  - 63
+  - 126
+rank_change_lookback: 20
+breadth_ma_window: 50
+credit_ma_window: 50

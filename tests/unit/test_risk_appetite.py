@@ -24,3 +24,23 @@ def test_risk_appetite_aligns_sessions_without_filling_price_gaps() -> None:
     assert result.loc[51, "credit_ratio"] == 0.5
     assert pd.isna(result.loc[99, "credit_ratio_ma50"])
     assert result.loc[100, "credit_ratio_ma50"] == 0.5
+
+
+def test_stale_row_makes_risk_inputs_unavailable() -> None:
+    dates = pd.bdate_range("2024-01-02", periods=60)
+    prices = pd.concat(
+        [
+            pd.DataFrame({"session_date_ny": dates, "symbol": symbol, "close": close})
+            for symbol, close in (("^VIX", 20), ("^VIX3M", 25), ("HYG", 30), ("IEF", 60))
+        ],
+        ignore_index=True,
+    )
+    prices["is_stale"] = False
+    stale = (prices["symbol"] == "HYG") & (prices["session_date_ny"] == dates[55])
+    prices.loc[stale, "is_stale"] = True
+    result = build_risk_appetite_features(prices)
+
+    assert result.loc[54, "credit_ratio_ma50"] == 0.5
+    assert result.loc[55, ["credit_ratio", "credit_ratio_ma50"]].isna().all()
+    assert result.loc[55, "vix_term"] == 0.8
+    assert pd.isna(result.loc[56, "credit_ratio_ma50"])

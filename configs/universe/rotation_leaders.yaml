@@ -1,0 +1,32 @@
+# Live rotation leaders list. Used only by the R4 scan, never by backtests.
+# Keys under `sectors` must match sector_signal_etf in configs/strategy/sector_signal_map.yaml.
+# Limits: semiconductors up to 8 names, every other sector up to 3. Fewer is allowed (warning).
+# Each entry: {symbol: NVDA, sector: semiconductors, review_date: 2026-12-19}
+# `sector` must equal the enclosing key. Review by hand quarterly; review_date older than
+# 120 days (relative to the scan date) produces a warning.
+version: '2026-12-19'
+sectors:
+  semiconductors:
+    symbols: []
+  technology:
+    symbols: []
+  communication:
+    symbols: []
+  consumer_discretionary:
+    symbols: []
+  consumer_staples:
+    symbols: []
+  health_care:
+    symbols: []
+  financials:
+    symbols: []
+  industrials:
+    symbols: []
+  energy:
+    symbols: []
+  utilities:
+    symbols: []
+  materials:
+    symbols: []
+  real_estate:
+    symbols: []

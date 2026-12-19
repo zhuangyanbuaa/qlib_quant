@@ -400,3 +400,35 @@ def resolve_signal_etf(
 
 def backtest_core_backfill_symbols(config: BacktestCoreConfig) -> tuple[str, ...]:
     return tuple(dict.fromkeys((*SIGNAL_BACKFILL_SYMBOLS, *(m.symbol for m in config.symbols))))
+
+
+class RotationConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: str = Field(min_length=1)
+    benchmark: str
+    sector_etfs: tuple[str, ...]
+    breadth_members: tuple[str, ...]
+    return_windows: tuple[int, int]
+    rank_change_lookback: int = Field(gt=0)
+    breadth_ma_window: int = Field(gt=0)
+    credit_ma_window: int = Field(gt=0)
+
+    @model_validator(mode="after")
+    def validate_members(self):
+        if len(self.sector_etfs) != 12 or len(set(self.sector_etfs)) != 12:
+            raise ValueError("sector_etfs must be 12 distinct symbols")
+        if len(self.breadth_members) != 11 or len(set(self.breadth_members)) != 11:
+            raise ValueError("breadth_members must be 11 distinct symbols")
+        if not set(self.breadth_members) <= set(self.sector_etfs):
+            raise ValueError("breadth_members must be a subset of sector_etfs")
+        if self.benchmark in self.sector_etfs:
+            raise ValueError("benchmark must not be a sector ETF")
+        return self
+
+
+def load_rotation_config(path: Path | None = None) -> RotationConfig:
+    path = path or PROJECT_ROOT / "configs/strategy/rotation.yaml"
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return RotationConfig.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))

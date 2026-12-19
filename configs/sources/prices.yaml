@@ -25,6 +25,9 @@ default_symbols:
   - ^VIX3M
   - HYG
   - IEF
+  - SOXX
+  - VOX
+  - VNQ
 overlap_sessions: 2
 stale_after_sessions: 1
 max_failure_fraction: 0.10
