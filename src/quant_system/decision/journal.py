@@ -22,6 +22,7 @@ class OpenPosition:
     signal_id: str | None = None
     stop_price: float | None = None
     target_price: float | None = None
+    strategy: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -43,24 +44,23 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
         fill_time = _parse_utc(str(row["fill_time_utc"]))
         state = states.setdefault(
             symbol,
-            {
-                "quantity": 0,
-                "cost_basis": 0.0,
-                "entry_time_utc": fill_time,
-                "last_fill_time_utc": fill_time,
-                "buy_commission": 0.0,
-                "realized_sell_commission": 0.0,
-                "signal_id": None,
-                "stop_price": None,
-                "target_price": None,
-            },
+            {"quantity": 0, "cost_basis": 0.0},
         )
         if side == "BUY":
+            strategy = row.get("strategy") or ("unknown" if row.get("signal_id") else "manual")
             if state["quantity"] == 0:
-                state["entry_time_utc"] = fill_time
-                state["cost_basis"] = 0.0
-                state["buy_commission"] = 0.0
-                state["realized_sell_commission"] = 0.0
+                state.update(
+                    entry_time_utc=fill_time,
+                    cost_basis=0.0,
+                    buy_commission=0.0,
+                    realized_sell_commission=0.0,
+                    signal_id=None,
+                    stop_price=None,
+                    target_price=None,
+                    strategy=strategy,
+                )
+            elif state["strategy"] != strategy:
+                state["strategy"] = "mixed"
             state["quantity"] += quantity
             state["cost_basis"] += quantity * price
             state["buy_commission"] += commission
@@ -97,6 +97,7 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
                 signal_id=state["signal_id"],
                 stop_price=state["stop_price"],
                 target_price=state["target_price"],
+                strategy=state["strategy"],
             )
         )
     return positions

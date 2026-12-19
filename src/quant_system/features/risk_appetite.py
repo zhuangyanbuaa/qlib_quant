@@ -1,0 +1,33 @@
+"""Causal risk-appetite features from same-session prices."""
+
+import pandas as pd
+
+RISK_SYMBOLS = ("^VIX", "^VIX3M", "HYG", "IEF")
+
+
+def build_risk_appetite_features(prices: pd.DataFrame) -> pd.DataFrame:
+    """Return one row per input session; pass the full session history to retain gaps."""
+    columns = {"symbol", "session_date_ny", "close"}
+    missing = columns - set(prices.columns)
+    if missing:
+        raise ValueError(f"prices are missing required columns: {sorted(missing)}")
+
+    frame = prices.loc[:, ["symbol", "session_date_ny", "close"]].copy()
+    frame["symbol"] = frame["symbol"].astype("string").str.upper()
+    frame["session_date_ny"] = pd.to_datetime(frame["session_date_ny"])
+    sessions = pd.DatetimeIndex(frame["session_date_ny"].unique()).sort_values()
+    closes = (
+        frame.loc[frame["symbol"].isin(RISK_SYMBOLS)]
+        .pivot(index="session_date_ny", columns="symbol", values="close")
+        .reindex(index=sessions, columns=RISK_SYMBOLS)
+    )
+    closes = closes.where(closes.gt(0))
+    credit_ratio = closes["HYG"] / closes["IEF"]
+    return pd.DataFrame(
+        {
+            "session_date_ny": sessions,
+            "vix_term": (closes["^VIX"] / closes["^VIX3M"]).to_numpy(),
+            "credit_ratio": credit_ratio.to_numpy(),
+            "credit_ratio_ma50": credit_ratio.rolling(50, min_periods=50).mean().to_numpy(),
+        }
+    )

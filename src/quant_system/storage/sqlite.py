@@ -64,6 +64,7 @@ class OperationsRegistry:
             CREATE TABLE IF NOT EXISTS fills_manual (
                 fill_id TEXT PRIMARY KEY,
                 signal_id TEXT,
+                strategy TEXT,
                 symbol TEXT NOT NULL,
                 side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
                 quantity INTEGER NOT NULL CHECK (quantity > 0),
@@ -82,6 +83,7 @@ class OperationsRegistry:
             CREATE TABLE IF NOT EXISTS paper_fills (
                 fill_id TEXT PRIMARY KEY,
                 signal_id TEXT,
+                strategy TEXT,
                 symbol TEXT NOT NULL,
                 side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
                 quantity INTEGER NOT NULL CHECK (quantity > 0),
@@ -95,6 +97,14 @@ class OperationsRegistry:
             )
             """
         )
+        fill_tables = ("fills_manual", "paper_fills")
+        if not all(self._has_fill_strategy(table) for table in fill_tables):
+            with self.connection:
+                if not self.connection.in_transaction:
+                    self.connection.execute("BEGIN IMMEDIATE")
+                for table in fill_tables:
+                    if not self._has_fill_strategy(table):
+                        self.connection.execute(f"ALTER TABLE {table} ADD COLUMN strategy TEXT")
         self.connection.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_fills_manual_symbol_time
@@ -114,6 +124,12 @@ class OperationsRegistry:
             """
         )
         self.connection.commit()
+
+    def _has_fill_strategy(self, table: str) -> bool:
+        return any(
+            row["name"] == "strategy"
+            for row in self.connection.execute(f"PRAGMA table_info({table})")
+        )
 
     def record_model_run(self, summary: dict[str, Any]) -> None:
         """Insert or replace a model registry summary."""
@@ -208,6 +224,7 @@ class OperationsRegistry:
         fill_time_utc: datetime,
         commission: float = 0.0,
         signal_id: UUID | str | None = None,
+        strategy: str | None = None,
         stop_price: float | None = None,
         target_price: float | None = None,
         notes: str = "",
@@ -223,6 +240,7 @@ class OperationsRegistry:
             fill_time_utc=fill_time_utc,
             commission=commission,
             signal_id=signal_id,
+            strategy=strategy,
             stop_price=stop_price,
             target_price=target_price,
             notes=notes,
@@ -235,6 +253,7 @@ class OperationsRegistry:
             INSERT OR IGNORE INTO paper_fills (
                 fill_id,
                 signal_id,
+                strategy,
                 symbol,
                 side,
                 quantity,
@@ -249,6 +268,7 @@ class OperationsRegistry:
             VALUES (
                 :fill_id,
                 :signal_id,
+                :strategy,
                 :symbol,
                 :side,
                 :quantity,
@@ -276,6 +296,7 @@ class OperationsRegistry:
         fill_time_utc: datetime,
         commission: float = 0.0,
         signal_id: UUID | str | None = None,
+        strategy: str | None = None,
         stop_price: float | None = None,
         target_price: float | None = None,
         notes: str = "",
@@ -283,37 +304,28 @@ class OperationsRegistry:
         created_at_utc: datetime | None = None,
     ) -> dict[str, Any]:
         """Record a manual fill fact in SQLite operations storage."""
-        if quantity <= 0:
-            raise ValueError("quantity must be positive")
-        if price <= 0:
-            raise ValueError("price must be positive")
-        if commission < 0:
-            raise ValueError("commission must not be negative")
-        normalized_side = side.upper()
-        if normalized_side not in {"BUY", "SELL"}:
-            raise ValueError("side must be BUY or SELL")
+        record = self._fill_record(
+            symbol=symbol,
+            side=side,
+            quantity=quantity,
+            price=price,
+            fill_time_utc=fill_time_utc,
+            commission=commission,
+            signal_id=signal_id,
+            strategy=strategy,
+            stop_price=stop_price,
+            target_price=target_price,
+            notes=notes,
+            fill_id=fill_id,
+            created_at_utc=created_at_utc,
+        )
         self.initialize_journal()
-        fill_time = _ensure_utc(fill_time_utc)
-        created_at = _ensure_utc(created_at_utc or datetime.now(UTC))
-        record = {
-            "fill_id": str(fill_id or uuid4()),
-            "signal_id": str(signal_id) if signal_id else None,
-            "symbol": symbol.upper(),
-            "side": normalized_side,
-            "quantity": int(quantity),
-            "price": float(price),
-            "commission": float(commission),
-            "fill_time_utc": fill_time.isoformat(),
-            "stop_price": float(stop_price) if stop_price is not None else None,
-            "target_price": float(target_price) if target_price is not None else None,
-            "notes": notes,
-            "created_at_utc": created_at.isoformat(),
-        }
         self.connection.execute(
             """
             INSERT INTO fills_manual (
                 fill_id,
                 signal_id,
+                strategy,
                 symbol,
                 side,
                 quantity,
@@ -328,6 +340,7 @@ class OperationsRegistry:
             VALUES (
                 :fill_id,
                 :signal_id,
+                :strategy,
                 :symbol,
                 :side,
                 :quantity,
@@ -401,6 +414,7 @@ class OperationsRegistry:
         fill_time_utc: datetime,
         commission: float,
         signal_id: UUID | str | None,
+        strategy: str | None,
         stop_price: float | None,
         target_price: float | None,
         notes: str,
@@ -416,11 +430,16 @@ class OperationsRegistry:
         normalized_side = side.upper()
         if normalized_side not in {"BUY", "SELL"}:
             raise ValueError("side must be BUY or SELL")
+        if strategy is not None:
+            strategy = strategy.strip().lower()
+            if not strategy or strategy in {"unknown", "mixed"}:
+                raise ValueError("strategy must be nonblank and cannot be unknown or mixed")
         fill_time = _ensure_utc(fill_time_utc)
         created_at = _ensure_utc(created_at_utc or datetime.now(UTC))
         return {
             "fill_id": str(fill_id or uuid4()),
             "signal_id": str(signal_id) if signal_id else None,
+            "strategy": strategy,
             "symbol": symbol.upper(),
             "side": normalized_side,
             "quantity": int(quantity),

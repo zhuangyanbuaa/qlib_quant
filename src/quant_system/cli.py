@@ -2784,6 +2784,10 @@ def journal_add_fill(
         typer.Option("--target-price", min=0.01, help="Optional planned target price."),
     ] = None,
     notes: Annotated[str, typer.Option("--notes", help="Human note.")] = "",
+    strategy: Annotated[
+        str | None,
+        typer.Option("--strategy", help="Explicit strategy label for the fill."),
+    ] = None,
 ) -> None:
     """Record a manual broker fill in operations SQLite."""
     settings = get_settings()
@@ -2796,6 +2800,7 @@ def journal_add_fill(
             fill_time_utc=_parse_cli_datetime(fill_time) if fill_time else datetime.now(UTC),
             commission=commission,
             signal_id=signal_id,
+            strategy=strategy,
             stop_price=stop_price,
             target_price=target_price,
             notes=notes,

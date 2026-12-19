@@ -68,6 +68,15 @@ def build_technical_features(
     frame["ma50_slope20"] = grouped["ma50"].transform(
         lambda values: values / values.shift(config.trend_slope_lookback) - 1
     )
+    frame["ma200_slope20"] = grouped["ma200"].transform(
+        lambda values: values / values.shift(config.trend_slope_lookback) - 1
+    )
+    frame["high_close_252"] = grouped["close"].transform(
+        lambda values: values.rolling(252, min_periods=252).max()
+    )
+    frame["high_close_50_prior"] = grouped["close"].transform(
+        lambda values: values.shift(1).rolling(50, min_periods=50).max()
+    )
     frame["rolling_high20"] = grouped["close"].transform(
         lambda values: values.rolling(config.dip_ma, min_periods=config.dip_ma).max()
     )
