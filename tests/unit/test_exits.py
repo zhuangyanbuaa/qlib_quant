@@ -273,3 +273,11 @@ def test_gapped_frame_first_exit_matches_daily_calls_and_future_shuffle() -> Non
             assert run(rule, frame, t=tt, entry=closes[1]) == run(
                 rule, shuffled, t=tt, entry=closes[1]
             ), name
+
+
+@pytest.mark.parametrize("rule", ["chandelier_3", "profit_lock"])
+def test_peak_with_unavailable_atr_is_not_discarded(rule):
+    frame = make_frame([100, 100, 120, 110], atr=[1, 1, np.nan, 1])
+    d = run(RULES[rule], frame, fill=1, t=3, entry=100)
+    assert d.stop_level == 117
+    assert d.exit

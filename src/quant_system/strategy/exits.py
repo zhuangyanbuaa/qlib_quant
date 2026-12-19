@@ -87,22 +87,23 @@ def chandelier(
 ) -> ExitDecision:
     """Stop = highest valid close since fill - k * atr20(t), judged on the close of t.
 
-    Missing or quality-invalid rows are skipped (never filled): they do not enter the highest
-    close, and on such a day t the rule returns ``input_unavailable`` (no exit) carrying the
+    Missing or quality-invalid closes are skipped (never filled) and do not enter the highest
+    close; a valid close counts even when atr20 is unavailable that day, and on such a day t
+    the rule returns ``input_unavailable`` (no exit) carrying the
     stop of the latest valid session. Later valid sessions are judged normally.
     """
     fill, now = _positions(frame, fill_session, t)
     close, atr = _series(frame, "close"), _series(frame, "atr20")
     ok = _valid(close, atr)
     held = now - fill
-    window = np.flatnonzero(ok[fill : now + 1]) + fill
-    if len(window) == 0 or window[-1] != now:
+    closes = np.flatnonzero(np.isfinite(close[fill : now + 1])) + fill
+    usable = np.flatnonzero(ok[fill : now + 1]) + fill
+    if len(usable) == 0 or usable[-1] != now:
         level = None
-        if len(window):
-            last = window[-1]
-            level = float(np.max(close[window]) - k * atr[last])
+        if len(usable):
+            level = float(np.max(close[closes]) - k * atr[usable[-1]])
         return _unavailable(level, held, max_hold)
-    stop = float(np.max(close[window]) - k * atr[now])
+    stop = float(np.max(close[closes]) - k * atr[now])
     if close[now] < stop:
         return ExitDecision(True, f"chandelier_{k:g}", stop)
     return _with_max_hold(ExitDecision(False, "hold", stop), held, max_hold)
@@ -158,10 +159,11 @@ def profit_lock(
     ok = _valid(close, atr)
     stop, high, seen = entry_fill_price - risk, -np.inf, False
     for i in range(fill, now + 1):
+        if np.isfinite(close[i]):
+            high = max(high, close[i])
         if not ok[i]:
             continue
         seen = True
-        high = max(high, close[i])
         if high >= entry_fill_price + 2 * risk:
             stop = max(stop, entry_fill_price)
         if high >= entry_fill_price + 4 * risk:
