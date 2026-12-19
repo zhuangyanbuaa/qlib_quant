@@ -87,7 +87,7 @@ def build_features(prices: pd.DataFrame, sessions: pd.DatetimeIndex) -> pd.DataF
         breadth_symbols=CONFIG.breadth_members,
         rank_change_lookback=CONFIG.rank_change_lookback,
     )
-    risk = build_risk_appetite_features(prices)
+    risk = build_risk_appetite_features(prices, sessions=sessions)
     merged = strength.merge(technical, on=["session_date_ny", "symbol"], how="left")
     return merged.merge(risk, on="session_date_ny", how="left")
 

@@ -111,15 +111,20 @@ def test_profit_lock_warmup_changes_r() -> None:
 
 def test_hold_and_max_hold_boundaries() -> None:
     frame = make_frame([100] * 260)
-    assert not run(RULES["hold_5"], frame, fill=1, t=5).exit
-    d = run(RULES["hold_5"], frame, fill=1, t=6)
+    # The decision at t fills at t+1, so exit fill - entry fill == N sessions.
+    assert not run(RULES["hold_5"], frame, fill=1, t=4).exit
+    d = run(RULES["hold_5"], frame, fill=1, t=5)
     assert d.exit and d.reason == "hold_5" and d.stop_level is None
-    assert not run(ma50_break, frame, fill=1, t=252).exit
-    d = run(ma50_break, frame, fill=1, t=253)
+    assert not run(ma50_break, frame, fill=1, t=251).exit
+    d = run(ma50_break, frame, fill=1, t=252)
     assert d.exit and d.reason == "max_hold"
-    assert run(RULES["hold_252"], frame, fill=1, t=253).reason == "hold_252"
-    assert run(RULES["chandelier_3"], frame, fill=1, t=253).reason == "max_hold"
-    assert run(profit_lock, frame, fill=1, t=253).reason == "max_hold"
+    assert not run(RULES["hold_252"], frame, fill=1, t=251).exit
+    assert run(RULES["hold_252"], frame, fill=1, t=252).reason == "hold_252"
+    assert run(RULES["chandelier_3"], frame, fill=1, t=252).reason == "max_hold"
+    assert run(profit_lock, frame, fill=1, t=252).reason == "max_hold"
+    for name, n in (("hold_5", 5), ("hold_252", 252)):
+        found = first_exit(name, 100.0, day(frame, 0), day(frame, 1), frame)
+        assert found.t == day(frame, n)
 
 
 def test_rule_reason_beats_max_hold() -> None:
@@ -216,15 +221,17 @@ def test_profit_lock_keeps_raising_after_missing_row() -> None:
     assert run(profit_lock, frame, t=4).exit
 
 
-def test_ma50_break_counts_valid_sessions_across_a_gap() -> None:
+def test_ma50_break_needs_two_adjacent_valid_sessions() -> None:
     frame = gap(make_frame([101, 101, 99, 100, 99], ma50=100.0), 3)
     d = run(ma50_break, frame, fill=1, t=3)
     assert not d.exit and d.reason == "input_unavailable" and d.stop_level is None
-    d = run(ma50_break, frame, fill=1, t=4)
-    assert d.exit and d.reason == "ma50_break"
-    # a gap does not count as a break either
-    frame = gap(make_frame([101, 101, 99, 100, 101], ma50=100.0), 3)
-    assert not run(ma50_break, frame, fill=1, t=4).exit
+    d = run(ma50_break, frame, fill=1, t=4)  # breaks on both sides of the gap are not adjacent
+    assert not d.exit and d.reason == "hold"
+    plain = make_frame([101, 101, 99, 99, 99], ma50=100.0)
+    assert not run(ma50_break, plain, fill=1, t=2).exit
+    assert run(ma50_break, plain, fill=1, t=3).reason == "ma50_break"
+    found, _ = scan_exit("ma50_break", 100.0, day(frame, 0), day(frame, 1), frame)
+    assert found is None
 
 
 def test_profit_lock_missing_signal_row_is_rule_unavailable_not_held_to_cap() -> None:
@@ -236,10 +243,10 @@ def test_profit_lock_missing_signal_row_is_rule_unavailable_not_held_to_cap() ->
 
 
 def test_max_hold_uses_session_index_even_on_missing_row() -> None:
-    frame = gap(make_frame([100] * 260), 253)
-    d = run(RULES["chandelier_3"], frame, fill=1, t=253)
+    frame = gap(make_frame([100] * 260), 252)
+    d = run(RULES["chandelier_3"], frame, fill=1, t=252)
     assert d.exit and d.reason == "max_hold"
-    assert not run(RULES["chandelier_3"], frame, fill=1, t=252).exit
+    assert not run(RULES["chandelier_3"], frame, fill=1, t=251).exit
 
 
 def test_gapped_frame_first_exit_matches_daily_calls_and_future_shuffle() -> None:

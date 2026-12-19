@@ -73,7 +73,13 @@ def test_fixture_bars_to_exit_study_json(tmp_path) -> None:
     assert set(prices["symbol"]) == set(SYMBOLS)
 
     features = build_technical_features(prices, benchmark_symbol="SPY")
-    params = StudyParams(cooldown_sessions=5, max_hold=252, slippage=0.0005, commission=0.0002)
+    params = StudyParams(
+        cooldown_sessions=5,
+        max_hold=252,
+        slippage=0.0005,
+        commission=0.0002,
+        entry_start=date(2019, 1, 1),
+    )
     report, trades = run_exit_study(features, POPULATIONS, params, "smoke-snapshot")
     write_report(report, trades, tmp_path / "reports" / "exit_study" / "smoke")
 

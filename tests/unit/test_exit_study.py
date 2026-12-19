@@ -110,8 +110,8 @@ def test_cooldown_blocks_reentry_for_five_sessions() -> None:
     trades, _, _ = run("hold_5", frame, sessions, replace(PARAMS, data_end=sessions[-1].date()))
     fills = [sessions.get_loc(pd.Timestamp(t["fill_session"])) for t in trades[:3]]
     exits = [sessions.get_loc(pd.Timestamp(t["exit_fill_session"])) for t in trades[:3]]
-    assert fills[0] == 1 and exits[0] == 7  # held 5 sessions, decided at 6, filled at 7
-    assert fills[1] - exits[0] == 6  # signal 12 = exit fill + 5, fill at 13
+    assert fills[0] == 1 and exits[0] == 6  # exit fill is exactly 5 sessions after entry fill
+    assert fills[1] - exits[0] == 6  # signal 11 = exit fill + 5, fill at 12
     longer = replace(PARAMS, cooldown_sessions=9, data_end=sessions[-1].date())
     again, _, _ = run("hold_5", frame, sessions, longer)
     assert sessions.get_loc(pd.Timestamp(again[1]["fill_session"])) - exits[0] == 10
@@ -126,9 +126,9 @@ def test_missing_bar_keeps_session_index_and_is_unavailable() -> None:
     assert (aligned["session_date_ny"] == sessions).all()
     assert aligned.loc[5, "close"] == 101.0
     trades, _, _ = run("hold_5", frame, sessions, end_params(sessions))
-    first = trades[0]  # entry at 1; five calendar sessions later is 6 even though row 4 is missing
-    assert first["exit_signal_session"] == sessions[6].date().isoformat()
-    assert first["exit_fill_session"] == sessions[7].date().isoformat()
+    first = trades[0]  # entry at 1; exit fill is exactly 5 sessions later despite missing row 4
+    assert first["exit_signal_session"] == sessions[5].date().isoformat()
+    assert first["exit_fill_session"] == sessions[6].date().isoformat()
 
 
 def test_quality_failing_row_is_not_filled_or_forward_filled() -> None:
@@ -191,7 +191,13 @@ POPULATIONS = {
 
 def study(prices: pd.DataFrame):
     features = build_technical_features(prices, benchmark_symbol="SPY")
-    params = StudyParams(cooldown_sessions=5, max_hold=252, slippage=0.0005, commission=0.0002)
+    params = StudyParams(
+        cooldown_sessions=5,
+        max_hold=252,
+        slippage=0.0005,
+        commission=0.0002,
+        entry_start=date(2019, 7, 1),
+    )
     return run_exit_study(features, POPULATIONS, params, "snap-1")
 
 
@@ -415,3 +421,56 @@ def run_with_counts(rule, frame, sessions):
     params = end_params(sessions)
     aligned = align_to_sessions(frame, sessions)
     return simulate_rule("XYZ", aligned, rule, params, "s", study_window(aligned, params))
+
+
+# --- dev coverage gate -----------------------------------------------------------------------
+
+
+COVERAGE_PARAMS = StudyParams(
+    cooldown_sessions=5,
+    max_hold=252,
+    slippage=0.0005,
+    commission=0.0002,
+    entry_start=date(2019, 7, 1),
+)
+
+
+def coverage_study(prices: pd.DataFrame, members=("SPY", "XYZ", "LATE", "EARLY", "STALE")):
+    populations = {"etfs": members, "basket_b": ("XYZ",), "basket_a": (), "semiconductors": ()}
+    features = build_technical_features(prices, benchmark_symbol="SPY")
+    return run_exit_study(features, populations, COVERAGE_PARAMS, "snap-1")
+
+
+def test_symbols_without_dev_coverage_are_reported_and_counted_in_the_share() -> None:
+    prices = make_prices(11).assign(is_stale=False)
+    day = prices["session_date_ny"].dt.date
+    base = prices[prices["symbol"] == "XYZ"]
+    late = base[base["session_date_ny"] >= pd.Timestamp("2019-06-01")].assign(symbol="LATE")
+    early = base[base["session_date_ny"] <= pd.Timestamp("2020-06-30")].assign(symbol="EARLY")
+    stale = base.assign(symbol="STALE")
+    stale.loc[stale["session_date_ny"] > pd.Timestamp("2020-12-01"), "is_stale"] = True
+    prices = pd.concat([prices, late, early, stale], ignore_index=True)
+    assert (day <= DEV_DATA_END).any()
+
+    report, trades = coverage_study(prices)
+
+    reasons = {i["symbol"]: i["reason"] for i in report["insufficient_coverage"]}
+    assert reasons == {"LATE": "late_start", "EARLY": "early_end", "STALE": "early_end"}
+    assert not set(trades["symbol"]) & set(reasons)
+    cell = report["evaluation"]["etfs"]["ma50_break"]
+    assert {e["symbol"] for e in cell["excluded"]} >= set(reasons)
+    assert cell["eligible_share"] <= 2 / 5
+    assert not cell["eligible_ok"]
+    forced = trades[trades["forced_dev_end"]]
+    last_dev = pd.Timestamp(DEV_DATA_END)
+    assert (pd.to_datetime(forced["exit_fill_session"]) == last_dev).all()
+
+
+def test_gap_does_not_leak_into_ma50_used_by_the_study() -> None:
+    prices = make_prices(12)
+    gapped = prices.drop(index=prices.index[(prices["symbol"] == "XYZ")][[100, 300]])
+    full = coverage_study(prices, ("SPY", "XYZ"))[1]
+    holed = coverage_study(gapped, ("SPY", "XYZ"))[1]
+    # a missing bar makes the windows spanning it unavailable, so histories differ
+    assert not full.equals(holed)
+    assert not holed.empty

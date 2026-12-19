@@ -16,8 +16,13 @@ _QUALITY_COLUMNS = (
 RISK_SYMBOLS = ("^VIX", "^VIX3M", "HYG", "IEF")
 
 
-def build_risk_appetite_features(prices: pd.DataFrame) -> pd.DataFrame:
-    """Return one row per input session; pass the full session history to retain gaps."""
+def build_risk_appetite_features(
+    prices: pd.DataFrame, *, sessions: pd.DatetimeIndex
+) -> pd.DataFrame:
+    """Return one row per exchange session; a session without a valid input is NaN, not skipped.
+
+    ``credit_ratio_ma50`` needs 50 calendar-consecutive valid sessions.
+    """
     columns = {"symbol", "session_date_ny", "close"}
     missing = columns - set(prices.columns)
     if missing:
@@ -27,7 +32,11 @@ def build_risk_appetite_features(prices: pd.DataFrame) -> pd.DataFrame:
     frame = prices.loc[:, keep].copy()
     frame["symbol"] = frame["symbol"].astype("string").str.upper()
     frame["session_date_ny"] = pd.to_datetime(frame["session_date_ny"])
-    sessions = pd.DatetimeIndex(frame["session_date_ny"].unique()).sort_values()
+    if sessions.hasnans or not sessions.is_unique or not sessions.is_monotonic_increasing:
+        raise ValueError("sessions must be unique, increasing, and nonmissing")
+    sessions = pd.DatetimeIndex(sessions)
+    if sessions.tz is not None:
+        sessions = sessions.tz_localize(None)
     # Bars failing the quality mask count as missing but keep their session row.
     valid = frame.loc[price_quality_mask(frame)]
     closes = (
