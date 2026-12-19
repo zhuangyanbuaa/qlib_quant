@@ -11,6 +11,7 @@ from quant_system.strategy.exits import (
     ma50_break,
     mfe,
     profit_lock,
+    scan_exit,
 )
 
 
@@ -175,3 +176,93 @@ def test_direct_rule_functions_exposed() -> None:
     frame = make_frame([100, 100, 100], atr=1.0)
     assert not chandelier(3, 100.0, day(frame, 0), day(frame, 1), frame, day(frame, 2)).exit
     assert not hold_n(5, 100.0, day(frame, 0), day(frame, 1), frame, day(frame, 2)).exit
+
+
+def gap(frame, *rows):
+    frame = frame.copy()
+    frame.loc[list(rows), ["close", "ma50", "atr20"]] = np.nan
+    return frame
+
+
+def test_chandelier_survives_missing_row_and_triggers_later() -> None:
+    frame = gap(make_frame([100, 110, 104, 104, 103.99], atr=2.0), 2)
+    d = run(RULES["chandelier_3"], frame, t=2)
+    assert not d.exit and d.reason == "input_unavailable" and d.stop_level == 104.0
+    d = run(RULES["chandelier_3"], frame, t=4)
+    assert d.exit and d.reason == "chandelier_3" and d.stop_level == 104.0
+
+
+def test_chandelier_hc_ignores_missing_and_invalid_rows() -> None:
+    frame = make_frame([100, 100, 150, 100, 95], atr=2.0)
+    frame["is_stale"] = [False, False, True, False, False]
+    assert run(RULES["chandelier_3"], frame, t=4).stop_level == 94.0  # 150 excluded
+    d = run(RULES["chandelier_3"], gap(make_frame([100, 100, 100], atr=2.0), 1), t=1, fill=1)
+    assert d.reason == "input_unavailable" and d.stop_level is None
+
+
+def test_missing_day_keeps_previous_stop_and_does_not_exit() -> None:
+    frame = gap(make_frame([100, 100, 108, 90, 90], atr=2.0), 3)
+    before = run(profit_lock, frame, t=2)
+    d = run(profit_lock, frame, t=3)
+    assert not d.exit and d.reason == "input_unavailable" and d.stop_level == before.stop_level
+    assert run(profit_lock, frame, t=4).exit
+
+
+def test_profit_lock_keeps_raising_after_missing_row() -> None:
+    # R=4; HC 116 after the gap reaches +4R -> stop 110
+    frame = gap(make_frame([100, 100, 100, 116, 109.9], atr=2.0), 2)
+    assert run(profit_lock, frame, t=2).stop_level == 96.0
+    assert run(profit_lock, frame, t=3).stop_level == 110.0
+    assert run(profit_lock, frame, t=4).exit
+
+
+def test_ma50_break_counts_valid_sessions_across_a_gap() -> None:
+    frame = gap(make_frame([101, 101, 99, 100, 99], ma50=100.0), 3)
+    d = run(ma50_break, frame, fill=1, t=3)
+    assert not d.exit and d.reason == "input_unavailable" and d.stop_level is None
+    d = run(ma50_break, frame, fill=1, t=4)
+    assert d.exit and d.reason == "ma50_break"
+    # a gap does not count as a break either
+    frame = gap(make_frame([101, 101, 99, 100, 101], ma50=100.0), 3)
+    assert not run(ma50_break, frame, fill=1, t=4).exit
+
+
+def test_profit_lock_missing_signal_row_is_rule_unavailable_not_held_to_cap() -> None:
+    frame = gap(make_frame([100] * 300, atr=2.0), 0)
+    d = run(profit_lock, frame, signal=0, fill=1, t=5)
+    assert not d.exit and d.reason == "rule_unavailable"
+    found, _ = scan_exit(profit_lock, 100.0, day(frame, 0), day(frame, 1), frame)
+    assert found.reason == "rule_unavailable" and found.t == day(frame, 1)
+
+
+def test_max_hold_uses_session_index_even_on_missing_row() -> None:
+    frame = gap(make_frame([100] * 260), 253)
+    d = run(RULES["chandelier_3"], frame, fill=1, t=253)
+    assert d.exit and d.reason == "max_hold"
+    assert not run(RULES["chandelier_3"], frame, fill=1, t=252).exit
+
+
+def test_gapped_frame_first_exit_matches_daily_calls_and_future_shuffle() -> None:
+    rng = np.random.default_rng(5)
+    closes = 100 + rng.normal(0, 3, 120).cumsum()
+    frame = gap(make_frame(closes, atr=2.0, ma50=100.0), 7, 8, 30, 55)
+    for name, rule in RULES.items():
+        found, missing = scan_exit(name, closes[1], day(frame, 0), day(frame, 1), frame)
+        expected, days = None, 0
+        for i in range(1, len(frame)):
+            d = run(rule, frame, t=i, entry=closes[1])
+            days += d.reason == "input_unavailable"
+            if d.exit:
+                expected = (day(frame, i), d.reason, d.stop_level)
+                break
+        assert (found and (found.t, found.reason, found.stop_level)) == (expected or None), name
+        assert missing == days, name
+    t = 40
+    shuffled = frame.copy()
+    tail = shuffled.iloc[t + 1 :].drop(columns="session_date_ny").sample(frac=1, random_state=2)
+    shuffled.loc[shuffled.index[t + 1 :], ["close", "ma50", "atr20"]] = tail.to_numpy()
+    for name, rule in RULES.items():
+        for tt in range(1, t + 1):
+            assert run(rule, frame, t=tt, entry=closes[1]) == run(
+                rule, shuffled, t=tt, entry=closes[1]
+            ), name

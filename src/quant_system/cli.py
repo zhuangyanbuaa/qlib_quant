@@ -14,6 +14,14 @@ from typer.core import TyperGroup
 
 from quant_system import __version__
 from quant_system.backtest.daily_scan import run_daily_scan_research
+from quant_system.backtest.exit_study import (
+    DEV_DATA_END,
+    DEV_ENTRY_START,
+    StudyParams,
+    run_exit_study,
+    study_populations,
+    write_report,
+)
 from quant_system.backtest.levels_validation import prepare_features, run_levels_validation
 from quant_system.backtest.panic_report import run_panic_report
 from quant_system.backtest.routed_report import run_routed_report
@@ -113,6 +121,7 @@ from quant_system.universe.config import (
     backtest_core_backfill_symbols,
     load_backtest_core_config,
     load_daily_digest_config,
+    load_rotation_config,
     load_sector_signal_map,
     load_watchlist_config,
     resolve_signal_etf,
@@ -1339,6 +1348,61 @@ def backtest_levels_validation(
         progress=lambda message: typer.echo(message, err=True),
     )
     typer.echo(json.dumps({"verdict": report["checkpoint_2b"], "report": str(out_dir)}, indent=2))
+
+
+@backtest_app.command("exit-study")
+def backtest_exit_study(
+    snapshot_run_id: Annotated[str, typer.Option("--snapshot-run-id", help="Price snapshot id.")],
+    period: Annotated[str, typer.Option("--period", help="Only dev is implemented.")] = "dev",
+    output_dir: Annotated[
+        Path | None,
+        typer.Option("--output-dir", help="Default: data/reports/exit_study/<snapshot-run-id>/."),
+    ] = None,
+) -> None:
+    """R1.2 exit study on the dev period (entries 2010-03-01..2019-12-31, bars to 2020-12-31)."""
+    if period != "dev":
+        raise typer.BadParameter("only --period dev is implemented")
+    settings = get_settings()
+    data_dir = settings.resolved_data_dir
+    manifest_path = data_dir / "research" / "price_snapshots" / snapshot_run_id / "manifest.json"
+    if not manifest_path.exists():
+        raise typer.BadParameter(f"unknown snapshot: {snapshot_run_id}")
+    rotation = load_rotation_config()
+    core = load_backtest_core_config(sector_map=load_sector_signal_map())
+    members = [(m.symbol, m.sector, m.basket) for m in core.symbols]
+    populations = study_populations(rotation, members)
+    symbols = tuple(dict.fromkeys(s for members in populations.values() for s in members))
+    features = load_feature_history(
+        repository=ParquetRepository(data_dir),
+        database_path=data_dir / "db" / "exit_study.duckdb",
+        symbols=symbols,
+        benchmark_symbol="SPY",
+        start=DEV_ENTRY_START,
+        end=DEV_DATA_END,
+        warmup_calendar_days=6000,
+        snapshot_run_id=snapshot_run_id,
+        critical_gap_policy="block_session",
+    )
+    report, trades = run_exit_study(
+        features,
+        populations,
+        StudyParams.from_config(rotation),
+        snapshot_run_id,
+        meta={"rotation_version": rotation.version, "core_version": core.version},
+        progress=lambda message: typer.echo(message, err=True),
+    )
+    out_dir = output_dir or data_dir / "reports" / "exit_study" / snapshot_run_id
+    write_report(report, trades, out_dir)
+    typer.echo(
+        json.dumps(
+            {
+                "chosen": report["selection"]["chosen"],
+                "multiple_comparisons": report["meta"]["multiple_comparisons"],
+                "report": str(out_dir),
+            },
+            indent=2,
+        )
+    )
 
 
 @backtest_app.command("signals")

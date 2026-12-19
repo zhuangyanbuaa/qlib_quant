@@ -61,9 +61,17 @@ def _with_max_hold(decision: ExitDecision, held: int, max_hold: int) -> ExitDeci
     return decision
 
 
-def _highest_close(close: np.ndarray, fill: int, now: int) -> float:
-    window = close[fill : now + 1]
-    return float(np.max(window)) if np.isfinite(window).all() else float("nan")
+INPUT_UNAVAILABLE = "input_unavailable"
+RULE_UNAVAILABLE = "rule_unavailable"
+
+
+def _valid(*arrays: np.ndarray) -> np.ndarray:
+    return np.isfinite(np.vstack(arrays)).all(axis=0)
+
+
+def _unavailable(level: float | None, held: int, max_hold: int) -> ExitDecision:
+    """Missing/invalid row today: no exit, previous stop kept; the max_hold cap still applies."""
+    return _with_max_hold(ExitDecision(False, INPUT_UNAVAILABLE, level), held, max_hold)
 
 
 def chandelier(
@@ -76,14 +84,27 @@ def chandelier(
     *,
     max_hold: int = MAX_HOLD_SESSIONS,
 ) -> ExitDecision:
+    """Stop = highest valid close since fill - k * atr20(t), judged on the close of t.
+
+    Missing or quality-invalid rows are skipped (never filled): they do not enter the highest
+    close, and on such a day t the rule returns ``input_unavailable`` (no exit) carrying the
+    stop of the latest valid session. Later valid sessions are judged normally.
+    """
     fill, now = _positions(frame, fill_session, t)
     close, atr = _series(frame, "close"), _series(frame, "atr20")
-    high = _highest_close(close, fill, now)
-    stop = high - k * atr[now]
-    if np.isfinite(stop) and close[now] < stop:
-        return ExitDecision(True, f"chandelier_{k:g}", float(stop))
-    level = float(stop) if np.isfinite(stop) else None
-    return _with_max_hold(ExitDecision(False, "hold", level), now - fill, max_hold)
+    ok = _valid(close, atr)
+    held = now - fill
+    window = np.flatnonzero(ok[fill : now + 1]) + fill
+    if len(window) == 0 or window[-1] != now:
+        level = None
+        if len(window):
+            last = window[-1]
+            level = float(np.max(close[window]) - k * atr[last])
+        return _unavailable(level, held, max_hold)
+    stop = float(np.max(close[window]) - k * atr[now])
+    if close[now] < stop:
+        return ExitDecision(True, f"chandelier_{k:g}", stop)
+    return _with_max_hold(ExitDecision(False, "hold", stop), held, max_hold)
 
 
 def ma50_break(
@@ -95,13 +116,21 @@ def ma50_break(
     *,
     max_hold: int = MAX_HOLD_SESSIONS,
 ) -> ExitDecision:
+    """Exit when the last two valid sessions since fill both closed below ma50.
+
+    "Two consecutive days" counts valid sessions only: a missing row in between neither
+    breaks nor adds to the streak. On a missing day t the result is ``input_unavailable``.
+    """
     fill, now = _positions(frame, fill_session, t)
     close, ma50 = _series(frame, "close"), _series(frame, "ma50")
-    if now - 1 >= fill:
-        below = close[now - 1 : now + 1] < ma50[now - 1 : now + 1]
-        if below.all():
-            return ExitDecision(True, "ma50_break", None)
-    return _with_max_hold(ExitDecision(False, "hold", None), now - fill, max_hold)
+    ok = _valid(close, ma50)
+    held = now - fill
+    if not ok[now]:
+        return _unavailable(None, held, max_hold)
+    valid = np.flatnonzero(ok[fill : now + 1]) + fill
+    if len(valid) >= 2 and (close[valid[-2:]] < ma50[valid[-2:]]).all():
+        return ExitDecision(True, "ma50_break", None)
+    return _with_max_hold(ExitDecision(False, "hold", None), held, max_hold)
 
 
 def profit_lock(
@@ -113,24 +142,35 @@ def profit_lock(
     *,
     max_hold: int = MAX_HOLD_SESSIONS,
 ) -> ExitDecision:
+    """Initial stop entry - R, breakeven at +2R, 3 * atr trail from +4R; R = 2 * atr20(signal).
+
+    If the signal session row is unavailable (or R <= 0) the rule cannot be evaluated for the
+    trade and returns ``rule_unavailable`` (no exit; callers must not trade it). Otherwise the
+    stop only advances on valid sessions; on a missing day t the result is
+    ``input_unavailable`` carrying the stop reached at the latest valid session.
+    """
     fill, now = _positions(frame, fill_session, t)
     close, atr = _series(frame, "close"), _series(frame, "atr20")
     risk = 2.0 * atr[locate_session(frame, signal_session)]
     if not np.isfinite(risk) or risk <= 0:
-        return ExitDecision(False, "unavailable", None)
-    stop = entry_fill_price - risk
-    high = -np.inf
+        return ExitDecision(False, RULE_UNAVAILABLE, None)
+    ok = _valid(close, atr)
+    stop, high, seen = entry_fill_price - risk, -np.inf, False
     for i in range(fill, now + 1):
-        if not np.isfinite(close[i]):
-            return ExitDecision(False, "unavailable", None)
+        if not ok[i]:
+            continue
+        seen = True
         high = max(high, close[i])
         if high >= entry_fill_price + 2 * risk:
             stop = max(stop, entry_fill_price)
-        if high >= entry_fill_price + 4 * risk and np.isfinite(atr[i]):
+        if high >= entry_fill_price + 4 * risk:
             stop = max(stop, high - 3 * atr[i])
+    held = now - fill
+    if not ok[now]:
+        return _unavailable(float(stop) if seen else None, held, max_hold)
     if close[now] < stop:
         return ExitDecision(True, "profit_lock", float(stop))
-    return _with_max_hold(ExitDecision(False, "hold", float(stop)), now - fill, max_hold)
+    return _with_max_hold(ExitDecision(False, "hold", float(stop)), held, max_hold)
 
 
 def hold_n(
@@ -160,6 +200,33 @@ RULES: dict[str, ExitRule] = {
 }
 
 
+def scan_exit(
+    rule: str | ExitRule,
+    entry_fill_price: float,
+    signal_session,
+    fill_session,
+    frame: pd.DataFrame,
+) -> tuple[FirstExit | None, int]:
+    """Walk forward from fill_session calling the same rule function; first exit wins.
+
+    Returns (first exit, number of input_unavailable days seen up to and including it). A
+    ``rule_unavailable`` decision ends the walk as FirstExit(reason="rule_unavailable"): the
+    rule cannot be applied to this trade at all.
+    """
+    function = RULES[rule] if isinstance(rule, str) else rule
+    sessions = pd.to_datetime(frame["session_date_ny"])
+    start = locate_session(frame, fill_session)
+    missing = 0
+    for position in range(start, len(frame)):
+        t = sessions.iloc[position]
+        decision = function(entry_fill_price, signal_session, fill_session, frame, t)
+        if decision.reason == INPUT_UNAVAILABLE:
+            missing += 1
+        if decision.exit or decision.reason == RULE_UNAVAILABLE:
+            return FirstExit(t, decision.reason, decision.stop_level), missing
+    return None, missing
+
+
 def first_exit(
     rule: str | ExitRule,
     entry_fill_price: float,
@@ -167,16 +234,7 @@ def first_exit(
     fill_session,
     frame: pd.DataFrame,
 ) -> FirstExit | None:
-    """Walk forward from fill_session calling the same rule function; first exit wins."""
-    function = RULES[rule] if isinstance(rule, str) else rule
-    sessions = pd.to_datetime(frame["session_date_ny"])
-    start = locate_session(frame, fill_session)
-    for position in range(start, len(frame)):
-        t = sessions.iloc[position]
-        decision = function(entry_fill_price, signal_session, fill_session, frame, t)
-        if decision.exit:
-            return FirstExit(t, decision.reason, decision.stop_level)
-    return None
+    return scan_exit(rule, entry_fill_price, signal_session, fill_session, frame)[0]
 
 
 def mfe(entry_fill_price: float, highest_close: float) -> float:
