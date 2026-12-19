@@ -97,3 +97,28 @@ def test_relative_return_uses_same_date_benchmark() -> None:
     assert np.isclose(latest["return60"], 0.2)
     assert np.isclose(latest["benchmark_return60"], 0.1)
     assert np.isclose(latest["relative_return60"], 0.1)
+
+
+def test_rotation_technical_windows_are_causal_and_per_symbol() -> None:
+    prices = pd.concat(
+        [
+            price_frame("QQQ", list(range(1, 254))),
+            price_frame("OTHER", [1000.0] * 253),
+        ],
+        ignore_index=True,
+    )
+    qqq = build_technical_features(prices).query("symbol == 'QQQ'").reset_index(drop=True)
+
+    assert pd.isna(qqq.loc[218, "ma200_slope20"])
+    assert np.isclose(qqq.loc[219, "ma200_slope20"], 120.5 / 100.5 - 1)
+    assert pd.isna(qqq.loc[250, "high_close_252"])
+    assert qqq.loc[251, "high_close_252"] == 252
+    assert pd.isna(qqq.loc[49, "high_close_50_prior"])
+    assert qqq.loc[50, "high_close_50_prior"] == 50
+
+    cutoff = prices["session_date_ny"].unique()[251]
+    shuffled = prices.sort_values("session_date_ny", ascending=False).copy()
+    shuffled.loc[shuffled["session_date_ny"] > cutoff, "close"] = 9999
+    changed = build_technical_features(shuffled).query("symbol == 'QQQ'").reset_index(drop=True)
+    columns = ["ma200_slope20", "high_close_252", "high_close_50_prior"]
+    pd.testing.assert_frame_equal(qqq.loc[:251, columns], changed.loc[:251, columns])

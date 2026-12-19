@@ -1,4 +1,4 @@
-"""Layers must not import the download layer.
+"""Keep ingestion, features, strategy, and decision dependencies directional.
 
 Limitation: only direct imports are checked; transitive dependencies are not.
 """
@@ -7,17 +7,23 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).parents[2] / "src"
-LAYERS = ("strategy", "features", "backtest", "models", "decision", "domain", "storage", "quality")
-BANNED = "quant_system.ingestion"
-
-
-def _banned(name):
-    return name == BANNED or name.startswith(BANNED + ".")
+BANNED_BY_LAYER = {
+    "strategy": ("quant_system.ingestion", "quant_system.decision"),
+    "features": ("quant_system.ingestion", "quant_system.decision"),
+    "backtest": ("quant_system.ingestion",),
+    "models": ("quant_system.ingestion",),
+    "decision": ("quant_system.ingestion",),
+    "domain": ("quant_system.ingestion",),
+    "storage": ("quant_system.ingestion",),
+    "quality": ("quant_system.ingestion",),
+    "ingestion": ("quant_system.strategy", "quant_system.decision"),
+}
 
 
 def violations(source, path):
     parts = list(Path(path).with_suffix("").parts)
     package = parts[parts.index("quant_system") : -1]
+    banned = BANNED_BY_LAYER[package[1]]
     found = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
@@ -31,13 +37,17 @@ def violations(source, path):
             names = [module] + [f"{module}.{alias.name}" for alias in node.names]
         else:
             continue
-        found += [(node.lineno, n) for n in names if _banned(n)]
+        found += [
+            (node.lineno, name)
+            for name in names
+            if any(name == prefix or name.startswith(prefix + ".") for prefix in banned)
+        ]
     return found
 
 
-def test_layers_do_not_import_ingestion():
+def test_layers_respect_import_boundaries():
     bad = []
-    for layer in LAYERS:
+    for layer in BANNED_BY_LAYER:
         files = list((ROOT / "quant_system" / layer).rglob("*.py"))
         assert files, f"no files scanned for layer {layer}"  # guard against silent pass on renames
         for file in files:
@@ -57,3 +67,16 @@ def test_scanner_catches_violations():
     ):
         assert violations(code, path), code
     assert not violations("from quant_system.domain import x\nfrom . import y", path)
+
+
+def test_scanner_applies_layer_specific_boundaries():
+    for layer, statement in (
+        ("strategy", "from quant_system import decision"),
+        ("features", "from ..decision import positions"),
+        ("ingestion", "import quant_system.strategy.sector_rotation"),
+        ("ingestion", "from .. import decision"),
+    ):
+        assert violations(statement, f"src/quant_system/{layer}/x.py"), statement
+
+    assert not violations("from ..strategy import exits", "src/quant_system/decision/x.py")
+    assert not violations("from .prices import PriceBar", "src/quant_system/ingestion/x.py")
