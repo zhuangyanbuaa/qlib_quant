@@ -20,6 +20,7 @@ from quant_system.backtest.exit_study import (
     run_exit_study,
     select_rule,
     simulate_rule,
+    study_symbol,
     study_window,
     to_json,
     trades_payload,
@@ -474,3 +475,45 @@ def test_gap_does_not_leak_into_ma50_used_by_the_study() -> None:
     # a missing bar makes the windows spanning it unavailable, so histories differ
     assert not full.equals(holed)
     assert not holed.empty
+
+
+def test_late_revision_survives_study_preparation():
+    from quant_system.domain.clocks import NyseSessionClock
+    from quant_system.features.point_in_time import build_point_in_time_features
+    from quant_system.features.session_bars import mask_gap_features
+
+    prices = make_prices(7)
+    prices = pd.concat(
+        [prices, prices.query("symbol == 'SPY'").assign(symbol="QQQ")], ignore_index=True
+    )
+    clock = NyseSessionClock()
+    prices["available_at_utc"] = pd.to_datetime(
+        prices["session_date_ny"].dt.date.map(clock.available_at_utc), utc=True
+    )
+    prices["fetched_at_utc"] = prices["available_at_utc"]
+    xyz = prices.query("symbol == 'XYZ'")
+    t = xyz.iloc[110]["session_date_ny"]
+    revision = xyz.iloc[[90]].copy()
+    revision[["open", "high", "low", "close"]] *= 1.5
+    revision["available_at_utc"] = clock.available_at_utc(t.date())
+    revision["fetched_at_utc"] = revision["available_at_utc"]
+
+    features = build_point_in_time_features(
+        pd.concat([prices, revision], ignore_index=True), benchmark_symbol="SPY"
+    )
+    part = features.query("symbol == 'XYZ'")
+    sessions = _calendar(part["session_date_ny"].min().date(), t.date())
+    # the study keeps the point-in-time values (no recompute from revised-away closes)
+    prepared = mask_gap_features(align_to_sessions(part, sessions))
+    expected = part.loc[part["session_date_ny"] == t, "ma50"].item()
+    actual = prepared.loc[prepared["session_date_ny"] == t, "ma50"].item()
+    assert actual == pytest.approx(expected)
+
+
+def test_time_in_market_excludes_exit_open_session():
+    frame, sessions = bars([100.0] * 12, [101.0] * 12)
+    params = replace(PARAMS, entry_end=sessions[1].date(), data_end=sessions[-1].date())
+    item, trades = study_symbol("XYZ", align_to_sessions(frame, sessions), params, "snap")
+    trade = next(t for t in trades if t["rule"] == "hold_5")
+    assert trade["held_sessions"] == 5
+    assert item.in_market["hold_5"] == pytest.approx(5 / 11)

@@ -62,3 +62,37 @@ def prepare_session_bars(
     if not parts:
         return pd.DataFrame(columns=["session_date_ny", "symbol", *BAR_COLUMNS])
     return pd.concat(parts, ignore_index=True)
+
+
+# Sessions (including the current one) that must all be valid for a point-in-time feature.
+GAP_WINDOWS = {
+    "ma50": 50,
+    "ma50_slope20": 70,
+    "ma200": 200,
+    "ma200_slope20": 220,
+    "high_close_252": 252,
+    "high_close_50_prior": 51,
+}
+ATR_RUN = 20
+
+
+def mask_gap_features(frame: pd.DataFrame, *, atr_run: int = ATR_RUN) -> pd.DataFrame:
+    """NaN every feature whose lookback window holds a missing or quality-invalid session.
+
+    ``frame`` is one symbol aligned to the full session index (invalid bars are all-NaN rows) and
+    carries the point-in-time feature values, which are kept as-is wherever the window is clean.
+    atr20 needs ``atr_run`` consecutive valid sessions ending at t. Nothing is recomputed.
+    """
+    out = frame.copy()
+    valid = np.isfinite(out["close"].to_numpy(float))
+    run = np.zeros(len(out), dtype=int)
+    count = 0
+    for i, ok in enumerate(valid):
+        count = count + 1 if ok else 0
+        run[i] = count
+    for column, window in GAP_WINDOWS.items():
+        if column in out:
+            out.loc[run < window, column] = np.nan
+    if "atr20" in out:
+        out.loc[run < atr_run, "atr20"] = np.nan
+    return out

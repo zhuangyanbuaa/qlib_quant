@@ -87,3 +87,19 @@ def test_stale_bar_does_not_contaminate_rolling_highs() -> None:
         prepare_session_bars(longer, longer_sessions), benchmark_symbol="XYZ"
     ).iloc[-1]
     assert tail["high_close_252"] == 100.0 and tail["high_close_50_prior"] == 100.0
+
+
+def test_mask_gap_features_blanks_windows_spanning_a_gap():
+    from quant_system.features.session_bars import mask_gap_features
+
+    n = 80
+    frame = pd.DataFrame(
+        {"close": np.arange(1.0, n + 1), "ma50": 1.0, "ma50_slope20": 1.0, "atr20": 1.0}
+    )
+    frame.loc[40, "close"] = np.nan
+    out = mask_gap_features(frame)
+    assert out["atr20"].iloc[:19].isna().all() and out["atr20"].iloc[19:40].notna().all()
+    assert out["atr20"].iloc[40:60].isna().all() and out["atr20"].iloc[60:].notna().all()
+    assert out["ma50"].isna().all()
+    assert out["ma50_slope20"].isna().all()
+    assert frame["atr20"].notna().all()

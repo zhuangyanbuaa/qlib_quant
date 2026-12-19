@@ -24,8 +24,7 @@ import pandas as pd
 from quant_system.backtest.levels_validation import bootstrap_diff, by_quarter
 from quant_system.backtest.signal_outcomes import buy_fill, sell_fill
 from quant_system.domain.clocks import NyseSessionClock
-from quant_system.features.session_bars import prepare_session_bars
-from quant_system.features.technical import build_technical_features
+from quant_system.features.session_bars import mask_gap_features
 from quant_system.quality.prices import price_quality_mask
 from quant_system.settings import PROJECT_ROOT
 from quant_system.strategy.config import load_trend_pullback_config
@@ -310,7 +309,7 @@ def study_symbol(
         unavailable[rule] = counts["rule_unavailable_trades"]
         returns[rule] = ret[sl]
         trips[rule] = len(trades)
-        held[rule] = sum(t["held_sessions"] + 1 for t in trades) / len(dates)
+        held[rule] = sum(t["held_sessions"] for t in trades) / len(dates)
         rows.extend(trades)
     return SymbolSeries(symbol, dates, returns, trips, held, missing_days, unavailable), rows
 
@@ -607,9 +606,7 @@ def run_exit_study(
             continue
         first = pd.to_datetime(part["session_date_ny"]).min().date()
         sessions = _calendar(first, params.data_end)
-        bars = prepare_session_bars(part, sessions)
-        features_ = build_technical_features(bars, benchmark_symbol=symbol)
-        aligned = features_[["session_date_ny", *FEATURE_COLUMNS]].reset_index(drop=True)
+        aligned = mask_gap_features(align_to_sessions(part, sessions))
         reason = coverage_gap(aligned, params)
         if reason is not None:
             insufficient.append({"symbol": symbol, "reason": reason})
