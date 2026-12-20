@@ -1,0 +1,24 @@
+# Federal Register documents (Track B1.3). Display and forward log only; no rule may read it.
+# No API key. Page size 1000 was accepted in a live test (2026-12-20); the documented
+# limit and rate limit are unverified, so the budget below is conservative.
+provider: federal_register
+calls_per_minute: 10
+daily_call_budget: 30
+timeout_seconds: 30
+per_page: 1000
+first_run_lookback_days: 365
+overlap_days: 7
+stale_after_days: 7
+retry:
+  attempts: 2
+verified_at: 2026-12-20
+source_urls:
+  - https://www.federalregister.gov/developers/documentation/api/v1
+# One request series per query. `terms` expands to one query per term (conditions[term] takes
+# a single search string). Type codes: RULE, PRORULE, NOTICE, PRESDOCU.
+queries:
+  - name: bis_all
+    agencies: [industry-and-security-bureau]
+  - name: semiconductor_terms
+    terms: [semiconductor, export controls, tariff semiconductor]
+    types: [RULE, PRORULE, PRESDOCU]

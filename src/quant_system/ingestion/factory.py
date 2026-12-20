@@ -4,6 +4,9 @@ from datetime import UTC, datetime
 
 from quant_system.ingestion.alpha_vantage import AlphaVantageNewsAdapter
 from quant_system.ingestion.budgets import SQLiteDailyCallBudget
+from quant_system.ingestion.earnings_calendar import AllOfBudget, EarningsCalendarAdapter
+from quant_system.ingestion.federal_register import FederalRegisterAdapter
+from quant_system.ingestion.fred import FredAdapter
 from quant_system.ingestion.news import NewsUpdateConfig, NewsUpdateService
 from quant_system.ingestion.prices import PriceUpdateService
 from quant_system.ingestion.reliability import (
@@ -126,3 +129,50 @@ def build_price_service(settings, config, repository):
         report_directory=settings.resolved_data_dir / "reports" / "quality",
         config=config.to_update_config(),
     )
+
+
+def build_fred_adapter(settings, config, transport=None):
+    """Guarded FRED adapter; the caller must have verified that a key is configured."""
+    provider = FredAdapter(
+        api_key=settings.fred_api_key.get_secret_value() if settings.fred_api_key else "",
+        timeout_seconds=config.timeout_seconds,
+        page_limit=config.page_limit,
+        transport=transport,
+    )
+    provider.guard = build_guard(settings, provider, config)
+    return provider
+
+
+def build_federal_register_adapter(settings, config, transport=None):
+    """Guarded Federal Register adapter (no key needed)."""
+    provider = FederalRegisterAdapter(
+        per_page=config.per_page, timeout_seconds=config.timeout_seconds, transport=transport
+    )
+    provider.guard = build_guard(settings, provider, config)
+    return provider
+
+
+def build_earnings_calendar_adapter(settings, config, transport=None):
+    """Adapter whose every call is charged to its own and the shared news budget (D-C2)."""
+    database_path = settings.resolved_data_dir / "db" / "operations.sqlite"
+    provider = EarningsCalendarAdapter(
+        api_key=settings.alpha_vantage_api_key or "",
+        horizon=config.horizon,
+        timeout_seconds=config.timeout_seconds,
+        transport=transport,
+    )
+    provider.guard = ProviderGuard(
+        budget=AllOfBudget(
+            SQLiteDailyCallBudget(
+                config.daily_call_budget, database_path=database_path, provider=provider.name
+            ),
+            SQLiteDailyCallBudget(
+                config.shared_daily_call_budget,
+                database_path=database_path,
+                provider=config.shared_budget_provider,
+            ),
+        ),
+        limiter=SlidingWindowRateLimiter(config.calls_per_minute),
+        retry=config.retry.to_policy(),
+    )
+    return provider
