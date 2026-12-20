@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -95,19 +95,101 @@ class DailyPrice(IngestionMetadata):
 
 
 class MacroObservation(IngestionMetadata):
-    """A point-in-time macroeconomic observation."""
+    """A point-in-time macroeconomic observation.
+
+    ``value`` is None for a vintage that withdrew or lacks the value (FRED ".").
+    """
 
     series_id: NonEmptyString
     observation_date: date
-    value: Annotated[float, Field(allow_inf_nan=False)]
+    value: Annotated[float, Field(allow_inf_nan=False)] | None
     units: NonEmptyString
     released_at_utc: AwareDatetime
+    # ALFRED vintage end; None means the vintage is still current (FRED 9999-12-31).
+    realtime_end: date | None = None
 
     @model_validator(mode="after")
     def released_before_available(self) -> MacroObservation:
         if self.available_at_utc < self.released_at_utc:
             raise ValueError("macro value cannot be available before release")
         return self
+
+
+class MacroReleaseFetch(IngestionMetadata):
+    """One successful FRED release-calendar fetch; an empty snapshot keeps its provenance."""
+
+    release_id: Annotated[int, Field(ge=1)]
+    row_count: Annotated[int, Field(ge=0)]
+
+
+class MacroReleaseDate(IngestionMetadata):
+    """One scheduled release date inside a fetch snapshot (local time is inferred)."""
+
+    release_id: Annotated[int, Field(ge=1)]
+    release_name: NonEmptyString
+    release_date: date
+    local_time: time
+    timezone: NonEmptyString
+    scheduled_at_utc: AwareDatetime
+
+
+ManualEventType = Literal["korea_exports", "tsmc_monthly_revenue", "sia_monthly_sales", "other"]
+
+
+class ManualEvent(IngestionMetadata):
+    """A human-entered dated event (raw/manual_events); text is stored as data only."""
+
+    event_id: UUID
+    event_type: ManualEventType
+    event_date: date
+    local_time: time | None = None
+    timezone: NonEmptyString
+    title: NonEmptyString
+    source_url: str = ""
+    note: str = ""
+
+    @field_validator("timezone")
+    @classmethod
+    def _iana_timezone(cls, value: str) -> str:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError(f"unknown IANA timezone: {value}") from None
+        return value
+
+
+class FederalRegisterDocument(IngestionMetadata):
+    """One Federal Register document as fetched; title and abstract are untrusted data."""
+
+    document_number: NonEmptyString
+    publication_date: date
+    title: NonEmptyString
+    type: NonEmptyString
+    abstract: str | None = None
+    html_url: NonEmptyString
+    pdf_url: str | None = None
+    agency_slugs: tuple[str, ...] = ()
+    matched_query: NonEmptyString
+
+
+class EarningsCalendarFetch(IngestionMetadata):
+    """One successful upcoming-earnings fetch; an empty snapshot keeps its provenance."""
+
+    row_count: Annotated[int, Field(ge=0)]
+
+
+class UpcomingEarnings(IngestionMetadata):
+    """One provider-announced upcoming report inside a fetch snapshot (never a blackout input)."""
+
+    symbol: Symbol
+    name: str = ""
+    report_date: date
+    fiscal_date_ending: date | None = None
+    estimate: Annotated[float, Field(allow_inf_nan=False)] | None = None
+    currency: str = ""
+    time_of_day: str | None = None
 
 
 class NewsArticle(IngestionMetadata):

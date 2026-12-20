@@ -1,0 +1,25 @@
+# FRED/ALFRED macro series (Track B1). Display and forward log only; no rule may read it.
+provider: fred
+calls_per_minute: 60      # FRED allows 120/minute (429 above); stay at half.
+daily_call_budget: 200
+timeout_seconds: 30
+page_limit: 100000
+retry:
+  attempts: 2
+verified_at: 2026-12-20
+source_urls:
+  - https://fred.stlouisfed.org/docs/api/fred/series_observations.html
+  - https://fred.stlouisfed.org/docs/api/fred/realtime_period.html
+  - https://fred.stlouisfed.org/docs/api/fred/errors.html
+  - https://www.bls.gov/schedule/news_release/
+  - https://www.bea.gov/news/schedule
+  - https://www.federalreserve.gov/releases/h15/
+# release_id verified on fred.stlouisfed.org/series/<series_id>. Historical PCE release
+# time varied; 08:30 is used and every row is flagged `inferred` anyway.
+series:
+  - {series_id: GDP, release_id: 53, release_name: "Gross Domestic Product", local_time: "08:30", timezone: America/New_York, units: "Billions of Dollars", stale_after_days: 120}
+  - {series_id: CPIAUCSL, release_id: 10, release_name: "Consumer Price Index", local_time: "08:30", timezone: America/New_York, units: "Index 1982-1984=100", stale_after_days: 45}
+  - {series_id: PCEPILFE, release_id: 54, release_name: "Personal Income and Outlays", local_time: "08:30", timezone: America/New_York, units: "Index 2017=100", stale_after_days: 45}
+  - {series_id: PAYEMS, release_id: 50, release_name: "Employment Situation", local_time: "08:30", timezone: America/New_York, units: "Thousands of Persons", stale_after_days: 45}
+  - {series_id: UNRATE, release_id: 50, release_name: "Employment Situation", local_time: "08:30", timezone: America/New_York, units: "Percent", stale_after_days: 45}
+  - {series_id: DFII10, release_id: 18, release_name: "H.15 Selected Interest Rates", local_time: "16:15", timezone: America/New_York, units: "Percent", stale_after_days: 7}

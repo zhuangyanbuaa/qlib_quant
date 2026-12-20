@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     data_dir: Path = Path("data")
     alpha_vantage_api_key: str | None = None
+    fred_api_key: SecretStr | None = None
     sec_user_agent: str = "qlib_quant/0.1 contact@example.com"
     telegram_bot_token: SecretStr | None = None
     telegram_chat_id: str | None = None
@@ -53,6 +54,10 @@ class Settings(BaseSettings):
             and self.alpha_vantage_api_key.strip().lower()
             not in {"demo", "your_api_key", "placeholder"}
         )
+
+    @property
+    def fred_key_configured(self) -> bool:
+        return bool(self.fred_api_key and self.fred_api_key.get_secret_value().strip())
 
     @property
     def sec_contact_configured(self) -> bool:

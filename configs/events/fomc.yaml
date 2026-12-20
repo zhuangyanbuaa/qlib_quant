@@ -1,0 +1,83 @@
+verified_at: 2026-12-20
+source_url: https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm
+meetings:
+  - start_date: 2026-01-27
+    statement_date: 2026-01-28
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: false
+  - start_date: 2026-03-17
+    statement_date: 2026-03-18
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: true
+  - start_date: 2026-04-28
+    statement_date: 2026-04-29
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: false
+  - start_date: 2026-06-16
+    statement_date: 2026-06-17
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: true
+  - start_date: 2026-07-28
+    statement_date: 2026-07-29
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: false
+  - start_date: 2026-09-15
+    statement_date: 2026-09-16
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: true
+  - start_date: 2026-10-27
+    statement_date: 2026-10-28
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: false
+  - start_date: 2026-12-08
+    statement_date: 2026-12-09
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: true
+  - start_date: 2027-01-26
+    statement_date: 2027-01-27
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: false
+  - start_date: 2027-03-16
+    statement_date: 2027-03-17
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: true
+  - start_date: 2027-04-27
+    statement_date: 2027-04-28
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: false
+  - start_date: 2027-06-08
+    statement_date: 2027-06-09
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: true
+  - start_date: 2027-07-27
+    statement_date: 2027-07-28
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: false
+  - start_date: 2027-09-14
+    statement_date: 2027-09-15
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: true
+  - start_date: 2027-10-26
+    statement_date: 2027-10-27
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: false
+  - start_date: 2027-11-16
+    statement_date: 2027-11-17
+    statement_local_time: "14:00"
+    timezone: "America/New_York"
+    sep: true

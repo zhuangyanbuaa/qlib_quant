@@ -1,0 +1,16 @@
+# Alpha Vantage EARNINGS_CALENDAR (Track B1.3). Display only; never feeds earnings_blackout.
+# One call (horizon, no symbol) covers all symbols; rows are filtered to our symbols.
+provider: alpha_vantage_earnings
+calls_per_minute: 5
+daily_call_budget: 1
+timeout_seconds: 30
+horizon: 3month
+stale_after_days: 7
+# The same request is also charged to the news provider budget (shared 25/day key).
+shared_budget_provider: alpha_vantage_news
+shared_daily_call_budget: 25
+retry:
+  attempts: 1
+verified_at: 2026-12-20
+source_urls:
+  - https://www.alphavantage.co/documentation/#earnings-calendar

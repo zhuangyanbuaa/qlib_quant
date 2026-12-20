@@ -80,3 +80,63 @@ def test_scanner_applies_layer_specific_boundaries():
 
     assert not violations("from ..strategy import exits", "src/quant_system/decision/x.py")
     assert not violations("from .prices import PriceBar", "src/quant_system/ingestion/x.py")
+
+
+MACRO_NAMES = (
+    "query_macro_observations",
+    "query_macro_release_dates",
+    "query_manual_events",
+    "refresh_macro_views",
+    "macro_observations",
+    "macro_release_dates",
+    "macro_release_fetches",
+    "manual_events",
+    "write_macro_observations",
+    "read_macro_observations",
+    "quant_system.ingestion.fred",
+    # B1.3 (D-C5)
+    "federal_register_documents",
+    "earnings_calendar_fetches",
+    "earnings_calendar_upcoming",
+    "query_federal_register_documents",
+    "query_earnings_calendar_upcoming",
+    "write_federal_register_documents",
+    "read_federal_register_documents",
+    "write_upcoming_earnings",
+    "read_upcoming_earnings",
+    "write_earnings_calendar_fetches",
+    "read_earnings_calendar_fetches",
+    "quant_system.ingestion.federal_register",
+    "quant_system.ingestion.earnings_calendar",
+    "quant_system.events",
+    "events.calendar",
+    "events.ics",
+)
+
+
+def test_track_a_layers_never_reference_macro_data():
+    """B1 is display only: no rule, gate, backtest, or Track A module may read it (D-B13)."""
+    hits = []
+    for layer in ("strategy", "features", "backtest", "decision"):
+        files = list((ROOT / "quant_system" / layer).rglob("*.py"))
+        assert files, f"no files scanned for layer {layer}"
+        for file in files:
+            text = file.read_text()
+            hits += [(str(file), name) for name in MACRO_NAMES if name in text]
+    assert not hits
+
+
+UPCOMING_EARNINGS_NAMES = (
+    "earnings_calendar_upcoming",
+    "earnings_calendar_fetches",
+    "query_earnings_calendar_upcoming",
+    "read_upcoming_earnings",
+    "write_upcoming_earnings",
+    "quant_system.ingestion.earnings_calendar",
+)
+
+
+def test_blackout_module_never_reads_upcoming_earnings():
+    """storage/events.py hosts earnings_blackout; the display-only table must not reach it."""
+    text = (ROOT / "quant_system" / "storage" / "events.py").read_text()
+    assert [name for name in UPCOMING_EARNINGS_NAMES if name in text] == []

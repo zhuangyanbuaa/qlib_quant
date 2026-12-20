@@ -32,6 +32,13 @@ class DuckDBAnalytics:
         self.security_lifecycle_root = raw_root / "security_lifecycle"
         self.intraday_snapshots_root = raw_root / "intraday_snapshots"
         self.market_observations_root = raw_root / "market_observations"
+        self.macro_observations_root = raw_root / "macro_observations"
+        self.macro_release_fetches_root = raw_root / "macro_release_fetches"
+        self.macro_release_dates_root = raw_root / "macro_release_dates"
+        self.manual_events_root = raw_root / "manual_events"
+        self.federal_register_root = raw_root / "federal_register_documents"
+        self.earnings_calendar_fetches_root = raw_root / "earnings_calendar_fetches"
+        self.earnings_calendar_upcoming_root = raw_root / "earnings_calendar_upcoming"
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = duckdb.connect(str(self.database_path))
 
@@ -43,6 +50,240 @@ class DuckDBAnalytics:
         self._refresh_lifecycle_views()
         self._refresh_intraday_views()
         self._refresh_market_context_views()
+
+    def refresh_macro_views(self) -> None:
+        """Register macro views separately so refresh_views() never depends on them (D-B13)."""
+        if list(self.macro_observations_root.rglob("*.parquet")):
+            self._create_raw_view_from_parquet(
+                "raw_macro_observations", self.macro_observations_root
+            )
+        else:
+            self.connection.execute("""
+                CREATE OR REPLACE VIEW raw_macro_observations AS SELECT
+                CAST(NULL AS VARCHAR) AS series_id, CAST(NULL AS DATE) AS observation_date,
+                CAST(NULL AS DOUBLE) AS value, CAST(NULL AS VARCHAR) AS units,
+                CAST(NULL AS TIMESTAMPTZ) AS released_at_utc,
+                CAST(NULL AS DATE) AS realtime_end,
+                CAST(NULL AS VARCHAR) AS source, CAST(NULL AS VARCHAR) AS source_version,
+                CAST(NULL AS TIMESTAMPTZ) AS fetched_at_utc,
+                CAST(NULL AS TIMESTAMPTZ) AS available_at_utc,
+                CAST(NULL AS VARCHAR) AS ingestion_run_id, CAST(NULL AS BOOLEAN) AS is_stale,
+                CAST([] AS VARCHAR[]) AS quality_flags, CAST(NULL AS VARCHAR) AS filename
+                WHERE false
+            """)
+        # One row per (series_id, observation_date, released_at_utc); raw stays append-only.
+        self.connection.execute("""
+            CREATE OR REPLACE VIEW macro_observations AS
+            SELECT * EXCLUDE (_row_number, filename) FROM (
+                SELECT *, row_number() OVER (
+                    PARTITION BY series_id, observation_date, released_at_utc
+                    ORDER BY fetched_at_utc DESC, filename DESC
+                ) AS _row_number FROM raw_macro_observations
+            ) WHERE _row_number = 1
+        """)
+        self._refresh_macro_event_views()
+
+    def _refresh_macro_event_views(self) -> None:
+        sources = (
+            ("raw_macro_release_fetches", self.macro_release_fetches_root,
+             "CAST(NULL AS BIGINT) AS release_id, CAST(NULL AS BIGINT) AS row_count,"),
+            ("raw_macro_release_dates", self.macro_release_dates_root,
+             "CAST(NULL AS BIGINT) AS release_id, CAST(NULL AS VARCHAR) AS release_name, "
+             "CAST(NULL AS DATE) AS release_date, CAST(NULL AS VARCHAR) AS local_time, "
+             "CAST(NULL AS VARCHAR) AS timezone, "
+             "CAST(NULL AS TIMESTAMPTZ) AS scheduled_at_utc,"),
+            ("raw_manual_events", self.manual_events_root,
+             "CAST(NULL AS VARCHAR) AS event_id, CAST(NULL AS VARCHAR) AS event_type, "
+             "CAST(NULL AS DATE) AS event_date, CAST(NULL AS VARCHAR) AS local_time, "
+             "CAST(NULL AS VARCHAR) AS timezone, CAST(NULL AS VARCHAR) AS title, "
+             "CAST(NULL AS VARCHAR) AS source_url, CAST(NULL AS VARCHAR) AS note,"),
+            ("raw_federal_register_documents", self.federal_register_root,
+             "CAST(NULL AS VARCHAR) AS document_number, CAST(NULL AS DATE) AS publication_date, "
+             "CAST(NULL AS VARCHAR) AS title, CAST(NULL AS VARCHAR) AS type, "
+             "CAST(NULL AS VARCHAR) AS abstract, CAST(NULL AS VARCHAR) AS html_url, "
+             "CAST(NULL AS VARCHAR) AS pdf_url, CAST([] AS VARCHAR[]) AS agency_slugs, "
+             "CAST(NULL AS VARCHAR) AS matched_query,"),
+            ("raw_earnings_calendar_fetches", self.earnings_calendar_fetches_root,
+             "CAST(NULL AS BIGINT) AS row_count,"),
+            ("raw_earnings_calendar_upcoming", self.earnings_calendar_upcoming_root,
+             "CAST(NULL AS VARCHAR) AS symbol, CAST(NULL AS VARCHAR) AS name, "
+             "CAST(NULL AS DATE) AS report_date, CAST(NULL AS DATE) AS fiscal_date_ending, "
+             "CAST(NULL AS DOUBLE) AS estimate, CAST(NULL AS VARCHAR) AS currency, "
+             "CAST(NULL AS VARCHAR) AS time_of_day,"),
+        )  # fmt: skip
+        for view, root, columns in sources:
+            if list(root.rglob("*.parquet")):
+                self._create_raw_view_from_parquet(view, root)
+            else:
+                self.connection.execute(
+                    f"CREATE OR REPLACE VIEW {view} AS SELECT {columns} "
+                    "CAST(NULL AS VARCHAR) AS source, CAST(NULL AS VARCHAR) AS source_version, "
+                    "CAST(NULL AS TIMESTAMPTZ) AS fetched_at_utc, "
+                    "CAST(NULL AS TIMESTAMPTZ) AS available_at_utc, "
+                    "CAST(NULL AS VARCHAR) AS ingestion_run_id, CAST(NULL AS BOOLEAN) AS is_stale, "
+                    "CAST([] AS VARCHAR[]) AS quality_flags, CAST(NULL AS VARCHAR) AS filename "
+                    "WHERE false"
+                )
+        self.connection.execute(
+            "CREATE OR REPLACE VIEW macro_release_fetches AS "
+            "SELECT * EXCLUDE (filename) FROM raw_macro_release_fetches"
+        )
+        self.connection.execute(
+            "CREATE OR REPLACE VIEW macro_release_dates AS "
+            "SELECT * EXCLUDE (filename) FROM raw_macro_release_dates"
+        )
+        self.connection.execute(
+            "CREATE OR REPLACE VIEW manual_events AS "
+            "SELECT * EXCLUDE (filename) FROM raw_manual_events"
+        )
+        # B1.3 views: every fetched row is kept; readers pick the row (D-C1, D-C2).
+        for view in (
+            "federal_register_documents",
+            "earnings_calendar_fetches",
+            "earnings_calendar_upcoming",
+        ):
+            self.connection.execute(
+                f"CREATE OR REPLACE VIEW {view} AS SELECT * EXCLUDE (filename) FROM raw_{view}"
+            )
+
+    def query_federal_register_documents(
+        self, *, cutoff_utc: datetime, published_since: date | None = None
+    ) -> pd.DataFrame:
+        """Per document_number, the row known at the cutoff (requires refresh_macro_views()).
+
+        Only rows with ``available_at_utc <= cutoff`` count. Among them the row with the
+        latest ``fetched_at_utc <= cutoff`` wins; a document first fetched after the
+        cutoff (backfill) falls back to its earliest fetched row.
+        """
+        cutoff = self._utc_cutoff(cutoff_utc)
+        parameters: list[object] = [cutoff, cutoff, cutoff]
+        since_filter = ""
+        if published_since is not None:
+            since_filter = "AND publication_date >= ?"
+            parameters.append(published_since)
+        return self.connection.execute(
+            f"""
+            SELECT * EXCLUDE (_row_number, _fetched_by_cutoff, _distance) FROM (
+                SELECT *, row_number() OVER (
+                    PARTITION BY document_number
+                    ORDER BY _fetched_by_cutoff DESC, _distance ASC
+                ) AS _row_number FROM (
+                    SELECT *, fetched_at_utc <= ? AS _fetched_by_cutoff,
+                        CASE WHEN fetched_at_utc <= ?
+                            THEN -epoch_us(fetched_at_utc) ELSE epoch_us(fetched_at_utc)
+                        END AS _distance
+                    FROM federal_register_documents
+                    WHERE available_at_utc <= ? {since_filter}
+                )
+            ) WHERE _row_number = 1 ORDER BY publication_date, document_number
+            """,
+            parameters,
+        ).fetchdf()
+
+    def query_earnings_calendar_upcoming(
+        self, *, cutoff_utc: datetime, symbols: tuple[str, ...] | None = None
+    ) -> pd.DataFrame:
+        """Rows of the latest successful snapshot with ``fetched_at_utc <= cutoff``.
+
+        An empty latest snapshot returns no rows. Requires ``refresh_macro_views()``.
+        """
+        parameters: list[object] = [self._utc_cutoff(cutoff_utc)]
+        symbol_filter = ""
+        if symbols is not None:
+            symbol_filter = "WHERE u.symbol IN (SELECT unnest(?::VARCHAR[]))"
+            parameters.append([symbol.upper() for symbol in symbols])
+        return self.connection.execute(
+            f"""
+            WITH latest AS (
+                SELECT ingestion_run_id FROM raw_earnings_calendar_fetches
+                WHERE fetched_at_utc <= ?
+                ORDER BY fetched_at_utc DESC, filename DESC LIMIT 1
+            )
+            SELECT u.* FROM earnings_calendar_upcoming u
+            JOIN latest l USING (ingestion_run_id)
+            {symbol_filter}
+            ORDER BY u.report_date, u.symbol
+            """,
+            parameters,
+        ).fetchdf()
+
+    def query_macro_release_dates(
+        self, *, cutoff_utc: datetime, release_ids: tuple[int, ...] | None = None
+    ) -> pd.DataFrame:
+        """Snapshot semantics: per release_id, the dates of the latest successful fetch.
+
+        Only fetches with ``fetched_at_utc <= cutoff`` count; an empty latest snapshot
+        returns no rows for that release (dates dropped by the provider are not kept).
+        Requires ``refresh_macro_views()``.
+        """
+        parameters: list[object] = [self._utc_cutoff(cutoff_utc)]
+        release_filter = ""
+        if release_ids is not None:
+            release_filter = "AND release_id IN (SELECT unnest(?::BIGINT[]))"
+            parameters.append(list(release_ids))
+        return self.connection.execute(
+            f"""
+            WITH latest AS (
+                SELECT release_id, ingestion_run_id FROM (
+                    SELECT *, row_number() OVER (
+                        PARTITION BY release_id ORDER BY fetched_at_utc DESC, filename DESC
+                    ) AS _row_number FROM raw_macro_release_fetches
+                    WHERE fetched_at_utc <= ? {release_filter}
+                ) WHERE _row_number = 1
+            )
+            SELECT d.* FROM macro_release_dates d
+            JOIN latest l USING (release_id, ingestion_run_id)
+            ORDER BY d.release_id, d.release_date
+            """,
+            parameters,
+        ).fetchdf()
+
+    def query_manual_events(
+        self, *, cutoff_utc: datetime, event_types: tuple[str, ...] | None = None
+    ) -> pd.DataFrame:
+        """Manual events entered at or before the cutoff (available_at = entry time)."""
+        parameters: list[object] = [self._utc_cutoff(cutoff_utc)]
+        type_filter = ""
+        if event_types is not None:
+            type_filter = "AND event_type IN (SELECT unnest(?::VARCHAR[]))"
+            parameters.append(list(event_types))
+        return self.connection.execute(
+            f"""
+            SELECT * FROM manual_events
+            WHERE available_at_utc <= ? {type_filter}
+            ORDER BY event_date, available_at_utc, event_id
+            """,
+            parameters,
+        ).fetchdf()
+
+    def query_macro_observations(
+        self, *, cutoff_utc: datetime, series_ids: tuple[str, ...] | None = None
+    ) -> pd.DataFrame:
+        """Return, per (series_id, observation_date), the vintage known at the cutoff.
+
+        Rows with ``available_at_utc <= cutoff`` are considered and the one with the
+        largest ``released_at_utc`` wins; its value may be null (a withdrawn value).
+        Unlike ``query_market_observations`` this does NOT filter on ``fetched_at_utc``:
+        ALFRED vintages are archived historical records, so a later backfill legitimately
+        reconstructs what was known at an earlier cutoff. Requires ``refresh_macro_views()``.
+        """
+        parameters: list[object] = [self._utc_cutoff(cutoff_utc)]
+        series_filter = ""
+        if series_ids is not None:
+            series_filter = "AND series_id IN (SELECT unnest(?::VARCHAR[]))"
+            parameters.append(list(series_ids))
+        return self.connection.execute(
+            f"""
+            SELECT * EXCLUDE (_row_number) FROM (
+                SELECT *, row_number() OVER (
+                    PARTITION BY series_id, observation_date
+                    ORDER BY released_at_utc DESC
+                ) AS _row_number FROM macro_observations
+                WHERE available_at_utc <= ? {series_filter}
+            ) WHERE _row_number = 1 ORDER BY series_id, observation_date
+            """,
+            parameters,
+        ).fetchdf()
 
     def _refresh_market_context_views(self) -> None:
         if list(self.market_observations_root.rglob("*.parquet")):
