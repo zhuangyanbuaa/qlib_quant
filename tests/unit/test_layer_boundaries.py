@@ -7,12 +7,13 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).parents[2] / "src"
+DISPLAY_ONLY = ("quant_system.board", "quant_system.events")  # B3 D-S8: never Track A inputs
 BANNED_BY_LAYER = {
-    "strategy": ("quant_system.ingestion", "quant_system.decision"),
-    "features": ("quant_system.ingestion", "quant_system.decision"),
-    "backtest": ("quant_system.ingestion",),
+    "strategy": ("quant_system.ingestion", "quant_system.decision", *DISPLAY_ONLY),
+    "features": ("quant_system.ingestion", "quant_system.decision", *DISPLAY_ONLY),
+    "backtest": ("quant_system.ingestion", *DISPLAY_ONLY),
     "models": ("quant_system.ingestion",),
-    "decision": ("quant_system.ingestion",),
+    "decision": ("quant_system.ingestion", *DISPLAY_ONLY),
     "domain": ("quant_system.ingestion",),
     "storage": ("quant_system.ingestion",),
     "quality": ("quant_system.ingestion",),
@@ -69,6 +70,20 @@ def test_scanner_catches_violations():
     assert not violations("from quant_system.domain import x\nfrom . import y", path)
 
 
+def test_scanner_bans_display_only_packages_in_track_a_layers():
+    for layer in ("strategy", "features", "backtest", "decision"):
+        path = f"src/quant_system/{layer}/x.py"
+        for code in (
+            "from quant_system.board import sentiment",
+            "import quant_system.events.calendar",
+            "import quant_system.board",
+            "from quant_system import events",
+            "from quant_system.events import calendar",
+            "from ..board import sentiment",
+        ):
+            assert violations(code, path), (layer, code)
+
+
 def test_scanner_applies_layer_specific_boundaries():
     for layer, statement in (
         ("strategy", "from quant_system import decision"),
@@ -111,6 +126,15 @@ MACRO_NAMES = (
     "quant_system.events",
     "events.calendar",
     "events.ics",
+    "board.sentiment",
+    # B3 (D-S8): survey table, reader, series prefixes
+    "survey_observations",
+    "query_survey_observations",
+    "write_survey_observations",
+    "read_survey_observations",
+    "COT_",
+    "NAAIM_",
+    "AAII_",
 )
 
 

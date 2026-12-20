@@ -65,6 +65,8 @@ from quant_system.domain.securities import SecurityLifecycleEvent
 from quant_system.features.levels import load_levels_config
 from quant_system.ingestion.base import ProviderError
 from quant_system.ingestion.budgets import SQLiteDailyCallBudget
+from quant_system.ingestion.cftc_cot import load_cftc_cot_settings
+from quant_system.ingestion.cftc_cot import resume_since as cot_resume_since
 from quant_system.ingestion.cik_map import fetch_cik_map
 from quant_system.ingestion.config import (
     load_news_source_settings,
@@ -72,6 +74,7 @@ from quant_system.ingestion.config import (
 )
 from quant_system.ingestion.earnings_calendar import load_earnings_calendar_settings
 from quant_system.ingestion.factory import (
+    build_cftc_cot_adapter,
     build_earnings_calendar_adapter,
     build_federal_register_adapter,
     build_fred_adapter,
@@ -190,6 +193,8 @@ automation_app = typer.Typer(help="Exchange-calendar scheduling and Telegram not
 app.add_typer(automation_app, name="automation")
 events_app = typer.Typer(help="Display-only event calendar (B1).", no_args_is_help=True)
 app.add_typer(events_app, name="events")
+sentiment_app = typer.Typer(help="Display-only sentiment board (B3).", no_args_is_help=True)
+app.add_typer(sentiment_app, name="sentiment")
 
 DAILY_SCHEDULE_PATH = PROJECT_ROOT / "configs/operations/daily.yaml"
 
@@ -1157,6 +1162,91 @@ def federal_register(
         raise typer.Exit(1)
 
 
+CFTC_COT_CONFIG_PATH = PROJECT_ROOT / "configs" / "sources" / "cftc_cot.yaml"
+
+
+@data_app.command("cftc-cot")
+def cftc_cot(
+    config_path: Annotated[
+        Path, typer.Option("--config", exists=True, dir_okay=False)
+    ] = CFTC_COT_CONFIG_PATH,
+) -> None:
+    """Append CFTC TFF positioning rows (ES, VIX) page by page; available at fetch time."""
+    settings = get_settings()
+    config = load_cftc_cot_settings(config_path)
+    adapter = build_cftc_cot_adapter(settings, config)
+    repository = ParquetRepository(settings.resolved_data_dir)
+    stored_max: date | None = None
+    for row in repository.read_survey_observations().select(
+        ["series_id", "observation_date"]
+    ).to_pylist():
+        if row["series_id"].startswith("COT_") and (
+            stored_max is None or row["observation_date"] > stored_max
+        ):
+            stored_max = row["observation_date"]
+    now = datetime.now(UTC)
+    since = cot_resume_since(
+        stored_max,
+        today=now.date(),
+        lookback_days=config.first_run_lookback_days,
+        overlap_days=config.overlap_days,
+    )
+    run_id = uuid4()
+    entry: dict[str, object] = {
+        "since": since.isoformat(), "pages": 0, "rows": 0, "skipped_future": 0,
+        "ingestion_run_id": str(run_id),
+    }  # fmt: skip
+    failed = False
+    try:
+        for page in adapter.iter_pages(since=since, fetched_at_utc=now, run_id=run_id):
+            repository.write_survey_observations(
+                page.observations, run_id=run_id, batch_id=f"cot-p{page.page}"
+            )
+            entry["pages"] += 1  # type: ignore[operator]
+            entry["rows"] += len(page.observations)  # type: ignore[operator]
+            entry["skipped_future"] += page.skipped_future  # type: ignore[operator]
+    except (ProviderError, RequestBudgetExceeded) as error:
+        entry["error"] = str(error)
+        failed = True
+    typer.echo(json.dumps(entry, indent=2))
+    if failed:
+        raise typer.Exit(1)
+
+
+@data_app.command("import-survey")
+def data_import_survey(
+    kind: Annotated[str, typer.Option("--kind", help="naaim or aaii")],
+    source_path: Annotated[Path, typer.Option("--file", exists=True, dir_okay=False)],
+) -> None:
+    """Append manually transcribed NAAIM / AAII rows; the whole file is validated first."""
+    from quant_system.ingestion.surveys import COLUMNS, parse_survey_csv
+
+    if kind not in COLUMNS:
+        raise typer.BadParameter("--kind must be naaim or aaii")
+    settings = get_settings()
+    run_id = uuid4()
+    try:
+        records = parse_survey_csv(
+            source_path.read_text(encoding="utf-8"),
+            kind,
+            fetched_at_utc=datetime.now(UTC),
+            run_id=run_id,
+        )
+        with pipeline_lock(settings.resolved_data_dir):
+            paths = ParquetRepository(settings.resolved_data_dir).write_survey_observations(
+                records, run_id=run_id, batch_id=f"survey-{kind}"
+            )
+    except (ValueError, OSError, PipelineBusy) as error:
+        raise typer.BadParameter(f"survey import rejected: {error}") from None
+    typer.echo(
+        json.dumps(
+            {"kind": kind, "rows_written": len(records), "run_id": str(run_id),
+             "paths": [str(p) for p in paths]},
+            indent=2,
+        )
+    )
+
+
 def _earnings_calendar_symbols(settings) -> tuple[str, ...]:
     """Open positions plus the configured daily-digest universe files."""
     with OperationsRegistry(settings.resolved_data_dir / "db" / "operations.sqlite") as store:
@@ -1367,6 +1457,38 @@ def events_calendar(
                 "warnings": payload["warnings"],
                 "json": str(json_path),
                 "ics": str(ics_path),
+            },
+            indent=2,
+        )
+    )
+
+
+@sentiment_app.command("board")
+def sentiment_board(
+    as_of: Annotated[
+        str | None,
+        typer.Option("--as-of", help="ISO UTC cutoff (Z allowed). Default: now."),
+    ] = None,
+) -> None:
+    """Write reports/sentiment/<session>/board.json (display only; no rule reads it)."""
+    from quant_system.board.sentiment import build_board, write_board
+
+    cutoff_utc = _parse_cli_datetime(as_of) if as_of else _utc_now()
+    settings = get_settings()
+    repository = ParquetRepository(settings.resolved_data_dir)
+    with DuckDBAnalytics(
+        settings.resolved_data_dir / "db" / "analytics.duckdb", repository.daily_prices_root
+    ) as analytics:
+        board = build_board(analytics, cutoff=cutoff_utc, rotation=load_rotation_config())
+    path = write_board(board, settings.resolved_data_dir / "reports")
+    typer.echo(
+        json.dumps(
+            {
+                "session": board["session"],
+                "cutoff_utc": board["cutoff_utc"],
+                "missing": [r["name"] for r in board["indicators"] if "missing" in r["flags"]],
+                "stale": [r["name"] for r in board["indicators"] if "stale" in r["flags"]],
+                "json": str(path),
             },
             indent=2,
         )

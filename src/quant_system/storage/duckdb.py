@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import TracebackType
+from zoneinfo import ZoneInfo
 
 import duckdb
 import pandas as pd
@@ -37,6 +38,7 @@ class DuckDBAnalytics:
         self.macro_release_dates_root = raw_root / "macro_release_dates"
         self.manual_events_root = raw_root / "manual_events"
         self.federal_register_root = raw_root / "federal_register_documents"
+        self.survey_observations_root = raw_root / "survey_observations"
         self.earnings_calendar_fetches_root = raw_root / "earnings_calendar_fetches"
         self.earnings_calendar_upcoming_root = raw_root / "earnings_calendar_upcoming"
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
@@ -103,6 +105,9 @@ class DuckDBAnalytics:
              "CAST(NULL AS VARCHAR) AS abstract, CAST(NULL AS VARCHAR) AS html_url, "
              "CAST(NULL AS VARCHAR) AS pdf_url, CAST([] AS VARCHAR[]) AS agency_slugs, "
              "CAST(NULL AS VARCHAR) AS matched_query,"),
+            ("raw_survey_observations", self.survey_observations_root,
+             "CAST(NULL AS VARCHAR) AS series_id, CAST(NULL AS DATE) AS observation_date, "
+             "CAST(NULL AS DOUBLE) AS value, CAST(NULL AS VARCHAR) AS units,"),
             ("raw_earnings_calendar_fetches", self.earnings_calendar_fetches_root,
              "CAST(NULL AS BIGINT) AS row_count,"),
             ("raw_earnings_calendar_upcoming", self.earnings_calendar_upcoming_root,
@@ -139,6 +144,7 @@ class DuckDBAnalytics:
         # B1.3 views: every fetched row is kept; readers pick the row (D-C1, D-C2).
         for view in (
             "federal_register_documents",
+            "survey_observations",
             "earnings_calendar_fetches",
             "earnings_calendar_upcoming",
         ):
@@ -176,6 +182,36 @@ class DuckDBAnalytics:
                     WHERE available_at_utc <= ? {since_filter}
                 )
             ) WHERE _row_number = 1 ORDER BY publication_date, document_number
+            """,
+            parameters,
+        ).fetchdf()
+
+    def query_survey_observations(
+        self, *, cutoff_utc: datetime, series_ids: tuple[str, ...] | None = None
+    ) -> pd.DataFrame:
+        """Per (series_id, observation_date), the latest fetch known at the cutoff.
+
+        Requires ``refresh_macro_views()``. Only rows fetched / available by the cutoff
+        count, and rows whose observation_date is after the cutoff's New York date are
+        ignored (a future-dated row can never be known).
+        """
+        cutoff = self._utc_cutoff(cutoff_utc)
+        cutoff_date_ny = cutoff.astimezone(ZoneInfo("America/New_York")).date()
+        parameters: list[object] = [cutoff, cutoff, cutoff_date_ny]
+        series_filter = ""
+        if series_ids is not None:
+            series_filter = "AND series_id IN (SELECT unnest(?::VARCHAR[]))"
+            parameters.append(list(series_ids))
+        return self.connection.execute(
+            f"""
+            SELECT * EXCLUDE (_row_number, filename) FROM (
+                SELECT *, row_number() OVER (
+                    PARTITION BY series_id, observation_date
+                    ORDER BY fetched_at_utc DESC, filename DESC
+                ) AS _row_number FROM raw_survey_observations
+                WHERE available_at_utc <= ? AND fetched_at_utc <= ?
+                  AND observation_date <= ? {series_filter}
+            ) WHERE _row_number = 1 ORDER BY series_id, observation_date
             """,
             parameters,
         ).fetchdf()

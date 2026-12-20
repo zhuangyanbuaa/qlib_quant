@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 from quant_system.ingestion.alpha_vantage import AlphaVantageNewsAdapter
 from quant_system.ingestion.budgets import SQLiteDailyCallBudget
+from quant_system.ingestion.cftc_cot import CftcCotAdapter
 from quant_system.ingestion.earnings_calendar import AllOfBudget, EarningsCalendarAdapter
 from quant_system.ingestion.federal_register import FederalRegisterAdapter
 from quant_system.ingestion.fred import FredAdapter
@@ -147,6 +148,15 @@ def build_federal_register_adapter(settings, config, transport=None):
     """Guarded Federal Register adapter (no key needed)."""
     provider = FederalRegisterAdapter(
         per_page=config.per_page, timeout_seconds=config.timeout_seconds, transport=transport
+    )
+    provider.guard = build_guard(settings, provider, config)
+    return provider
+
+
+def build_cftc_cot_adapter(settings, config, transport=None):
+    """Guarded CFTC COT adapter (no key needed)."""
+    provider = CftcCotAdapter(
+        page_limit=config.page_limit, timeout_seconds=config.timeout_seconds, transport=transport
     )
     provider.guard = build_guard(settings, provider, config)
     return provider

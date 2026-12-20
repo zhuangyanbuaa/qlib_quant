@@ -28,6 +28,8 @@ default_symbols:
   - SOXX
   - VOX
   - VNQ
+  - SPHB
+  - SPLV
 overlap_sessions: 2
 stale_after_sessions: 1
 max_failure_fraction: 0.10

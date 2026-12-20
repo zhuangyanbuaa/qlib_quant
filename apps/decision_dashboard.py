@@ -38,9 +38,14 @@ def main() -> None:
     daily_root = data_root / "reports" / "daily"
 
     dates = _available_report_dates(daily_root)
+    views = available_views(data_root)
     if not dates:
         st.info("No daily reports found yet. Run `quant decision premarket` first.")
         _render_live_journal(data_root)
+        if views["sentiment"]:
+            (tab_sentiment,) = st.tabs(["Sentiment"])
+            with tab_sentiment:
+                _render_sentiment(data_root)
         return
 
     selected_date = st.sidebar.selectbox("Report date", dates, index=0)
@@ -60,6 +65,7 @@ def main() -> None:
         tab_portfolio,
         tab_reports,
         tab_data,
+        tab_sentiment,
     ) = st.tabs(
         [
             "Today",
@@ -70,6 +76,7 @@ def main() -> None:
             "Portfolio",
             "Reports",
             "Data Health",
+            "Sentiment",
         ]
     )
     with tab_today:
@@ -96,6 +103,92 @@ def main() -> None:
         _render_reports(date_root)
     with tab_data:
         _render_data_health(premarket, positions, data_root)
+    with tab_sentiment:
+        _render_sentiment(data_root)
+
+
+def _sentiment_sessions(data_root: Path) -> list[str]:
+    root = data_root / "reports" / "sentiment"
+    if not root.exists():
+        return []
+    return sorted(
+        (path.name for path in root.iterdir() if (path / "board.json").is_file()),
+        reverse=True,
+    )
+
+
+def available_views(data_root: Path) -> dict[str, Any]:
+    """Which views have files: daily and sentiment are gated independently (D-S7)."""
+    daily = _available_report_dates(data_root / "reports" / "daily")
+    sentiment = _sentiment_sessions(data_root)
+    return {
+        "daily": bool(daily),
+        "sentiment": bool(sentiment),
+        "daily_dates": daily,
+        "sentiment_sessions": sentiment,
+    }
+
+
+def board_to_rows(board: dict[str, Any]) -> list[dict[str, Any]]:
+    """Flatten board.json into display rows; pure, reads nothing."""
+    rows: list[dict[str, Any]] = []
+    for item in board.get("indicators", []):
+        flags = list(item.get("flags", []))
+        rows.append(
+            {
+                "kind": "indicator",
+                "name": item.get("name"),
+                "value": item.get("value"),
+                "as_of": item.get("as_of_date"),
+                "percentile": item.get("percentile_5y"),
+                "extreme": "EXTREME" if item.get("extreme") else "",
+                "source": item.get("source"),
+                "flags": ",".join(flags),
+            }
+        )
+    for item in board.get("surveys", []):
+        rows.append(
+            {
+                "kind": "survey",
+                "name": item.get("series"),
+                "value": item.get("value"),
+                "as_of": item.get("observation_date"),
+                "percentile": item.get("percentile_own_history"),
+                "extreme": "",
+                "source": item.get("fetched_at_utc"),
+                "flags": ",".join(item.get("flags", [])),
+            }
+        )
+    cnn = board.get("cnn_fear_greed")
+    if cnn:
+        rows.append(
+            {
+                "kind": "survey",
+                "name": cnn.get("series"),
+                "value": cnn.get("value"),
+                "as_of": cnn.get("observed_at_utc"),
+                "percentile": None,
+                "extreme": "",
+                "source": cnn.get("fetched_at_utc"),
+                "flags": "",
+            }
+        )
+    return rows
+
+
+def _render_sentiment(data_root: Path) -> None:
+    st.header("Sentiment")
+    sessions = _sentiment_sessions(data_root)
+    if not sessions:
+        st.info("No sentiment board yet. Run `quant sentiment board` first.")
+        return
+    selected = st.selectbox("Sentiment session", sessions, index=0, key="sentiment_session")
+    path = data_root / "reports" / "sentiment" / selected / "board.json"
+    board = json.loads(path.read_text(encoding="utf-8"))
+    st.caption(f"Cutoff {board.get('cutoff_utc')}; display only, no rule reads this board.")
+    rows = board_to_rows(board)
+    if rows:
+        st.dataframe(pd.DataFrame(rows), width="stretch")
 
 
 def _available_report_dates(daily_root: Path) -> list[str]:
