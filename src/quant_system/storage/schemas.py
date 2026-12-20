@@ -272,3 +272,14 @@ EARNINGS_CALENDAR_UPCOMING_SCHEMA = pa.schema(
     ],
     metadata={b"schema_name": b"earnings_calendar_upcoming", b"schema_version": b"1"},
 )
+
+SURVEY_OBSERVATION_SCHEMA = pa.schema(
+    [
+        pa.field("series_id", pa.string(), nullable=False),
+        pa.field("observation_date", pa.date32(), nullable=False),
+        pa.field("value", pa.float64(), nullable=False),
+        pa.field("units", pa.string(), nullable=False),
+        *INGESTION_FIELDS,
+    ],
+    metadata={b"schema_name": b"survey_observations", b"schema_version": b"1"},
+)

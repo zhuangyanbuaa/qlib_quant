@@ -30,6 +30,7 @@ from quant_system.domain.models import (
     ManualEvent,
     NewsArticle,
     ReferenceCik,
+    SurveyObservation,
     UpcomingEarnings,
 )
 from quant_system.domain.securities import SecurityLifecycleEvent
@@ -53,6 +54,7 @@ from quant_system.storage.schemas import (
     NEWS_COVERAGE_SCHEMA,
     REFERENCE_CIK_SCHEMA,
     SECURITY_LIFECYCLE_SCHEMA,
+    SURVEY_OBSERVATION_SCHEMA,
 )
 
 _SAFE_BATCH_ID = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -121,6 +123,7 @@ class ParquetRepository:
         self.macro_release_dates_root = self.data_root / "raw" / "macro_release_dates"
         self.manual_events_root = self.data_root / "raw" / "manual_events"
         self.federal_register_root = self.data_root / "raw" / "federal_register_documents"
+        self.survey_observations_root = self.data_root / "raw" / "survey_observations"
         self.earnings_calendar_fetches_root = (
             self.data_root / "raw" / "earnings_calendar_fetches"
         )
@@ -244,6 +247,19 @@ class ParquetRepository:
 
     def read_federal_register_documents(self) -> pa.Table:
         return self._read_table(self.federal_register_root, FEDERAL_REGISTER_DOCUMENT_SCHEMA)
+
+    def write_survey_observations(
+        self, records: Iterable[SurveyObservation], *, run_id: UUID, batch_id: str
+    ) -> list[Path]:
+        """Append COT / survey rows; use a distinct batch_id per page of a run."""
+        return self._write_simple(
+            records, SurveyObservation, run_id=run_id, batch_id=batch_id,
+            root=self.survey_observations_root, schema=SURVEY_OBSERVATION_SCHEMA,
+            name="survey-observation",
+        )  # fmt: skip
+
+    def read_survey_observations(self) -> pa.Table:
+        return self._read_table(self.survey_observations_root, SURVEY_OBSERVATION_SCHEMA)
 
     def write_upcoming_earnings(
         self, records: Iterable[UpcomingEarnings], *, run_id: UUID, batch_id: str = "av"

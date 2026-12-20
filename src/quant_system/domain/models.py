@@ -174,6 +174,24 @@ class FederalRegisterDocument(IngestionMetadata):
     matched_query: NonEmptyString
 
 
+class SurveyObservation(IngestionMetadata):
+    """One weekly positioning / survey value (COT, NAAIM, AAII); display only.
+
+    Availability is exact: ``available_at_utc`` equals the fetch / import time (D-S4b).
+    """
+
+    series_id: Annotated[str, Field(pattern=r"^(COT|NAAIM|AAII)_[A-Z0-9_]+$")]
+    observation_date: date
+    value: Annotated[float, Field(allow_inf_nan=False)]
+    units: NonEmptyString
+
+    @model_validator(mode="after")
+    def available_when_fetched(self) -> SurveyObservation:
+        if self.available_at_utc != self.fetched_at_utc:
+            raise ValueError("survey availability must equal fetch time")
+        return self
+
+
 class EarningsCalendarFetch(IngestionMetadata):
     """One successful upcoming-earnings fetch; an empty snapshot keeps its provenance."""
 
