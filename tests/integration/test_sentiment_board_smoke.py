@@ -55,7 +55,7 @@ def test_sentiment_board_end_to_end(tmp_path, monkeypatch) -> None:
     assert result.exit_code == 0, result.output
     path = tmp_path / "reports" / "sentiment" / LAST.isoformat() / "board.json"
     board = json.loads(path.read_text())
-    assert board["session"] == LAST.isoformat() and len(board["indicators"]) == 6
+    assert board["session"] == LAST.isoformat() and len(board["indicators"]) == 8
     assert all(r["flags"] == [] for r in board["indicators"])
     surveys = {s["series"]: s for s in board["surveys"]}
     assert surveys["COT_ES_LEV_NET"]["value"] is not None

@@ -30,6 +30,8 @@ default_symbols:
   - VNQ
   - SPHB
   - SPLV
+  - ^VVIX
+  - ^SKEW
 overlap_sessions: 2
 stale_after_sessions: 1
 max_failure_fraction: 0.10

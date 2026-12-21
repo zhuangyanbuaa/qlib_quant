@@ -210,6 +210,46 @@ class UpcomingEarnings(IngestionMetadata):
     time_of_day: str | None = None
 
 
+class OptionQuote(IngestionMetadata):
+    """One near-the-money option contract inside one fetch run (display only, never a rule input).
+
+    ``quote_session`` is null for an intraday fetch; such rows are never read as snapshots.
+    """
+
+    contract_symbol: NonEmptyString
+    symbol: Symbol
+    expiry: date
+    right: Literal["C", "P"]
+    strike: PositiveFloat
+    bid: Annotated[float, Field(allow_inf_nan=False)] | None = None
+    ask: Annotated[float, Field(allow_inf_nan=False)] | None = None
+    last_price: Annotated[float, Field(allow_inf_nan=False)] | None = None
+    last_trade_utc: AwareDatetime | None = None
+    volume: Annotated[int, Field(ge=0)] | None = None
+    open_interest: Annotated[int, Field(ge=0)] | None = None
+    implied_volatility: Annotated[float, Field(allow_inf_nan=False)] | None = None
+    underlying_price: PositiveFloat
+    underlying_time_utc: AwareDatetime | None = None
+    quote_session: date | None = None
+    purpose: Literal["atm_30d", "post_earnings"]
+    earnings_date: date | None = None
+
+    @model_validator(mode="after")
+    def available_when_fetched(self) -> OptionQuote:
+        if self.available_at_utc != self.fetched_at_utc:
+            raise ValueError("option quote availability must equal fetch time")
+        return self
+
+
+class OptionFetchRun(IngestionMetadata):
+    """Marker for one symbol attempt; rows are only visible through an ``ok`` marker."""
+
+    symbol: Symbol
+    quote_session: date | None = None
+    row_count: Annotated[int, Field(ge=0)]
+    status: Literal["ok", "empty", "failed"]
+
+
 class NewsArticle(IngestionMetadata):
     """News metadata retained for deterministic sentiment reprocessing."""
 

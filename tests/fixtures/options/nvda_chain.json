@@ -1,0 +1,5 @@
+{
+  "underlying": {"regularMarketPrice": 100.0, "marketState": "CLOSED"},
+  "strikes": [80, 89, 90, 95, 100, 105, 110, 111, 120],
+  "note": "calls and puts share these strikes; iv, bid, ask are filled by the test builder"
+}

@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from quant_system.board.options import earnings_implied_moves
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.events.expirations import monthly_expirations
 from quant_system.events.fomc import FomcCalendar
@@ -166,10 +167,17 @@ def _earnings_rows(db, cutoff, stale: StaleConfig, missing: list[str]) -> list[d
     if frame.empty:
         missing.append("earnings_calendar")
         return []
+    moves = earnings_implied_moves(
+        db.query_option_quotes(
+            cutoff_utc=cutoff, symbols=tuple(sorted({str(s) for s in frame["symbol"]}))
+        ),
+        [(str(rec["symbol"]), _day(rec["report_date"])) for rec in frame.to_dict("records")],
+    )
     rows = []
     for rec in frame.to_dict("records"):
         fetched = _dt(rec["fetched_at_utc"])
         day = _day(rec["report_date"])
+        move = moves.get((str(rec["symbol"]), day), {})
         tod = None if _null(rec["time_of_day"]) else str(rec["time_of_day"])
         rows.append(_row(
             kind="earnings", key=f"{rec['symbol']}-{day}",
@@ -178,6 +186,8 @@ def _earnings_rows(db, cutoff, stale: StaleConfig, missing: list[str]) -> list[d
             fetched_at_utc=fetched,
             stale=_is_stale(fetched, cutoff, stale.earnings_days, rec["is_stale"]),
             detail=f"{rec['name']}; {tod}" if tod else str(rec["name"]),
+            implied_move_pct=move.get("implied_move_pct"), atm_iv=move.get("atm_iv"),
+            options_quote_session=move.get("options_quote_session"),
         ))  # fmt: skip
     return rows
 

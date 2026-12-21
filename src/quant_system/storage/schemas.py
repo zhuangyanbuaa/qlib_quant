@@ -273,6 +273,41 @@ EARNINGS_CALENDAR_UPCOMING_SCHEMA = pa.schema(
     metadata={b"schema_name": b"earnings_calendar_upcoming", b"schema_version": b"1"},
 )
 
+OPTION_QUOTE_SCHEMA = pa.schema(
+    [
+        pa.field("contract_symbol", pa.string(), nullable=False),
+        pa.field("symbol", pa.string(), nullable=False),
+        pa.field("expiry", pa.date32(), nullable=False),
+        pa.field("right", pa.string(), nullable=False),
+        pa.field("strike", pa.float64(), nullable=False),
+        pa.field("bid", pa.float64(), nullable=True),
+        pa.field("ask", pa.float64(), nullable=True),
+        pa.field("last_price", pa.float64(), nullable=True),
+        pa.field("last_trade_utc", pa.timestamp("us", tz="UTC"), nullable=True),
+        pa.field("volume", pa.int64(), nullable=True),
+        pa.field("open_interest", pa.int64(), nullable=True),
+        pa.field("implied_volatility", pa.float64(), nullable=True),
+        pa.field("underlying_price", pa.float64(), nullable=False),
+        pa.field("underlying_time_utc", pa.timestamp("us", tz="UTC"), nullable=True),
+        pa.field("quote_session", pa.date32(), nullable=True),
+        pa.field("purpose", pa.string(), nullable=False),
+        pa.field("earnings_date", pa.date32(), nullable=True),
+        *INGESTION_FIELDS,
+    ],
+    metadata={b"schema_name": b"option_quotes", b"schema_version": b"1"},
+)
+
+OPTION_FETCH_RUN_SCHEMA = pa.schema(
+    [
+        pa.field("symbol", pa.string(), nullable=False),
+        pa.field("quote_session", pa.date32(), nullable=True),
+        pa.field("row_count", pa.int64(), nullable=False),
+        pa.field("status", pa.string(), nullable=False),
+        *INGESTION_FIELDS,
+    ],
+    metadata={b"schema_name": b"option_fetch_runs", b"schema_version": b"1"},
+)
+
 SURVEY_OBSERVATION_SCHEMA = pa.schema(
     [
         pa.field("series_id", pa.string(), nullable=False),

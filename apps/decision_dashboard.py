@@ -42,10 +42,12 @@ def main() -> None:
     if not dates:
         st.info("No daily reports found yet. Run `quant decision premarket` first.")
         _render_live_journal(data_root)
-        if views["sentiment"]:
-            (tab_sentiment,) = st.tabs(["Sentiment"])
-            with tab_sentiment:
-                _render_sentiment(data_root)
+        renderers = {"Sentiment": _render_sentiment, "Options": _render_options}
+        names = [n for n in renderers if views[n.lower()]]
+        if names:
+            for name, tab in zip(names, st.tabs(names), strict=True):
+                with tab:
+                    renderers[name](data_root)
         return
 
     selected_date = st.sidebar.selectbox("Report date", dates, index=0)
@@ -66,6 +68,7 @@ def main() -> None:
         tab_reports,
         tab_data,
         tab_sentiment,
+        tab_options,
     ) = st.tabs(
         [
             "Today",
@@ -77,6 +80,7 @@ def main() -> None:
             "Reports",
             "Data Health",
             "Sentiment",
+            "Options",
         ]
     )
     with tab_today:
@@ -105,6 +109,18 @@ def main() -> None:
         _render_data_health(premarket, positions, data_root)
     with tab_sentiment:
         _render_sentiment(data_root)
+    with tab_options:
+        _render_options(data_root)
+
+
+def _options_sessions(data_root: Path) -> list[str]:
+    root = data_root / "reports" / "options"
+    if not root.exists():
+        return []
+    return sorted(
+        (path.name for path in root.iterdir() if (path / "options.json").is_file()),
+        reverse=True,
+    )
 
 
 def _sentiment_sessions(data_root: Path) -> list[str]:
@@ -121,11 +137,14 @@ def available_views(data_root: Path) -> dict[str, Any]:
     """Which views have files: daily and sentiment are gated independently (D-S7)."""
     daily = _available_report_dates(data_root / "reports" / "daily")
     sentiment = _sentiment_sessions(data_root)
+    options = _options_sessions(data_root)
     return {
         "daily": bool(daily),
         "sentiment": bool(sentiment),
         "daily_dates": daily,
         "sentiment_sessions": sentiment,
+        "options": bool(options),
+        "options_sessions": options,
     }
 
 
@@ -174,6 +193,43 @@ def board_to_rows(board: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
     return rows
+
+
+def options_to_rows(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Flatten options.json into display rows; pure, reads nothing."""
+    return [
+        {
+            "symbol": item.get("symbol"),
+            "quote_session": item.get("quote_session"),
+            "atm_iv": item.get("atm_iv"),
+            "iv_rank": item.get("iv_rank"),
+            "iv_percentile": item.get("iv_percentile"),
+            "earnings_date": item.get("earnings_date"),
+            "post_earnings_expiry": item.get("post_earnings_expiry"),
+            "implied_move_pct": item.get("implied_move_pct"),
+            "flags": ",".join(item.get("flags", [])),
+            "fetched_at_utc": item.get("fetched_at_utc"),
+        }
+        for item in report.get("rows", [])
+    ]
+
+
+def _render_options(data_root: Path) -> None:
+    st.header("Options")
+    sessions = _options_sessions(data_root)
+    if not sessions:
+        st.info("No options board yet. Run `quant options board` first.")
+        return
+    selected = st.selectbox("Options session", sessions, index=0, key="options_session")
+    path = data_root / "reports" / "options" / selected / "options.json"
+    report = json.loads(path.read_text(encoding="utf-8"))
+    st.caption(
+        f"Cutoff {report.get('cutoff_utc')}; quote times unverified; "
+        "iv_rank and iv_percentile use own history only; display only, no rule reads this."
+    )
+    rows = options_to_rows(report)
+    if rows:
+        st.dataframe(pd.DataFrame(rows), width="stretch")
 
 
 def _render_sentiment(data_root: Path) -> None:

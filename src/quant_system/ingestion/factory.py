@@ -9,6 +9,7 @@ from quant_system.ingestion.earnings_calendar import AllOfBudget, EarningsCalend
 from quant_system.ingestion.federal_register import FederalRegisterAdapter
 from quant_system.ingestion.fred import FredAdapter
 from quant_system.ingestion.news import NewsUpdateConfig, NewsUpdateService
+from quant_system.ingestion.options import OptionsAdapter
 from quant_system.ingestion.prices import PriceUpdateService
 from quant_system.ingestion.reliability import (
     ProviderGuard,
@@ -185,4 +186,16 @@ def build_earnings_calendar_adapter(settings, config, transport=None):
         limiter=SlidingWindowRateLimiter(config.calls_per_minute),
         retry=config.retry.to_policy(),
     )
+    return provider
+
+
+def build_options_adapter(settings, config, ticker_factory=None, session_factory=None):
+    """Guarded option-snapshot adapter; units are charged per real HTTP request."""
+    kwargs = {}
+    if ticker_factory is not None:
+        kwargs["ticker_factory"] = ticker_factory
+    if session_factory is not None:
+        kwargs["session_factory"] = session_factory
+    provider = OptionsAdapter(settings=config, **kwargs)
+    provider.guard = build_guard(settings, provider, config)
     return provider

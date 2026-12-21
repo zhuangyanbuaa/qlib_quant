@@ -1,0 +1,15 @@
+# Yahoo option quote snapshots (Track B5). Display and forward snapshots only; never a rule input.
+provider: yahoo_options
+calls_per_minute: 30
+daily_call_budget: 300
+# Units charged per call when no counting session is available, and the minimum that must remain
+# before each call (yfinance may issue consent / cookie / crumb requests plus bounded retries).
+request_cost: 6
+max_symbols: 25
+target_days: 30
+min_days: 7
+earnings_horizon_days: 60
+strike_band: 0.10
+verified_at: 2026-12-20
+retry:
+  attempts: 1

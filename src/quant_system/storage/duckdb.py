@@ -41,6 +41,8 @@ class DuckDBAnalytics:
         self.survey_observations_root = raw_root / "survey_observations"
         self.earnings_calendar_fetches_root = raw_root / "earnings_calendar_fetches"
         self.earnings_calendar_upcoming_root = raw_root / "earnings_calendar_upcoming"
+        self.option_quotes_root = raw_root / "option_quotes"
+        self.option_fetch_runs_root = raw_root / "option_fetch_runs"
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = duckdb.connect(str(self.database_path))
 
@@ -115,6 +117,21 @@ class DuckDBAnalytics:
              "CAST(NULL AS DATE) AS report_date, CAST(NULL AS DATE) AS fiscal_date_ending, "
              "CAST(NULL AS DOUBLE) AS estimate, CAST(NULL AS VARCHAR) AS currency, "
              "CAST(NULL AS VARCHAR) AS time_of_day,"),
+            ("raw_option_quotes", self.option_quotes_root,
+             "CAST(NULL AS VARCHAR) AS contract_symbol, CAST(NULL AS VARCHAR) AS symbol, "
+             "CAST(NULL AS DATE) AS expiry, CAST(NULL AS VARCHAR) AS \"right\", "
+             "CAST(NULL AS DOUBLE) AS strike, CAST(NULL AS DOUBLE) AS bid, "
+             "CAST(NULL AS DOUBLE) AS ask, CAST(NULL AS DOUBLE) AS last_price, "
+             "CAST(NULL AS TIMESTAMPTZ) AS last_trade_utc, CAST(NULL AS BIGINT) AS volume, "
+             "CAST(NULL AS BIGINT) AS open_interest, "
+             "CAST(NULL AS DOUBLE) AS implied_volatility, "
+             "CAST(NULL AS DOUBLE) AS underlying_price, "
+             "CAST(NULL AS TIMESTAMPTZ) AS underlying_time_utc, "
+             "CAST(NULL AS DATE) AS quote_session, CAST(NULL AS VARCHAR) AS purpose, "
+             "CAST(NULL AS DATE) AS earnings_date,"),
+            ("raw_option_fetch_runs", self.option_fetch_runs_root,
+             "CAST(NULL AS VARCHAR) AS symbol, CAST(NULL AS DATE) AS quote_session, "
+             "CAST(NULL AS BIGINT) AS row_count, CAST(NULL AS VARCHAR) AS status,"),
         )  # fmt: skip
         for view, root, columns in sources:
             if list(root.rglob("*.parquet")):
@@ -147,6 +164,8 @@ class DuckDBAnalytics:
             "survey_observations",
             "earnings_calendar_fetches",
             "earnings_calendar_upcoming",
+            "option_quotes",
+            "option_fetch_runs",
         ):
             self.connection.execute(
                 f"CREATE OR REPLACE VIEW {view} AS SELECT * EXCLUDE (filename) FROM raw_{view}"
@@ -239,6 +258,42 @@ class DuckDBAnalytics:
             JOIN latest l USING (ingestion_run_id)
             {symbol_filter}
             ORDER BY u.report_date, u.symbol
+            """,
+            parameters,
+        ).fetchdf()
+
+    def query_option_quotes(
+        self, *, cutoff_utc: datetime, symbols: tuple[str, ...] | None = None
+    ) -> pd.DataFrame:
+        """Rows of the latest run per (symbol, quote_session) known at the cutoff.
+
+        The latest run marker with ``fetched_at_utc <= cutoff`` decides; only that run's
+        rows are returned, so contracts of different runs are never mixed. An empty or
+        failed latest run yields no rows (missing). Intraday runs (null quote_session)
+        are ignored. Requires ``refresh_macro_views()``.
+        """
+        cutoff = self._utc_cutoff(cutoff_utc)
+        parameters: list[object] = [cutoff, cutoff]
+        symbol_filter = ""
+        if symbols is not None:
+            symbol_filter = "AND symbol IN (SELECT unnest(?::VARCHAR[]))"
+            parameters.append([symbol.upper() for symbol in symbols])
+        return self.connection.execute(
+            f"""
+            WITH latest AS (
+                SELECT symbol, quote_session, ingestion_run_id, status FROM (
+                    SELECT *, row_number() OVER (
+                        PARTITION BY symbol, quote_session
+                        ORDER BY fetched_at_utc DESC, filename DESC
+                    ) AS _row_number FROM raw_option_fetch_runs
+                    WHERE fetched_at_utc <= ? AND available_at_utc <= ?
+                      AND quote_session IS NOT NULL {symbol_filter}
+                ) WHERE _row_number = 1 AND status = 'ok'
+            )
+            SELECT q.* FROM option_quotes q
+            JOIN latest l ON q.ingestion_run_id = l.ingestion_run_id
+                AND q.symbol = l.symbol AND q.quote_session = l.quote_session
+            ORDER BY q.symbol, q.quote_session, q.expiry, q.purpose, q."right", q.strike
             """,
             parameters,
         ).fetchdf()

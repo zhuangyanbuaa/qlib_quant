@@ -31,7 +31,9 @@ from quant_system.universe.config import RotationConfig
 LOOKBACK_DAYS = 2200  # > 1260 sessions plus the 126-session feature warm-up
 SURVEY_MIN_WEEKS = 156
 CNN_SERIES = "CNN_FEAR_GREED"
-EXTRA_SYMBOLS = ("XLY", "XLP", "SPHB", "SPLV", "SOXX", "SPY", "^VIX", "^VIX3M", "HYG", "IEF")
+EXTRA_SYMBOLS = (
+    "XLY", "XLP", "SPHB", "SPLV", "SOXX", "SPY", "^VIX", "^VIX3M", "HYG", "IEF", "^VVIX", "^SKEW",
+)  # fmt: skip
 SURVEY_SERIES = (
     "COT_ES_LEV_NET", "COT_ES_AM_NET", "COT_ES_LEV_NET_PCT_OI",
     "COT_VIX_LEV_NET", "COT_VIX_AM_NET", "COT_VIX_LEV_NET_PCT_OI",
@@ -49,7 +51,10 @@ SOURCES = {
     "xly_xlp": "daily_prices:XLY/XLP",
     "sphb_splv": "daily_prices:SPHB/SPLV",
     "soxx_spy": "daily_prices:SOXX/SPY",
+    "vvix": "daily_prices:^VVIX",
+    "skew": "daily_prices:^SKEW",
 }
+LEVELS = {"vvix": "^VVIX", "skew": "^SKEW"}
 
 
 def _ratio(prices: pd.DataFrame, num: str, den: str, sessions: pd.DatetimeIndex) -> pd.Series:
@@ -62,6 +67,16 @@ def _ratio(prices: pd.DataFrame, num: str, den: str, sessions: pd.DatetimeIndex)
     )
     closes = closes.astype(float).where(closes.astype(float).gt(0))
     return closes[num] / closes[den]
+
+
+def _level(prices: pd.DataFrame, symbol: str, sessions: pd.DatetimeIndex) -> pd.Series:
+    frame = prices.copy()
+    frame["symbol"] = frame["symbol"].astype("string").str.upper()
+    frame["session_date_ny"] = pd.to_datetime(frame["session_date_ny"])
+    frame = frame.loc[price_quality_mask(frame) & (frame["symbol"] == symbol)]
+    closes = frame.set_index("session_date_ny")["close"].astype(float)
+    closes = closes[~closes.index.duplicated(keep="last")].reindex(sessions)
+    return closes.where(closes.gt(0))
 
 
 def indicator_entry(name: str, series: pd.Series | None) -> dict[str, Any]:
@@ -105,6 +120,8 @@ def price_indicators(
         series["breadth"] = strength.groupby("session_date_ny")["breadth"].first()
         for name, (num, den) in RATIOS.items():
             series[name] = _ratio(prices, num, den, sessions)
+        for name, symbol in LEVELS.items():
+            series[name] = _level(prices, symbol, sessions)
     return [indicator_entry(name, series.get(name)) for name in SOURCES]
 
 

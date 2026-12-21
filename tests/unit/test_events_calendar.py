@@ -175,3 +175,61 @@ def test_weekend_run_uses_previous_session() -> None:
 def test_naive_cutoff_rejected(tmp_path) -> None:
     with pytest.raises(ValueError, match="timezone-aware"):
         build(tmp_path, datetime(2026, 12, 18, 22, 0))
+
+
+def earnings_row(rows, symbol):
+    return next(r for r in rows if r["kind"] == "earnings" and r["title"] == f"{symbol} earnings")
+
+
+def test_earnings_rows_carry_implied_move_only_for_matching_snapshot(tmp_path) -> None:
+    from uuid import uuid4
+
+    from options_helpers import marker, pair
+    from options_helpers import write as write_options
+
+    from quant_system.ingestion.earnings_calendar import EarningsCalendarAdapter
+
+    repo = ParquetRepository(tmp_path)
+    csv = (
+        "symbol,name,reportDate,fiscalDateEnding,estimate,currency,timeOfTheDay\n"
+        "MU,Micron,2027-02-03,2026-11-30,1.25,USD,\n"  # moved from 2027-01-20
+        "NVDA,NVIDIA,2027-01-28,2026-12-31,0.82,USD,post-market\n"
+        "AMD,AMD,2027-02-02,2026-12-31,1.10,USD,post-market\n"
+    )
+    adapter = EarningsCalendarAdapter(api_key="k", transport=lambda url, params, timeout: csv)
+    run_id = uuid4()
+    snapshot = adapter.fetch_upcoming(
+        ("MU", "NVDA", "AMD"), fetched_at_utc=WRITTEN, run_id=run_id
+    )
+    repo.write_upcoming_earnings(snapshot.rows, run_id=run_id)
+    repo.write_earnings_calendar_fetches([snapshot.fetch], run_id=run_id)
+    session = date(2027, 1, 19)
+    quotes, markers = [], []
+    for symbol, earnings, expiry in (
+        ("MU", date(2027, 1, 20), date(2027, 1, 22)),  # old report date
+        ("NVDA", date(2027, 1, 28), date(2027, 1, 29)),  # matches, expiry after
+        ("AMD", date(2027, 2, 2), date(2027, 2, 2)),  # expiry not after the report date
+    ):
+        run = uuid4()
+        quotes += pair(symbol, session=session, run_id=run, purpose="post_earnings",
+                       earnings=earnings, expiry=expiry)  # fmt: skip
+        quotes += pair(symbol, session=session, run_id=run, iv=0.30)
+        markers.append(marker(symbol, session, run))
+    write_options(repo, quotes, markers)
+    payload = build(tmp_path, datetime(2027, 1, 19, 22, 0, tzinfo=UTC))
+    rows = payload["windows"]["1_month"]["rows"]
+    nvda = earnings_row(rows, "NVDA")
+    assert nvda["implied_move_pct"] == pytest.approx(2.2 / 100.0)
+    assert nvda["atm_iv"] == pytest.approx(0.40) and nvda["options_quote_session"] == "2027-01-19"
+    for symbol in ("MU", "AMD"):
+        row = earnings_row(rows, symbol)
+        assert (row["implied_move_pct"], row["atm_iv"], row["options_quote_session"]) == (
+            None, None, None,
+        )
+
+
+def test_earnings_rows_without_options_have_null_fields(tmp_path) -> None:
+    seed(tmp_path)
+    mu = earnings_row(build(tmp_path, FROZEN_NOW)["windows"]["1_month"]["rows"], "MU")
+    assert mu["implied_move_pct"] is None and mu["atm_iv"] is None
+    assert mu["options_quote_session"] is None
