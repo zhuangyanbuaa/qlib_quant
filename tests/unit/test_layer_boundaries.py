@@ -127,6 +127,7 @@ MACRO_NAMES = (
     "events.calendar",
     "events.ics",
     "board.sentiment",
+    "board.options",
     # B3 (D-S8): survey table, reader, series prefixes
     "survey_observations",
     "query_survey_observations",
@@ -135,6 +136,15 @@ MACRO_NAMES = (
     "COT_",
     "NAAIM_",
     "AAII_",
+    # B5 (D-O7): option snapshots
+    "option_quotes",
+    "option_fetch_runs",
+    "query_option_quotes",
+    "write_option_quotes",
+    "read_option_quotes",
+    "write_option_fetch_runs",
+    "read_option_fetch_runs",
+    "quant_system.ingestion.options",
 )
 
 

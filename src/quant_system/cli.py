@@ -80,6 +80,7 @@ from quant_system.ingestion.factory import (
     build_fred_adapter,
     build_guard,
     build_news_service,
+    build_options_adapter,
     build_sec_backfill_service,
 )
 from quant_system.ingestion.federal_register import (
@@ -1457,6 +1458,114 @@ def events_calendar(
                 "warnings": payload["warnings"],
                 "json": str(json_path),
                 "ics": str(ics_path),
+            },
+            indent=2,
+        )
+    )
+
+
+OPTIONS_CONFIG_PATH = PROJECT_ROOT / "configs" / "sources" / "options.yaml"
+options_app = typer.Typer(help="Display-only option snapshots (B5).", no_args_is_help=True)
+app.add_typer(options_app, name="options")
+
+
+def _options_symbols(settings, as_of: date) -> tuple[str, ...]:
+    """Open positions first, then the semiconductor leaders (priority order for the cap)."""
+    from quant_system.universe.rotation_leaders import SEMICONDUCTORS, load_rotation_leaders
+
+    with OperationsRegistry(settings.resolved_data_dir / "db" / "operations.sqlite") as store:
+        held = sorted({p.symbol.upper() for p in reconstruct_open_positions(store.manual_fills())})
+    leaders = load_rotation_leaders(as_of).symbols_for(SEMICONDUCTORS)
+    return tuple(dict.fromkeys([*held, *(s.upper() for s in leaders)]))
+
+
+@options_app.command("snapshot")
+def options_snapshot(
+    config_path: Annotated[
+        Path, typer.Option("--config", exists=True, dir_okay=False)
+    ] = OPTIONS_CONFIG_PATH,
+) -> None:
+    """Append near-the-money option quotes for held and semiconductor-leader symbols."""
+    from zoneinfo import ZoneInfo
+
+    from quant_system.ingestion.options import load_options_settings
+
+    settings = get_settings()
+    config = load_options_settings(config_path)
+    now = datetime.now(UTC)
+    today = now.astimezone(ZoneInfo("America/New_York")).date()
+    symbols = _options_symbols(settings, today)
+    if not symbols:
+        typer.secho("No held or leader symbols.", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+    repository = ParquetRepository(settings.resolved_data_dir)
+    earnings: dict[str, date] = {}
+    with DuckDBAnalytics(
+        settings.resolved_data_dir / "db" / "analytics.duckdb", repository.daily_prices_root
+    ) as analytics:
+        analytics.refresh_macro_views()
+        frame = analytics.query_earnings_calendar_upcoming(cutoff_utc=now, symbols=symbols)
+    for row in frame.itertuples():
+        report = row.report_date.date() if hasattr(row.report_date, "date") else row.report_date
+        if report >= today and (row.symbol not in earnings or report < earnings[row.symbol]):
+            earnings[row.symbol] = report
+    adapter = build_options_adapter(settings, config)
+    run_id = uuid4()
+    snapshot = adapter.fetch_snapshot(
+        symbols, fetched_at_utc=now, run_id=run_id, earnings_dates=earnings
+    )
+    # rows first, run markers last: a crash in between leaves no visible snapshot
+    repository.write_option_quotes(snapshot.quotes, run_id=run_id)
+    repository.write_option_fetch_runs(snapshot.runs, run_id=run_id)
+    by_status: dict[str, list[str]] = {"ok": [], "empty": [], "failed": []}
+    for run in snapshot.runs:
+        by_status[run.status].append(run.symbol)
+    typer.echo(
+        json.dumps(
+            {
+                "rows": len(snapshot.quotes),
+                **by_status,
+                "errors": dict(snapshot.errors),
+                "stopped": snapshot.stopped,
+                "not_attempted": list(snapshot.symbols_skipped),
+                "units_charged": snapshot.units_charged,
+                "ingestion_run_id": str(run_id),
+            },
+            indent=2,
+        )
+    )
+    if snapshot.runs and not by_status["ok"] and not by_status["empty"]:
+        raise typer.Exit(1)
+
+
+@options_app.command("board")
+def options_board(
+    as_of: Annotated[
+        str | None,
+        typer.Option("--as-of", help="ISO UTC cutoff (Z allowed). Default: now."),
+    ] = None,
+) -> None:
+    """Write reports/options/<session>/options.json (display only; no rule reads it)."""
+    from quant_system.board.options import build_board, write_board
+
+    cutoff_utc = _parse_cli_datetime(as_of) if as_of else _utc_now()
+    settings = get_settings()
+    repository = ParquetRepository(settings.resolved_data_dir)
+    with DuckDBAnalytics(
+        settings.resolved_data_dir / "db" / "analytics.duckdb", repository.daily_prices_root
+    ) as analytics:
+        board = build_board(analytics, cutoff=cutoff_utc)
+    path = write_board(board, settings.resolved_data_dir / "reports")
+    typer.echo(
+        json.dumps(
+            {
+                "session": board["session"],
+                "cutoff_utc": board["cutoff_utc"],
+                "missing": [r["symbol"] for r in board["rows"] if "missing" in r["flags"]],
+                "no_usable_atm": [
+                    r["symbol"] for r in board["rows"] if "no_usable_atm" in r["flags"]
+                ],
+                "json": str(path),
             },
             indent=2,
         )

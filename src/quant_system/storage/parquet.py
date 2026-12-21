@@ -29,6 +29,8 @@ from quant_system.domain.models import (
     MacroReleaseFetch,
     ManualEvent,
     NewsArticle,
+    OptionFetchRun,
+    OptionQuote,
     ReferenceCik,
     SurveyObservation,
     UpcomingEarnings,
@@ -52,6 +54,8 @@ from quant_system.storage.schemas import (
     MARKET_OBSERVATION_SCHEMA,
     NEWS_ARTICLE_SCHEMA,
     NEWS_COVERAGE_SCHEMA,
+    OPTION_FETCH_RUN_SCHEMA,
+    OPTION_QUOTE_SCHEMA,
     REFERENCE_CIK_SCHEMA,
     SECURITY_LIFECYCLE_SCHEMA,
     SURVEY_OBSERVATION_SCHEMA,
@@ -130,6 +134,8 @@ class ParquetRepository:
         self.earnings_calendar_upcoming_root = (
             self.data_root / "raw" / "earnings_calendar_upcoming"
         )
+        self.option_quotes_root = self.data_root / "raw" / "option_quotes"
+        self.option_fetch_runs_root = self.data_root / "raw" / "option_fetch_runs"
 
     def write_market_observations(
         self, records: Iterable[MarketObservation], *, run_id: UUID, batch_id: str = "context"
@@ -289,6 +295,30 @@ class ParquetRepository:
         return self._read_table(
             self.earnings_calendar_fetches_root, EARNINGS_CALENDAR_FETCH_SCHEMA
         )
+
+    def write_option_quotes(
+        self, records: Iterable[OptionQuote], *, run_id: UUID, batch_id: str = "yahoo"
+    ) -> list[Path]:
+        """Append quote rows; write these before the run markers."""
+        return self._write_simple(
+            records, OptionQuote, run_id=run_id, batch_id=batch_id,
+            root=self.option_quotes_root, schema=OPTION_QUOTE_SCHEMA, name="option-quote",
+        )  # fmt: skip
+
+    def write_option_fetch_runs(
+        self, records: Iterable[OptionFetchRun], *, run_id: UUID, batch_id: str = "yahoo"
+    ) -> list[Path]:
+        return self._write_simple(
+            records, OptionFetchRun, run_id=run_id, batch_id=batch_id,
+            root=self.option_fetch_runs_root, schema=OPTION_FETCH_RUN_SCHEMA,
+            name="option-fetch-run",
+        )  # fmt: skip
+
+    def read_option_quotes(self) -> pa.Table:
+        return self._read_table(self.option_quotes_root, OPTION_QUOTE_SCHEMA)
+
+    def read_option_fetch_runs(self) -> pa.Table:
+        return self._read_table(self.option_fetch_runs_root, OPTION_FETCH_RUN_SCHEMA)
 
     def write_manual_events(
         self, records: Iterable[ManualEvent], *, run_id: UUID, batch_id: str = "manual"

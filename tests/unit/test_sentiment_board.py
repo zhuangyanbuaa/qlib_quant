@@ -42,7 +42,8 @@ def pattern(symbol: str) -> np.ndarray:
 
 def write_prices(root, *, skip: set[tuple[str, date]] = frozenset(), drop: set[str] = frozenset()):
     repository = ParquetRepository(root)
-    symbols = (*ROTATION.sector_etfs, "SPY", "^VIX", "^VIX3M", "HYG", "IEF", "SPHB", "SPLV")
+    symbols = (*ROTATION.sector_etfs, "SPY", "^VIX", "^VIX3M", "HYG", "IEF", "SPHB", "SPLV",
+               "^VVIX", "^SKEW")
     for symbol in dict.fromkeys(symbols):
         if symbol in drop:
             continue
@@ -75,13 +76,17 @@ def by_name(result):
     return {r["name"]: r for r in result["indicators"]}
 
 
-def test_six_indicators_and_hand_computed_percentiles(tmp_path) -> None:
+def test_eight_indicators_and_hand_computed_percentiles(tmp_path) -> None:
     write_prices(tmp_path)
     result = board(tmp_path)
     rows = by_name(result)
     assert result["session"] == LAST.isoformat() and set(rows) == {
-        "vix_term", "credit_ratio", "breadth", "xly_xlp", "sphb_splv", "soxx_spy"
+        "vix_term", "credit_ratio", "breadth", "xly_xlp", "sphb_splv", "soxx_spy", "vvix", "skew"
     }  # fmt: skip
+    # ^VVIX / ^SKEW rise steadily: the latest close is the 5-year maximum
+    for name, close in (("vvix", 100 + 0.05 * (N - 1)), ("skew", 100 + 0.05 * (N - 1))):
+        assert rows[name]["value"] == pytest.approx(close)
+        assert rows[name]["percentile_5y"] == 100.0 and rows[name]["extreme"]
     for row in rows.values():
         assert row["flags"] == [] and row["as_of_date"] == LAST.isoformat(), row
     # XLY rises 1/session vs XLP 0.05/session: ratio strictly increasing, latest is the maximum
@@ -180,3 +185,11 @@ def test_survey_percentile_needs_156_weeks(tmp_path) -> None:
     }["NAAIM_EXPOSURE"]
     assert naaim["percentile_own_history"] == 0.0  # latest (i=0, value 50) is the minimum
     assert "insufficient_history" not in naaim["flags"]
+
+
+def test_vvix_skew_missing_and_stale_like_other_price_indicators(tmp_path) -> None:
+    write_prices(tmp_path, drop={"^VVIX"}, skip={("^SKEW", LAST)})
+    rows = by_name(board(tmp_path))
+    assert rows["vvix"]["flags"] == ["missing"] and rows["vvix"]["value"] is None
+    assert rows["skew"]["flags"] == ["stale"] and not rows["skew"]["extreme"]
+    assert rows["skew"]["as_of_date"] != LAST.isoformat()
