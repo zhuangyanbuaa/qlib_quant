@@ -50,6 +50,11 @@ def build_weekly_review(settings, *, session, cutoff):
     since = datetime.combine(monday, datetime.min.time(), ZoneInfo("America/New_York")).astimezone(
         UTC
     )
+    # A paper run after Friday's close (e.g. Saturday) must not fall between two weeks.
+    # shortcut: a run between that close and last week's cutoff counts in both reviews;
+    # store the previous cutoff if that ever matters.
+    previous = clock.calendar.date_to_session(monday - timedelta(days=1), direction="previous")
+    paper_since = clock.session_close_utc(previous.date())
     facts = {"manual": [], "paper": [], "decisions": [], "scheduled": []}
     database = root / "db/operations.sqlite"
     if database.exists():
@@ -64,8 +69,9 @@ def build_weekly_review(settings, *, session, cutoff):
                     for raw in db.execute(f"SELECT * FROM {table}"):
                         row = dict(raw)
                         created = datetime.fromisoformat(row["created_at_utc"])
+                        # A paper exit can be backfilled later: count it in the week it ran.
                         event = datetime.fromisoformat(
-                            row.get("fill_time_utc", row["created_at_utc"])
+                            row["fill_time_utc"] if key == "manual" else row["created_at_utc"]
                         )
                         # Human decisions may be recorded on a later day; require both bounds.
                         if key == "decisions" and row["decision_session"] not in sessions:
@@ -73,7 +79,7 @@ def build_weekly_review(settings, *, session, cutoff):
                         if (
                             created.utcoffset() is not None
                             and event.utcoffset() is not None
-                            and since <= event <= cutoff
+                            and (paper_since if key == "paper" else since) <= event <= cutoff
                             and created <= cutoff
                         ):
                             facts[key].append(row)

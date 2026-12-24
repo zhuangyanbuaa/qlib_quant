@@ -50,6 +50,7 @@ def main() -> None:
     research = _latest_json(date_root, "research.json")
     leverage = _latest_json(date_root, "leverage_overlay_universe.json")
     positions = _latest_json(date_root, "positions.json")
+    watchlist = _latest_json(date_root, "watchlist.json")
 
     (
         tab_today,
@@ -60,6 +61,7 @@ def main() -> None:
         tab_portfolio,
         tab_reports,
         tab_data,
+        tab_watchlist,
     ) = st.tabs(
         [
             "Today",
@@ -70,6 +72,7 @@ def main() -> None:
             "Portfolio",
             "Reports",
             "Data Health",
+            "自选",
         ]
     )
     with tab_today:
@@ -96,6 +99,8 @@ def main() -> None:
         _render_reports(date_root)
     with tab_data:
         _render_data_health(premarket, positions, data_root)
+    with tab_watchlist:
+        _render_watchlist(watchlist, index_report)
 
 
 def _available_report_dates(daily_root: Path) -> list[str]:
@@ -520,6 +525,109 @@ def _render_data_health(
         st.subheader("Latest Quality Report")
         st.caption(str(quality_files[-1]))
         st.json(json.loads(quality_files[-1].read_text(encoding="utf-8")))
+
+
+WATCHLIST_COMMAND = "quant decision watchlist"
+_STATE_LABELS = {"above": "站上", "below": "跌破"}
+_STATUS_LABELS = {
+    "ok": "正常",
+    "stale": "过期",
+    "insufficient_history": "历史不足",
+    "no_mapping": "仅富途",
+    "no_data": "无数据",
+}
+
+
+def _watchlist_run_mismatch(
+    report: dict[str, Any], main_report: dict[str, Any] | None
+) -> str | None:
+    """Return the watchlist's run_id when it differs from the main report's run_id."""
+    main_id = ((main_report or {}).get("metadata") or {}).get("run_id")
+    watch_id = report.get("metadata", {}).get("run_id")
+    return str(watch_id) if main_id and watch_id and main_id != watch_id else None
+
+
+def _render_watchlist(
+    report: dict[str, Any] | None, main_report: dict[str, Any] | None = None
+) -> None:
+    st.header("自选")
+    if report is None:
+        st.info(f"本日没有 watchlist.json。请运行 `{WATCHLIST_COMMAND}`。")
+        return
+    metadata = report["metadata"]
+    if _watchlist_run_mismatch(report, main_report):
+        st.warning("自选数据来自另一次运行 (run_id 与主日报不同), 请核对生成时间。")
+    fetch_status = metadata.get("watchlist_prices_status")  # absent in older reports
+    if fetch_status in {"BLOCKED", "FAILED", "UNAVAILABLE"}:
+        st.warning("自选行情抓取异常, 数据可能不是最新")
+    counts = report.get("counts", {})
+    st.caption(
+        f"Run ID: {metadata.get('run_id', '')} · 生成 {metadata.get('generated_at_utc', '')} · "
+        f"截至 {metadata.get('as_of_session', '')} · 上下文行情 "
+        f"{metadata.get('context_prices_status') or '未知'} · 自选行情 {fetch_status or '未知'}"
+    )
+    col1, col2, col3 = st.columns(3)
+    col1.metric("过期 stale", counts.get("stale", 0))
+    col2.metric("无数据 no_data", counts.get("no_data", 0))
+    col3.metric("历史不足", counts.get("insufficient_history", 0))
+    groups = report.get("groups", [])
+    keys = [g["key"] for g in groups]
+    names = {g["key"]: g["name"] for g in groups}
+    if not keys:
+        st.info("报告中没有分组。")
+        return
+    key = st.selectbox("分组", keys, index=0, format_func=lambda k: names.get(k, k))
+    note = next((g.get("note") for g in groups if g["key"] == key), "")
+    if note:
+        st.caption(note)
+    st.caption("R = 轮动龙头 | 近似 = 非美股, 按纽约日期对齐, 仅供参考 | 仅富途 = 无行情映射")
+    frame = _prepare_watchlist_frame(report, key)
+    st.dataframe(
+        frame,
+        hide_index=True,
+        width="stretch",
+        placeholder="—",
+        column_config={
+            "走势": st.column_config.LineChartColumn("走势(60)"),
+            "收盘": st.column_config.NumberColumn(format="%.2f"),
+            "1D": st.column_config.NumberColumn(format="%.2f"),
+            "5D": st.column_config.NumberColumn(format="%.2f"),
+            "20D": st.column_config.NumberColumn(format="%.2f"),
+            "距52周高%": st.column_config.NumberColumn(format="%.1f"),
+        },
+    )
+
+
+def _prepare_watchlist_frame(report: dict[str, Any], group_key: str) -> pd.DataFrame:
+    """Pure table builder: numbers pass through unchanged, only labels are derived."""
+    rows = [row for row in report.get("rows", []) if row["group"] == group_key]
+    records = []
+    for row in rows:
+        badges = []
+        if row.get("rotation_leader"):
+            badges.append("R")
+        if row.get("approximate"):
+            badges.append("近似")
+        if row.get("kind") == "futu_only":
+            badges.append("仅富途")
+        records.append(
+            {
+                "名称": f"{row['name']} ({row['futu_code']})",
+                "收盘": row.get("close"),
+                "1D": row.get("change_1d"),
+                "5D": row.get("change_5d"),
+                "20D": row.get("change_20d"),
+                "涨跌幅单位": "bp" if row.get("change_unit") == "bp" else "%",
+                "MA50": _STATE_LABELS.get(row.get("ma50_state")),
+                "MA200": _STATE_LABELS.get(row.get("ma200_state")),
+                "距52周高%": row.get("dist_high_252_pct"),
+                "走势": list(row.get("spark") or []),
+                "状态": _STATUS_LABELS.get(row.get("data_status"), row.get("data_status", "")),
+                "滞后(日)": row.get("lag_sessions"),
+                "标记": " ".join(badges),
+            }
+        )
+    return pd.DataFrame(records)
 
 
 def _render_live_journal(data_root: Path) -> None:

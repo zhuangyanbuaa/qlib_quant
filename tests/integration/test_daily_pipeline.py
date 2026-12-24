@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from quant_system.operations.pipeline import run_daily_pipeline
 from quant_system.operations.registry import PipelineBusy, pipeline_lock
 from quant_system.settings import Settings
 from quant_system.storage.parquet import ParquetRepository
+from quant_system.storage.sqlite import OperationsRegistry
 
 
 def context(tmp_path):
@@ -56,6 +58,7 @@ def test_live_pipeline_caches_run_and_records_stages(tmp_path):
         "readiness",
         "prices",
         "context_prices",
+        "watchlist_prices",
         "market_context_acquisition",
         "market_context",
         "news",
@@ -333,8 +336,203 @@ def test_production_price_batches_share_rate_guard_but_not_failure_denominator(
     monkeypatch.setattr("quant_system.operations.pipeline.build_price_service", factory)
     result = run_daily_pipeline(settings, manual_news=True, **kwargs)
     assert result["status"] == "DEGRADED"
-    assert len(instances) == 2
+    assert len(instances) == 3  # prices, context proxies, watchlist
     assert instances[0].config.core_symbols == ("SPY", "QQQ")
     assert instances[1].config.core_symbols == ()
     assert observed_guards[0] is observed_guards[1]
     assert "^VIX" not in instances[0].requested and "^VIX" in instances[1].requested
+
+
+def test_context_stage_requests_proxies_and_watchlist_symbols_without_core(tmp_path, monkeypatch):
+    settings, kwargs = context(tmp_path)
+    kwargs.pop("context_price_service")
+    instances = []
+
+    class Recording(Service):
+        def __init__(self, config):
+            super().__init__()
+            self.config = config
+            self.guard = object()
+
+        def run(self, symbols, **options):
+            self.requested = symbols
+            return super().run(symbols, **options)
+
+    def factory(settings, config, repo):
+        instances.append(Recording(config))
+        return instances[-1]
+
+    monkeypatch.setattr("quant_system.operations.pipeline.build_price_service", factory)
+    run_daily_pipeline(settings, manual_news=True, **kwargs)
+    assert instances[1].config.core_symbols == ()
+    assert {"SOXL", "SOXS", "^VIX3M", "HYG"} <= set(instances[1].requested)
+    assert not {"0700.HK", "BRK-B", "^TNX"} & set(instances[1].requested)
+    requested = set(instances[2].requested)  # the separate watchlist stage
+    assert instances[2].config.core_symbols == ()
+    assert {"0700.HK", "BRK-B", "^TNX"} <= requested
+    assert not {"SOXL", "SOXS", "^VIX3M", "HYG"} & requested
+    assert not {"USDJPY", "BTC", "XAUUSD", "CLMAIN", "USDINDEX", "AAPL"} & requested
+    assert not any(s.startswith("LIST") for s in requested)
+
+
+class Raising(Service):
+    def run(self, *args, **kwargs):
+        raise RuntimeError("yahoo down")
+
+
+class SplitServices(Service):
+    """Context stage and watchlist stage share one injected service; tell them apart."""
+
+    def __init__(self, context_status="SUCCESS", watchlist_status="SUCCESS", crash_watchlist=False):
+        super().__init__()
+        self.statuses = (context_status, watchlist_status)
+        self.crash_watchlist = crash_watchlist
+
+    def run(self, symbols, **kwargs):
+        watchlist = "0700.HK" in symbols
+        if watchlist and self.crash_watchlist:
+            raise RuntimeError("yahoo down")
+        self.status = self.statuses[watchlist]
+        return super().run(symbols, **kwargs)
+
+
+def completed_builder(**kwargs):
+    from quant_system.decision.workbench import run_daily_workbench_workflow
+
+    report, artifacts = run_daily_workbench_workflow(**kwargs)
+    return report | {"status": "COMPLETED"}, artifacts
+
+
+@pytest.fixture
+def healthy_context(monkeypatch):
+    """Make every non-price stage healthy so the run status isolates the price stages."""
+    from quant_system.operations import pipeline
+
+    monkeypatch.setattr(pipeline, "collect_market_context", lambda *a, **k: {"status": "SUCCESS"})
+    monkeypatch.setattr(pipeline, "select_market_context", lambda *a, **k: {})
+
+
+def live_status(tmp_path, service):
+    settings, kwargs = context(tmp_path)
+    kwargs["context_price_service"] = service
+    manual = dict(price_service=Service(), news_service=Service(), manual_news=True)
+    return run_daily_pipeline(settings, report_builder=completed_builder, **manual, **kwargs)
+
+
+def watchlist_fetch_status(result):
+    path = Path(result["report_path"]).parent / "watchlist.json"
+    return json.loads(path.read_text())["metadata"]["watchlist_prices_status"]
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_watchlist_stage_failure_leaves_run_status_unchanged(tmp_path, crash, healthy_context):
+    baseline = live_status(tmp_path / "base", SplitServices())
+    assert baseline["status"] != "DEGRADED"
+    for status in ("DEGRADED", "BLOCKED", "UNAVAILABLE"):
+        result = live_status(
+            tmp_path / f"{status}{crash}",
+            SplitServices(watchlist_status=status, crash_watchlist=crash),
+        )
+        assert result["status"] == baseline["status"]
+        assert Path(result["report_path"]).exists()
+        assert result["watchlist_report"] == "ok"
+        assert watchlist_fetch_status(result) == (
+            result["stages"]["watchlist_prices"]["result"]["status"]
+        )
+    assert watchlist_fetch_status(baseline) == "SUCCESS"
+    assert result["stages"]["watchlist_prices"]["result"]["status"] in {
+        "BLOCKED",
+        "DEGRADED",
+        "SUCCESS",
+        "UNAVAILABLE",
+    }
+    if crash:
+        assert result["stages"]["watchlist_prices"]["result"]["status"] == "UNAVAILABLE"
+
+
+def test_context_stage_failure_still_degrades_run(tmp_path, healthy_context):
+    assert live_status(tmp_path / "base", SplitServices())["status"] != "DEGRADED"
+    for index, service in enumerate((SplitServices(context_status="BLOCKED"), Raising())):
+        result = live_status(tmp_path / f"c{index}", service)
+        assert result["status"] == "DEGRADED"
+    assert result["stages"]["context_prices"]["result"]["status"] == "UNAVAILABLE"
+
+
+def test_unreadable_watchlist_config_does_not_crash_pipeline(tmp_path):
+    settings, kwargs = context(tmp_path)
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("not: [a valid watchlist")
+    result = run_daily_pipeline(settings, mode="replay", futu_watchlist_path=bad, **kwargs)
+    assert Path(result["report_path"]).exists()
+    assert result["watchlist_report"] == "skipped"
+    assert not (Path(result["report_path"]).parent / "watchlist.json").exists()
+
+
+def test_watchlist_and_digest_files_are_in_cache_identity(tmp_path):
+    settings, kwargs = context(tmp_path)
+    futu = tmp_path / "futu.yaml"
+    futu.write_text(Path("configs/universe/futu_watchlist.yaml").read_text(encoding="utf-8"))
+    digest = tmp_path / "digest.yaml"
+    digest.write_text(Path("configs/reports/daily_digest.yaml").read_text(encoding="utf-8"))
+    options = dict(mode="replay", futu_watchlist_path=futu, digest_config_path=digest, **kwargs)
+    first = run_daily_pipeline(settings, **options)
+    assert run_daily_pipeline(settings, **options)["run_id"] == first["run_id"]
+    for path in (futu, digest):
+        path.write_text(path.read_text(encoding="utf-8") + "# edited\n")  # bytes only, same model
+        changed = run_daily_pipeline(settings, **options)
+        assert changed["run_id"] != first["run_id"]
+        first = changed
+
+
+def test_pipeline_writes_watchlist_json_and_survives_its_failure(tmp_path, monkeypatch):
+    settings, kwargs = context(tmp_path)
+    result = run_daily_pipeline(settings, mode="replay", **kwargs)
+    written = Path(result["report_path"]).parent / "watchlist.json"
+    assert written.exists()
+    report = json.loads(written.read_text())
+    assert report["metadata"]["as_of_session"] == "2026-06-30"
+    assert result["watchlist_report"] == "ok"
+    ok_rows = [r for r in report["rows"] if r["data_status"] == "ok"]
+    assert {"AAPL", "SPY", "QQQ"} <= {r["futu_code"] for r in ok_rows}
+    spy = next(r for r in ok_rows if r["futu_code"] == "SPY")
+    assert spy["close"] and spy["ma200_state"] and spy["dist_high_252_pct"] is not None
+
+    def boom(**_):
+        raise RuntimeError("watchlist broke")
+
+    monkeypatch.setattr("quant_system.operations.pipeline.run_watchlist_workflow", boom)
+    other, other_kwargs = context(tmp_path / "second")
+    failed = run_daily_pipeline(other, mode="replay", **other_kwargs)
+    assert failed["status"] == result["status"] and Path(failed["report_path"]).exists()
+    assert failed["watchlist_report"] == "failed"
+    assert not (Path(failed["report_path"]).parent / "watchlist.json").exists()
+
+
+def test_stored_summary_has_no_stages_but_report_and_reuse_do(tmp_path):
+    settings, kwargs = context(tmp_path)
+    prices, news = Service(), Service("DEGRADED")
+    first = run_daily_pipeline(settings, price_service=prices, news_service=news, **kwargs)
+    with sqlite3.connect(settings.resolved_data_dir / "db/operations.sqlite") as db:
+        (stored,) = db.execute("SELECT summary_json FROM pipeline_runs").fetchone()
+    assert "stages" not in json.loads(stored)
+    assert "stages" in json.loads(Path(first["pipeline_report_path"]).read_text())
+    second = run_daily_pipeline(settings, price_service=prices, news_service=news, **kwargs)
+    assert second["reused"] is True
+    assert second["stages"] == first["stages"]
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_pipeline_backs_up_the_journal_and_survives_backup_failure(tmp_path, monkeypatch, broken):
+    settings, kwargs = context(tmp_path)
+    with OperationsRegistry(settings.resolved_data_dir / "db/operations.sqlite") as store:
+        store.record_manual_decision(symbol="AAPL", decision_session="2026-06-30", action="WATCH")
+    if broken:
+
+        def fail(*_args, **_kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr("quant_system.operations.pipeline.backup_journal", fail)
+    result = run_daily_pipeline(settings, mode="replay", **kwargs)
+    assert result["status"] == "DEGRADED"
+    backup = settings.resolved_data_dir / "backups/journal-2026-07-01.sqlite"
+    assert backup.exists() is not broken

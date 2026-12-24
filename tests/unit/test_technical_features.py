@@ -97,3 +97,23 @@ def test_relative_return_uses_same_date_benchmark() -> None:
     assert np.isclose(latest["return60"], 0.2)
     assert np.isclose(latest["benchmark_return60"], 0.1)
     assert np.isclose(latest["relative_return60"], 0.1)
+
+
+def test_high_close_252_includes_current_bar_and_is_not_required() -> None:
+    config = TechnicalFeatureConfig(high_close_window=4)
+    prices = price_frame("AAA", [10, 12, 11, 9, 8, 13])
+    result = build_technical_features(prices, config=config)
+
+    assert result["high_close_252"].isna().tolist() == [True, True, True, False, False, False]
+    assert result["high_close_252"].tolist()[3:] == [12.0, 12.0, 13.0]
+    default = build_technical_features(price_frame("AAA", [10.0] * 100))
+    assert default["high_close_252"].isna().all()
+
+
+def test_high_close_252_excludes_peaks_older_than_the_window() -> None:
+    old = price_frame("AAA", [500.0] + [100.0] * 259)  # peak 260 sessions back
+    assert build_technical_features(old)["high_close_252"].iloc[-1] == 100.0
+    inside = price_frame("AAA", [100.0] * 8 + [500.0] + [100.0] * 251)  # 252nd-oldest bar
+    assert build_technical_features(inside)["high_close_252"].iloc[-1] == 500.0
+    edge = price_frame("AAA", [500.0] + [100.0] * 252)  # 253 bars: peak just dropped out
+    assert build_technical_features(edge)["high_close_252"].iloc[-1] == 100.0

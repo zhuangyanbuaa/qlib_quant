@@ -1,4 +1,4 @@
-"""Layers must not import the download layer.
+"""Per-layer import bans (R0.1) and the rotation_leaders reader rule.
 
 Limitation: only direct imports are checked; transitive dependencies are not.
 """
@@ -8,14 +8,22 @@ from pathlib import Path
 
 ROOT = Path(__file__).parents[2] / "src"
 LAYERS = ("strategy", "features", "backtest", "models", "decision", "domain", "storage", "quality")
-BANNED = "quant_system.ingestion"
+INGESTION = "quant_system.ingestion"
+BAN_MAP = {
+    **dict.fromkeys(LAYERS, (INGESTION,)),
+    "strategy": (INGESTION, "quant_system.decision"),
+    "features": (INGESTION, "quant_system.decision"),
+    "ingestion": ("quant_system.strategy", "quant_system.decision"),
+}
+# Display / scan-only lists that backtests and models must never read.
+NO_READ = {"backtest": ("rotation_leaders",), "models": ("rotation_leaders",)}
 
 
-def _banned(name):
-    return name == BANNED or name.startswith(BANNED + ".")
+def _banned(name, banned=(INGESTION,)):
+    return any(name == ban or name.startswith(ban + ".") for ban in banned)
 
 
-def violations(source, path):
+def violations(source, path, banned=(INGESTION,)):
     parts = list(Path(path).with_suffix("").parts)
     package = parts[parts.index("quant_system") : -1]
     found = []
@@ -31,18 +39,35 @@ def violations(source, path):
             names = [module] + [f"{module}.{alias.name}" for alias in node.names]
         else:
             continue
-        found += [(node.lineno, n) for n in names if _banned(n)]
+        found += [(node.lineno, n) for n in names if _banned(n, banned)]
     return found
 
 
-def test_layers_do_not_import_ingestion():
+def test_layers_respect_the_ban_map():
     bad = []
-    for layer in LAYERS:
+    for layer, banned in BAN_MAP.items():
         files = list((ROOT / "quant_system" / layer).rglob("*.py"))
         assert files, f"no files scanned for layer {layer}"  # guard against silent pass on renames
         for file in files:
-            bad += [(str(file), *v) for v in violations(file.read_text(), file)]
+            bad += [(str(file), *v) for v in violations(file.read_text(), file, banned)]
     assert not bad
+
+
+def test_backtest_and_models_do_not_read_rotation_leaders():
+    bad = []
+    for layer, needles in NO_READ.items():
+        for file in (ROOT / "quant_system" / layer).rglob("*.py"):
+            text = file.read_text()
+            bad += [(str(file), n) for n in needles if n in text]
+    assert not bad
+
+
+def test_ban_map_catches_new_rules():
+    strategy = "src/quant_system/strategy/x.py"
+    assert violations("from quant_system.decision import x", strategy, BAN_MAP["strategy"])
+    ingestion = "src/quant_system/ingestion/x.py"
+    assert violations("import quant_system.strategy.y", ingestion, BAN_MAP["ingestion"])
+    assert not violations("import quant_system.domain.y", ingestion, BAN_MAP["ingestion"])
 
 
 def test_scanner_catches_violations():

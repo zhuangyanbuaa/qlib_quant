@@ -71,6 +71,11 @@ status before creating recommendation reports. Explicit stale/invalid candidate
 bars cannot satisfy the dip or confirmation rule. Zero volume alone is not a
 suspension detector; securities lifecycle checks remain a separate follow-up.
 
+One exception: a row whose `quality_flags` contain `stale_at_migration` is not
+rejected for `is_stale` alone. That marker means the whole legacy file was old
+when it was migrated, not that the bar is wrong. All other bar checks still
+apply, and the raw Parquet keeps both `is_stale` and the flag.
+
 **Availability limitation:** legacy records and historical Yahoo backfills
 include inferred availability timestamps. The replay guarantee is relative to
 the recorded metadata. This does not reconstruct missing historical publication

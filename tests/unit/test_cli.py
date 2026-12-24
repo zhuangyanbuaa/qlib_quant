@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 
 import pytest
 from typer.testing import CliRunner
@@ -6,6 +7,7 @@ from typer.testing import CliRunner
 from quant_system import __version__
 from quant_system.cli import app
 from quant_system.settings import Settings, get_settings
+from quant_system.storage.sqlite import OperationsRegistry
 
 runner = CliRunner()
 
@@ -455,3 +457,65 @@ def test_price_snapshot_cli_argument_error_is_blocked_json(tmp_path, monkeypatch
     finally:
         get_settings.cache_clear()
     assert result.exit_code == 2 and "BLOCKED" in result.stdout
+
+
+def test_journal_add_fill_rejects_fills_that_break_the_record(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+    database = tmp_path / "data" / "db" / "operations.sqlite"
+
+    def add(side, quantity, when, symbol="NVDA"):
+        return runner.invoke(
+            app,
+            [
+                *("journal", "add-fill", "--symbol", symbol, "--side", side),
+                *("--quantity", str(quantity), "--price", "100", "--fill-time", when),
+            ],
+        )
+
+    def count():
+        with OperationsRegistry(database) as registry:
+            return len(registry.manual_fills())
+
+    try:
+        with OperationsRegistry(database) as registry:
+            registry.record_manual_fill(  # already broken record of another symbol
+                symbol="AMD",
+                side="SELL",
+                quantity=1,
+                price=1.0,
+                fill_time_utc=datetime(2026, 7, 1, 14, tzinfo=UTC),
+            )
+        assert add("BUY", 10, "2026-07-27T13:30:00+00:00").exit_code == 0
+        for quantity, when in (
+            (11, "2026-07-28T13:30:00+00:00"),  # oversell
+            (5, "2026-07-24T13:30:00+00:00"),  # sell dated before the buy
+        ):
+            result = add("SELL", quantity, when)
+            assert result.exit_code != 0
+            assert "exceeds" in result.output
+            assert count() == 2
+        assert add("SELL", 10, "2026-07-28T13:30:00+00:00").exit_code == 0
+        assert count() == 3
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_journal_add_fill_backs_up_and_survives_backup_failure(tmp_path, monkeypatch, broken):
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+    if broken:
+
+        def fail(*_args, **_kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr("quant_system.cli.backup_journal", fail)
+    args = ["journal", "add-fill", "--symbol", "NVDA", "--side", "BUY"]
+    try:
+        result = runner.invoke(app, [*args, "--quantity", "1", "--price", "100"])
+    finally:
+        get_settings.cache_clear()
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["symbol"] == "NVDA"
+    assert len(list((tmp_path / "data" / "backups").glob("journal-*.sqlite"))) == (not broken)

@@ -345,6 +345,7 @@ def _render_positions_markdown(report: dict[str, Any], rows: list[dict[str, Any]
         ]
     )
     for row in rows:
+        unchecked = ", ".join(row.get("unchecked_sessions") or [])
         lines.append(
             "| {symbol} | {quantity} | {entry} | {close} | {pnl} | {stop} | "
             "{target} | {held} | {action} | {reason} |".format(
@@ -357,7 +358,8 @@ def _render_positions_markdown(report: dict[str, Any], rows: list[dict[str, Any]
                 target=_money(row.get("target_price")),
                 held=row["sessions_held"],
                 action=row["recommended_action"],
-                reason=row["primary_reason"],
+                reason=row["primary_reason"]
+                + (f" (unchecked: {unchecked})" if unchecked else ""),
             )
         )
     lines.extend(

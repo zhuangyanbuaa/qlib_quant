@@ -107,8 +107,9 @@ R0.5 Universe files.
   end-2010 market cap (still marked "verify"); record the result; replace none without an
   amendment.
 - New live list `configs/universe/rotation_leaders.yaml`: semiconductors 8 names, every other
-  sector 3; each entry carries `review_date`; reviewed quarterly by hand. Used only by the R4 scan,
-  never by backtests.
+  sector 3; each entry carries `review_date`; reviewed quarterly by hand. Readers: the R4 scan and
+  a display badge on the watchlist report (`decision/watchlist.py`); never backtests or models
+  (enforced in `tests/unit/test_layer_boundaries.py`).
 
 **Checkpoint R0:** snapshot ID, data coverage table (first date per new symbol), B-basket check.
 
@@ -336,7 +337,8 @@ re-entry rules, rebound-catching rules in a DOWN state, new data providers outsi
 
 - Approve v3 after its cross-review.
 - `.env`: `QUANT_FRED_API_KEY` (B1), `QUANT_SEC_USER_AGENT` (earnings dates).
-- Fill `rotation_leaders.yaml` (8 semis, 3 per other sector) at R0.5.
+- ~~Fill `rotation_leaders.yaml` (8 semis, 3 per other sector) at R0.5.~~ Done 2026-12-23
+  (`configs/universe/rotation_leaders.yaml`, review_date 2026-12-22).
 
 ## Cross-review of v3 (Sonnet, effort high, 2026-12-12) — fixes pending, fold into v3.1
 
@@ -439,3 +441,99 @@ B5 Options (display and forward snapshots only; the repo has no options data tod
 - The implied move feeds the dashboard, the stock detail page and the Claude event brief
   (as script data spliced verbatim).
 - Not built: max pain, gamma exposure, paid feeds (Polygon, ORATS).
+
+## Daily conclusion page (2026-12-20, user decision; v2 after Sonnet cross-review) — fold into v3.1
+
+Mockup: https://claude.ai/artifact/ExqqvqcwhBurrXiqGT1z1x (artboard "今日结论"; fictional numbers).
+**Supersedes the web page order in "Display design" above.** Moved out of this page, not dropped:
+risk-appetite thermometer and sector ranks → "Rotation" tab; inbox → its own tab. The existing
+"Today" tab (posture / regime / candidates) is renamed "Candidates overview" so only one page
+answers "what to do today". New tabs are Chinese UI; existing tabs keep English (tests assert
+per tab).
+
+### Inputs, pipeline, blocking
+- Pipeline order, one run: `update-prices` (full symbol set) → R4 scan → `daily_conclusion.json`
+  + script-rendered `daily_conclusion.md` → `portfolio risk` → `/daily-brief`.
+  `.claude/skills/daily-brief/symbols.py` reads the R0.2 symbol table, so the set covers every
+  gate input and every open position.
+- `critical_inputs` = all gate inputs (SPY, SOXX, the 12 sector ETFs for breadth, and HYG, IEF,
+  ^VIX, ^VIX3M when gate variant G2 is chosen) + every open position. Today's
+  `require_critical_prices` checks only SPY / QQQ / benchmark (quality/prices.py:13, 60-70); R4
+  adds a gate-input check on the same visibility rule (`clock.available_at_utc`).
+- Any gate input missing or stale → page BLOCKED: blocked reasons, plus last known positions and
+  cost from the journal labelled "facts, not advice", plus the fixed line "数据缺失，无结论；请按
+  既有止损自查". No conclusion, actions or commentary.
+- One position's price missing → that row shows "无法评估（价格缺失）", never a silent HOLD; the
+  rest of the page renders.
+- `daily_conclusion` BLOCKED and `portfolio_risk` not: page BLOCKED as above; the brief runs in
+  portfolio-only mode with no conclusion section. `portfolio_risk` BLOCKED: no brief (as today).
+
+### `daily_conclusion.json` (pydantic, `extra="forbid"`)
+- Fields: `as_of_session`, `run_id`, `data_cutoff_utc` (= `clock.available_at_utc(as_of_session)`),
+  `generated_at_utc`, `gate_variant`, input stale status per symbol, gate states with days in
+  state, `actions[]`, `alerts[]`.
+- Each action: `action`, `symbol`, `strategy` (`unknown` renders as "旧规则（buy_the_dip 出场）"),
+  `reason_code` + params (enum, e.g. `TRAIL_BREAK`, `ROTATION_ENTRY`; page renders text from the
+  code), `signal_session`, `earliest_order_session`, `earliest_order_time_utc` (existing names,
+  premarket.py:211-235, from `NyseSessionClock.session_open_utc`), `execution_gate`
+  (`NOT_EVALUATED` / `PENDING` / `PASSED`; T+30 / T+60 stay forward-only per AGENTS.md).
+  **No size or slot field** (sizing is out of scope; slots are an R2 measurement device only).
+- SOXL / SOXS (R2b) and other unvalidated layers go to `alerts[]`, shown in a separate
+  "提醒（未经前向观察）" box, never in the action list. R2b's "size display hint" is dropped
+  for consistency.
+- One file per run under `<session>/<run_id>/`, never overwritten; the page shows `run_id` and
+  generation time. Every action and alert is also written to the review-item-3 `signal_log`, so
+  forward review sees what the page showed.
+- After `earliest_order_session` opens (clock check), the page marks the actions "已过期".
+
+### Two entry routes (user decision 2026-12-20: two separate blocks)
+buy_the_dip stays the default entry route until forward review (R4 bullet above) and keeps its
+own regime / posture (premarket.py:317-335). The page shows two labelled blocks,
+"轮动（受大盘闸门约束）" and "buy_the_dip（沿用现有 regime，与闸门独立）", each with its own state,
+and a fixed conflict line when they disagree (e.g. regime GREEN, gate DOWN). The conclusion
+sentence is generated per route by a fixed rule table, never merged into one verdict. Tested per
+conflict combination.
+
+### Claude commentary
+- `/daily-brief` section 1 ("结论") becomes the spliced script `daily_conclusion.md`; Claude no
+  longer writes a conclusion. Claude writes only commentary sections.
+- Validator (moved into `src/` as a CLI, called by the skill and re-run by the dashboard on load):
+  `daily_conclusion.md` must appear exactly once with a matching sha256. Numbers / dates / tickers
+  in commentary that are not in script output are allowed only in an "未验证" section with a source
+  link (review item 20); no free-text buy / sell keyword scan. Tickers in commentary are written as
+  `[[SYM]]` markers so they can be checked.
+- Predictions: symbol ∈ script output ∪ {SPY, QQQ, SOXX}; horizon in sessions; claim has a
+  decidable threshold.
+- The validator writes a sidecar (conclusion `run_id`, sha256, `validated: true`). The dashboard
+  renders commentary only when the sidecar matches the shown conclusion's `run_id`; otherwise it
+  shows only a file path. No "stale commentary" display.
+- Placement: commentary collapsed by default, below the side panel, under the fixed script line
+  "规则结论不因评论改变".
+- Web text is untrusted input. Commentary never gates anything; after 3-6 months the user reviews
+  the logged predictions and decides keep or remove.
+
+### Side panel, Telegram
+- Events: next 3 NYSE sessions computed from the clock; times in the event's IANA zone and
+  America/New_York. The event-window wording elsewhere in this plan ("3 days", "next 5 sessions")
+  is unified to "next N NYSE sessions".
+- Positions summary reuses the R1.4 position structure (gain, MFE, trail, distance); no
+  recomputation in the dashboard.
+- Telegram daily close message = the script conclusion sentence only; BLOCKED → blocked reasons;
+  never Claude commentary.
+
+### Phasing
+- After R0 (Track B display work): interim tab with the data status only. No commentary until a
+  script conclusion exists.
+- R1.4 done: trail actions and buy_the_dip block.
+- Rotation actions only at R4. If R2 fails, the rotation block shows "R2 未通过，无轮动信号".
+
+### Tests
+Blocked page per stale gate input; single missing position row; BLOCKED combinations of the two
+scripts; schema forbids size / slot; reason codes render deterministically; future-shuffle (bars
+after t shuffled, conclusion unchanged); records with `available_at_utc > cutoff` ignored; Friday
+signal → Monday order, DST week, early-close and holiday fixtures; actions marked expired after
+the order session opens; rerun creates a new `run_id` and keeps the old file; dashboard renders
+the JSON without recomputing (mismatch fails); SOXL / SOXS never in actions; route-conflict
+table; validator rejects an altered conclusion and an unmarked ticker, accepts negated phrases;
+sidecar mismatch hides commentary; existing `tests/unit/test_daily_brief_assemble.py` and
+dashboard tests still pass.

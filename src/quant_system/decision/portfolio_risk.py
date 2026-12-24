@@ -16,7 +16,11 @@ import pandas as pd
 import yaml
 from pydantic import BaseModel, ConfigDict, field_validator
 
-from quant_system.decision.journal import reconstruct_open_positions
+from quant_system.decision.journal import (
+    reconstruct_open_positions,
+    recorded_date_ny,
+    split_since_recorded,
+)
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.features.point_in_time import build_point_in_time_features
 from quant_system.quality.prices import (
@@ -145,7 +149,12 @@ def run_portfolio_risk_workflow(
         analytics.refresh_views()
         versions = analytics.query_price_versions(
             symbols,
-            start_date=session - timedelta(days=HISTORY_CALENDAR_DAYS),
+            start_date=min(
+                [
+                    session - timedelta(days=HISTORY_CALENDAR_DAYS),
+                    *(recorded_date_ny(p) for p in positions),
+                ]
+            ),
             end_date=session,
             cutoff_utc=now,
         )
@@ -181,6 +190,9 @@ def run_portfolio_risk_workflow(
         relevant, as_of=session, clock=clock
     ).items():
         blocked.append(f"split_basis_mismatch:{symbol}:{split_session}")
+    for position in positions:
+        if split_session := split_since_recorded(position, latest, as_of=session):
+            blocked.append(f"split_since_recorded:{position.symbol}:{split_session}")
     if portfolio_cash is None or portfolio_cash_as_of is None:
         blocked.append("portfolio_cash_not_configured")
     elif not math.isfinite(portfolio_cash):

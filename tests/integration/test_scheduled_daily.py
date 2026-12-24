@@ -60,7 +60,8 @@ def test_scheduled_manual_pipeline_and_notification_smoke(tmp_path):
     assert result["status"] == repeated["status"] == "DONE"
     assert result["notifications"][0]["status"] == "SENT"
     assert len(prices.calls) == len(calls) == 1 and not news.calls
-    assert len(kwargs["context_price_service"].calls) == 1
+    # One call for the context proxies, one for the separate watchlist stage.
+    assert len(kwargs["context_price_service"].calls) == 2
     assert "DEGRADED" in calls[0] and "CNN" in calls[0] and "VIX" in calls[0]
     assert "本机" not in calls[0] and "prompt" not in calls[0]
     assert "CNN 恐惧与贪婪：42.5/100" in calls[0] and "VIX：18.3" in calls[0]
