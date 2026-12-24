@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from zoneinfo import ZoneInfo
 
-from quant_system.backtest.workflow import load_price_snapshot
 from quant_system.decision.gates import load_json_report
-from quant_system.decision.journal import reconstruct_open_positions
-from quant_system.decision.positions import evaluate_position
+from quant_system.decision.journal import reconstruct_open_positions, split_since_recorded
+from quant_system.decision.positions import evaluate_position, load_daily_bars, missed_exit
 from quant_system.decision.reports import DailyReportArtifacts, write_decision_table_report
 from quant_system.domain.clocks import NyseSessionClock
-from quant_system.quality.prices import price_quality_mask
 from quant_system.storage.parquet import ParquetRepository
 from quant_system.storage.sqlite import OperationsRegistry
 from quant_system.strategy.config import BuyTheDipConfig
@@ -43,11 +43,12 @@ def run_paper_update_workflow(
     target_session = fill_session or date.fromisoformat(
         premarket["metadata"]["earliest_order_session"]
     )
-    bars = _daily_bars(
+    _, bars = load_daily_bars(
         repository=repository,
         database_path=database_path,
         symbols=tuple(candidate["symbol"] for candidate in premarket.get("candidates", [])),
-        as_of=target_session,
+        start=target_session,
+        end=target_session,
         benchmark_symbol=config.strategy.benchmark_symbol,
     )
     rows: list[dict[str, Any]] = []
@@ -57,6 +58,9 @@ def run_paper_update_workflow(
             fill["signal_id"]
             for fill in store.paper_fills()
             if fill["side"] == "BUY" and fill.get("signal_id")
+        }
+        open_symbols = {
+            position.symbol for position in reconstruct_open_positions(store.paper_fills())
         }
         for candidate in premarket.get("candidates", []):
             row = _paper_entry_row(
@@ -71,10 +75,12 @@ def run_paper_update_workflow(
                     if gate_report_path
                     else None
                 ),
-                bar=bars.get(candidate["symbol"]),
+                bar=bars.get(candidate["symbol"], {}).get(target_session),
                 target_session=target_session,
                 config=config,
                 existing_signals=existing_signals,
+                open_symbols=open_symbols,
+                quantity=quantity,
             )
             rows.append(row)
             if row["paper_action"] != "BUY":
@@ -94,7 +100,9 @@ def run_paper_update_workflow(
                 stop_price=candidate["stop_price"],
                 target_price=candidate["target_price"],
                 notes=f"paper_entry_from={premarket_report_path}",
+                created_at_utc=generated_at_utc,
             )
+            open_symbols.add(fill["symbol"])
             row["fill_id"] = fill["fill_id"]
     report = _paper_report(
         run_id=run_id,
@@ -133,35 +141,63 @@ def run_paper_advance_workflow(
     generated_at_utc = _ensure_utc(generated_at_utc or datetime.now(UTC))
     with OperationsRegistry(operations_database_path) as store:
         positions = reconstruct_open_positions(store.paper_fills())
-        bars = _daily_bars(
+        new_york = ZoneInfo("America/New_York")
+        filled_on = {p.symbol: p.last_fill_time_utc.astimezone(new_york).date() for p in positions}
+        frame, bars = load_daily_bars(
             repository=repository,
             database_path=database_path,
             symbols=tuple(position.symbol for position in positions),
-            as_of=as_of,
+            start=min([as_of, *filled_on.values()]),
+            end=as_of,
             benchmark_symbol=config.strategy.benchmark_symbol,
         )
         rows = []
         clock = NyseSessionClock()
+        exits = {"EXIT_STOP", "EXIT_TARGET", "EXIT_TIME"}
         for position in positions:
-            evaluation = evaluate_position(
+            symbol_bars = bars.get(position.symbol, {})
+            # Selling before the last fill would break every later ledger rebuild.
+            too_early = filled_on[position.symbol] > as_of
+            # Paper buys may be journaled late, but at that day's price: count splits from the fill.
+            split = split_since_recorded(
+                replace(position, first_recorded_at_utc=None), frame, as_of=as_of
+            )
+            evaluation, unchecked = None, []
+            if not too_early and split is None:
+                evaluation, unchecked = missed_exit(
+                    position,
+                    symbol_bars,
+                    since=position.last_fill_time_utc,
+                    as_of=as_of,
+                    config=config,
+                    actions=exits,
+                )
+            evaluation = evaluation or evaluate_position(
                 position,
-                bar=bars.get(position.symbol),
+                bar=None if too_early else symbol_bars.get(as_of),
                 feature_row=None,
                 market_regime="UNKNOWN",
                 as_of=as_of,
                 config=config,
+                split_session=split,
             )
             row = {
                 **evaluation,
                 "paper_action": "HOLD",
                 "fill_id": None,
+                "unchecked_sessions": [day.isoformat() for day in unchecked],
             }
-            if evaluation["recommended_action"] in {"EXIT_STOP", "EXIT_TARGET", "EXIT_TIME"}:
+            if too_early:
+                row["paper_action"] = "SKIP"
+                row["primary_reason"] = "as_of_before_last_fill"
+            elif evaluation["recommended_action"] in exits:
+                session = date.fromisoformat(evaluation["as_of"])
                 exit_price = evaluation["estimated_exit_price"] or evaluation["current_close"]
                 fill = store.record_paper_fill(
                     fill_id=uuid5(
                         NAMESPACE_URL,
-                        f"paper:{position.symbol}:{position.entry_time_utc.isoformat()}:exit:{as_of}",
+                        f"paper:{position.symbol}:{position.entry_time_utc.isoformat()}"
+                        f":exit:{session}",
                     ),
                     signal_id=position.signal_id,
                     symbol=position.symbol,
@@ -172,8 +208,10 @@ def run_paper_advance_workflow(
                     * float(exit_price)
                     * config.execution.commission_bps
                     / 10_000,
-                    fill_time_utc=clock.session_close_utc(as_of),
-                    notes=f"paper_exit:{evaluation['recommended_action']}",
+                    fill_time_utc=clock.session_close_utc(session),
+                    notes=f"paper_exit:{evaluation['recommended_action']}"
+                    + (f";unchecked={','.join(row['unchecked_sessions'])}" if unchecked else ""),
+                    created_at_utc=generated_at_utc,
                 )
                 row["paper_action"] = "SELL"
                 row["fill_id"] = fill["fill_id"]
@@ -207,6 +245,8 @@ def _paper_entry_row(
     target_session: date,
     config: BuyTheDipConfig,
     existing_signals: set[str],
+    open_symbols: set[str] | frozenset[str] = frozenset(),
+    quantity: int = 1,
 ) -> dict[str, Any]:
     row = {
         "symbol": candidate["symbol"],
@@ -222,6 +262,9 @@ def _paper_entry_row(
     }
     if candidate["signal_id"] in existing_signals:
         row["reason"] = "paper_signal_already_filled"
+        return row
+    if candidate["symbol"].upper() in open_symbols:
+        row["reason"] = "paper_position_already_open"
         return row
     if candidate.get("news_risk") == "UNKNOWN" or candidate.get("execution_eligible") is False:
         row["reason"] = "unverified_news_coverage"
@@ -247,7 +290,7 @@ def _paper_entry_row(
         {
             "open_price": float(bar["open"]),
             "fill_price": fill_price,
-            "commission": fill_price * config.execution.commission_bps / 10_000,
+            "commission": quantity * fill_price * config.execution.commission_bps / 10_000,
             "paper_action": "BUY",
             "reason": "paper_entry_filled_at_daily_open",
         }
@@ -262,36 +305,6 @@ def _gate_decisions(gate_report_path: Path | None) -> dict[str, str]:
     return {
         row.get("decision_id", row.get("signal_id", row["symbol"])): row["decision"]
         for row in report.get("rows", [])
-    }
-
-
-def _daily_bars(
-    *,
-    repository: ParquetRepository,
-    database_path: Path,
-    symbols: tuple[str, ...],
-    as_of: date,
-    benchmark_symbol: str = "QQQ",
-) -> dict[str, dict[str, float]]:
-    if not symbols:
-        return {}
-    frame = load_price_snapshot(
-        repository=repository,
-        database_path=database_path,
-        symbols=symbols,
-        start=as_of,
-        end=as_of,
-        benchmark_symbol=benchmark_symbol,
-    )
-    frame = frame.loc[frame["symbol"].isin(symbols) & price_quality_mask(frame)]
-    return {
-        str(row["symbol"]): {
-            "open": float(row["open"]),
-            "high": float(row["high"]),
-            "low": float(row["low"]),
-            "close": float(row["close"]),
-        }
-        for _, row in frame.iterrows()
     }
 
 

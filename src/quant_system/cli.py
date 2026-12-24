@@ -49,6 +49,7 @@ from quant_system.decision.positions import run_position_check_workflow
 from quant_system.decision.premarket import run_premarket_workflow
 from quant_system.decision.research import run_research_list_workflow
 from quant_system.decision.rotation import run_rotation_diagnostics_workflow
+from quant_system.decision.watchlist import run_watchlist_workflow
 from quant_system.decision.workbench import run_daily_workbench_workflow
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.domain.companies import ReviewedCompanyMapping
@@ -98,7 +99,7 @@ from quant_system.settings import PROJECT_ROOT, get_settings
 from quant_system.storage.duckdb import DuckDBAnalytics
 from quant_system.storage.events import cik_map, load_earnings_events, session_position
 from quant_system.storage.parquet import ParquetRepository
-from quant_system.storage.sqlite import OperationsRegistry
+from quant_system.storage.sqlite import OperationsRegistry, backup_journal
 from quant_system.strategy.config import (
     load_buy_the_dip_config,
     load_panic_reentry_config,
@@ -113,6 +114,8 @@ from quant_system.universe.config import (
     backtest_core_backfill_symbols,
     load_backtest_core_config,
     load_daily_digest_config,
+    load_futu_watchlist_config,
+    load_rotation_leaders_config,
     load_sector_signal_map,
     load_watchlist_config,
     resolve_signal_etf,
@@ -2615,6 +2618,34 @@ def decision_rotation(
     typer.echo(json.dumps(report, indent=2, sort_keys=True))
 
 
+@decision_app.command("watchlist")
+def decision_watchlist(
+    as_of: Annotated[
+        datetime | None,
+        typer.Option(
+            "--date",
+            help="Session in YYYY-MM-DD form. Defaults to latest completed NYSE session.",
+        ),
+    ] = None,
+) -> None:
+    """Write the display-only Futu watchlist report (watchlist.json); gates nothing."""
+    session = (
+        as_of.date()
+        if as_of is not None
+        else NyseSessionClock().latest_completed_session(datetime.now(UTC))
+    )
+    settings = get_settings()
+    report, artifacts = run_watchlist_workflow(
+        repository=ParquetRepository(settings.resolved_data_dir),
+        database_path=settings.resolved_data_dir / "db" / "analytics.duckdb",
+        report_root=settings.resolved_data_dir / "reports" / "daily",
+        futu_config=load_futu_watchlist_config(),
+        leaders=load_rotation_leaders_config(),
+        as_of=session,
+    )
+    typer.echo(json.dumps({"counts": report["counts"], "json": str(artifacts.json_path)}))
+
+
 @decision_app.command("hierarchy")
 def decision_hierarchy(
     as_of: Annotated[
@@ -2787,19 +2818,43 @@ def journal_add_fill(
 ) -> None:
     """Record a manual broker fill in operations SQLite."""
     settings = get_settings()
+    filled_at = _parse_cli_datetime(fill_time) if fill_time else datetime.now(UTC)
+    created_at = datetime.now(UTC)
     with OperationsRegistry(settings.resolved_data_dir / "db" / "operations.sqlite") as store:
+        trial = {
+            "symbol": symbol,
+            "side": side,
+            "quantity": quantity,
+            "price": price,
+            "commission": commission,
+            "fill_time_utc": filled_at.isoformat(),
+            "created_at_utc": created_at.isoformat(),
+        }
+        try:
+            reconstruct_open_positions([*store.manual_fills(symbol=symbol), trial])
+        except ValueError as error:
+            raise typer.BadParameter(str(error)) from error
         record = store.record_manual_fill(
             symbol=symbol,
             side=side,
             quantity=quantity,
             price=price,
-            fill_time_utc=_parse_cli_datetime(fill_time) if fill_time else datetime.now(UTC),
+            fill_time_utc=filled_at,
             commission=commission,
             signal_id=signal_id,
             stop_price=stop_price,
             target_price=target_price,
             notes=notes,
+            created_at_utc=created_at,
         )
+    try:
+        backup_journal(
+            settings.resolved_data_dir / "db" / "operations.sqlite",
+            settings.resolved_data_dir / "backups",
+            now=created_at,
+        )
+    except Exception as error:  # the fill is already recorded
+        typer.echo(f"warning: journal backup failed: {error}", err=True)
     typer.echo(json.dumps(record, indent=2, sort_keys=True))
 
 

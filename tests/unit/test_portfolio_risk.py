@@ -9,12 +9,14 @@ from typer.testing import CliRunner
 
 from quant_system.cli import app
 from quant_system.decision.portfolio_risk import (
+    HISTORY_CALENDAR_DAYS,
     RiskLimits,
     _key_levels,
     load_risk_limits,
     render_markdown,
     run_portfolio_risk_workflow,
 )
+from quant_system.decision.positions import run_position_check_workflow
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.domain.models import DailyPrice
 from quant_system.settings import Settings, get_settings
@@ -385,3 +387,133 @@ def test_cli_invalid_limits_exits_one(tmp_path, monkeypatch):
     assert result.exit_code == 1
     assert "invalid risk_limits.yaml" in result.output
     assert "Traceback" not in result.output
+
+
+SPLIT = SESSIONS[-5]
+
+
+def seed_split(tmp_path):
+    muu = [
+        bar("MUU", s, CLOSES["MUU"], split=20.0 if s == SPLIT else 1.0) for s in SESSIONS
+    ]
+    return seed(tmp_path, symbols=("SPY", "QQQ", "SOXX"), extra=muu)
+
+
+def record(path, side, quantity, price, filled, recorded):
+    with OperationsRegistry(path) as registry:
+        registry.record_manual_fill(
+            symbol="MUU",
+            side=side,
+            quantity=quantity,
+            price=price,
+            fill_time_utc=filled,
+            created_at_utc=recorded,
+            stop_price=1.0 if side == "BUY" else None,
+            target_price=1000.0 if side == "BUY" else None,
+        )
+
+
+def position_row(tmp_path, repo, ops, as_of=SESSION):
+    report, _ = run_position_check_workflow(
+        repository=repo,
+        database_path=tmp_path / "analytics.duckdb",
+        operations_database_path=ops,
+        report_root=tmp_path / "reports",
+        as_of=as_of,
+        config=STRATEGY,
+    )
+    (row,) = report["positions"]
+    return row
+
+
+BOUGHT = datetime(2026, 10, 1, 15, tzinfo=UTC)
+
+
+def test_split_after_recording_blocks_until_sell_and_rebuy(tmp_path):
+    repo, ops = seed_split(tmp_path), tmp_path / "ops.sqlite"
+    record(ops, "BUY", 1100, 8.0, BOUGHT, BOUGHT)
+
+    row = position_row(tmp_path, repo, ops)
+    assert row["recommended_action"] == "REVIEW_MISSING_PLAN"
+    assert row["primary_reason"] == f"split_since_recorded:{SPLIT}"
+    assert row["unrealized_pnl"] == 0.0 and row["estimated_exit_price"] is None
+    report = run(tmp_path, repo, ops)
+    assert report["status"] == "BLOCKED"
+    assert report["blocked_reasons"] == [f"split_since_recorded:MUU:{SPLIT}"]
+
+    # Before the split session nothing is wrong yet.
+    assert position_row(tmp_path, repo, ops, SESSIONS[-6])["recommended_action"] != (
+        "REVIEW_MISSING_PLAN"
+    )
+
+    opened = CLOCK.session_open_utc(SPLIT)
+    record(ops, "SELL", 1100, 8.0, opened, NOW)
+    record(ops, "BUY", 22000, 0.4, opened, NOW.replace(minute=1))  # SELL recorded first
+    row = position_row(tmp_path, repo, ops)
+    assert row["quantity"] == 22000
+    assert row["recommended_action"] != "REVIEW_MISSING_PLAN"
+    assert run(tmp_path, repo, ops)["status"] == "SUCCESS"
+
+
+def test_fill_recorded_after_split_is_not_blocked(tmp_path):
+    repo, ops = seed_split(tmp_path), tmp_path / "ops.sqlite"
+    record(ops, "BUY", 1100, 8.0, BOUGHT, NOW)
+
+    assert position_row(tmp_path, repo, ops)["recommended_action"] != "REVIEW_MISSING_PLAN"
+    assert run(tmp_path, repo, ops)["status"] == "SUCCESS"
+
+
+def test_position_check_completes_when_recorded_after_as_of(tmp_path):
+    repo, ops = seed_split(tmp_path), tmp_path / "ops.sqlite"
+    record(ops, "BUY", 1100, 8.0, BOUGHT, NOW)
+
+    row = position_row(tmp_path, repo, ops, SESSIONS[-6])
+    assert row["recommended_action"] != "REVIEW_MISSING_PLAN"
+
+
+def test_rejected_split_bar_still_stops_the_position_check(tmp_path):
+    muu = [
+        bar("MUU", s, CLOSES["MUU"], split=20.0, flags=("quality_blocked",))
+        if s == SPLIT
+        else bar("MUU", s, CLOSES["MUU"])
+        for s in SESSIONS
+    ]
+    repo = seed(tmp_path, symbols=("SPY", "QQQ", "SOXX"), extra=muu)
+    ops = tmp_path / "ops.sqlite"
+    record(ops, "BUY", 1100, 8.0, BOUGHT, BOUGHT)
+
+    row = position_row(tmp_path, repo, ops)
+    assert row["primary_reason"] == f"split_since_recorded:{SPLIT}"
+
+
+def test_split_older_than_history_window_still_blocks(tmp_path):
+    old_split = date(2025, 6, 2)
+    assert (SESSION - old_split).days > HISTORY_CALENDAR_DAYS
+    repo = seed(
+        tmp_path,
+        symbols=("SPY", "QQQ", "SOXX", "MUU"),
+        extra=[bar("MUU", old_split, 10.0, split=20.0)],
+    )
+    ops = tmp_path / "ops.sqlite"
+    bought = datetime(2025, 5, 1, 15, tzinfo=UTC)
+    record(ops, "BUY", 1100, 8.0, bought, bought)
+
+    report = run(tmp_path, repo, ops)
+    assert report["blocked_reasons"] == [f"split_since_recorded:MUU:{old_split}"]
+
+
+def test_recovery_after_a_recorded_post_split_partial_sale(tmp_path):
+    repo, ops = seed_split(tmp_path), tmp_path / "ops.sqlite"
+    record(ops, "BUY", 100, 800.0, BOUGHT, BOUGHT)
+    sold = CLOCK.session_open_utc(SESSIONS[-3])
+    record(ops, "SELL", 40, 40.0, sold, sold)
+    assert run(tmp_path, repo, ops)["status"] == "BLOCKED"
+
+    reopened = CLOCK.session_open_utc(SESSIONS[-2])
+    record(ops, "SELL", 60, 800.0, reopened, NOW)
+    record(ops, "BUY", 1960, 40.0, reopened, NOW.replace(minute=1))
+
+    report = run(tmp_path, repo, ops)
+    assert report["status"] == "SUCCESS"
+    (position,) = report["positions"]
+    assert (position["quantity"], position["cost_basis"]) == (1960, 1960 * 40.0)

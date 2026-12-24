@@ -24,8 +24,16 @@ class PriceDataBlocked(RuntimeError):
 def price_quality_mask(frame: pd.DataFrame) -> pd.Series:
     """Check bar integrity and explicit stale/blocked metadata, retaining lineage."""
     valid = pd.Series(True, index=frame.index)
+    if "quality_flags" in frame:
+        quality_flags = frame["quality_flags"].map(
+            lambda flags: [] if pd.api.types.is_scalar(flags) and pd.isna(flags) else list(flags)
+        )
     if "is_stale" in frame:
-        valid &= ~frame["is_stale"].fillna(True).astype(bool)
+        stale = frame["is_stale"].fillna(True).astype(bool)
+        if "quality_flags" in frame:
+            # Migration marked whole old files as stale; it says nothing about the bar itself.
+            stale &= ~quality_flags.map(lambda flags: "stale_at_migration" in flags)
+        valid &= ~stale
     if "price_quality_pass" in frame:
         valid &= frame["price_quality_pass"].fillna(False).astype(bool)
     columns = [name for name in ("open", "high", "low", "close", "volume") if name in frame]
@@ -42,7 +50,7 @@ def price_quality_mask(frame: pd.DataFrame) -> pd.Series:
             valid &= values["high"] >= values[["open", "close"]].max(axis=1)
             valid &= values["low"] <= values["high"]
     if "quality_flags" in frame:
-        valid &= frame["quality_flags"].map(
+        valid &= quality_flags.map(
             lambda flags: (
                 not any(
                     str(flag) == "quality_blocked" or str(flag).startswith("invalid_")

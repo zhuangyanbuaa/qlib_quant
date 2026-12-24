@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
+
+import pandas as pd
 
 
 @dataclass(frozen=True)
@@ -22,11 +25,17 @@ class OpenPosition:
     signal_id: str | None = None
     stop_price: float | None = None
     target_price: float | None = None
+    first_recorded_at_utc: datetime | None = None
+    last_recorded_at_utc: datetime | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload["entry_time_utc"] = self.entry_time_utc.isoformat()
         payload["last_fill_time_utc"] = self.last_fill_time_utc.isoformat()
+        recorded = self.first_recorded_at_utc
+        payload["first_recorded_at_utc"] = recorded.isoformat() if recorded else None
+        latest = self.last_recorded_at_utc
+        payload["last_recorded_at_utc"] = latest.isoformat() if latest else None
         return payload
 
 
@@ -53,14 +62,25 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
                 "signal_id": None,
                 "stop_price": None,
                 "target_price": None,
+                "first_recorded_at_utc": None,
+                "last_recorded_at_utc": None,
             },
         )
+        recorded = _parse_utc(str(row["created_at_utc"]))
         if side == "BUY":
             if state["quantity"] == 0:
                 state["entry_time_utc"] = fill_time
                 state["cost_basis"] = 0.0
                 state["buy_commission"] = 0.0
                 state["realized_sell_commission"] = 0.0
+                state["signal_id"] = None
+                state["stop_price"] = None
+                state["target_price"] = None
+                state["first_recorded_at_utc"] = None
+                state["last_recorded_at_utc"] = None
+            state["first_recorded_at_utc"] = min(
+                state["first_recorded_at_utc"] or recorded, recorded
+            )
             state["quantity"] += quantity
             state["cost_basis"] += quantity * price
             state["buy_commission"] += commission
@@ -79,6 +99,7 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
         else:
             raise ValueError(f"unsupported fill side: {side}")
         state["last_fill_time_utc"] = fill_time
+        state["last_recorded_at_utc"] = max(state["last_recorded_at_utc"] or recorded, recorded)
 
     positions: list[OpenPosition] = []
     for symbol, state in sorted(states.items()):
@@ -97,9 +118,33 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
                 signal_id=state["signal_id"],
                 stop_price=state["stop_price"],
                 target_price=state["target_price"],
+                first_recorded_at_utc=state["first_recorded_at_utc"],
+                last_recorded_at_utc=state["last_recorded_at_utc"],
             )
         )
     return positions
+
+
+def recorded_date_ny(position: OpenPosition) -> date:
+    """New York date the current holding was first written to the journal."""
+    recorded = position.first_recorded_at_utc or position.entry_time_utc
+    return recorded.astimezone(ZoneInfo("America/New_York")).date()
+
+
+def split_since_recorded(
+    position: OpenPosition, prices: pd.DataFrame, *, as_of: date
+) -> date | None:
+    """Earliest split after the holding was recorded: its share count is then out of date."""
+    if prices.empty:
+        return None
+    sessions = pd.to_datetime(prices["session_date_ny"]).dt.date
+    hits = sessions[
+        (prices["symbol"] == position.symbol)
+        & (prices["split_factor"] != 1.0)
+        & (sessions > recorded_date_ny(position))
+        & (sessions <= as_of)
+    ]
+    return None if hits.empty else hits.min()
 
 
 def _parse_utc(value: str) -> datetime:

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Any
 from uuid import UUID, uuid4
+
+_JOURNAL_TABLES = ("fills_manual", "paper_fills", "manual_decisions")
 
 
 class OperationsRegistry:
@@ -283,32 +286,21 @@ class OperationsRegistry:
         created_at_utc: datetime | None = None,
     ) -> dict[str, Any]:
         """Record a manual fill fact in SQLite operations storage."""
-        if quantity <= 0:
-            raise ValueError("quantity must be positive")
-        if price <= 0:
-            raise ValueError("price must be positive")
-        if commission < 0:
-            raise ValueError("commission must not be negative")
-        normalized_side = side.upper()
-        if normalized_side not in {"BUY", "SELL"}:
-            raise ValueError("side must be BUY or SELL")
+        record = self._fill_record(
+            symbol=symbol,
+            side=side,
+            quantity=quantity,
+            price=price,
+            fill_time_utc=fill_time_utc,
+            commission=commission,
+            signal_id=signal_id,
+            stop_price=stop_price,
+            target_price=target_price,
+            notes=notes,
+            fill_id=fill_id,
+            created_at_utc=created_at_utc,
+        )
         self.initialize_journal()
-        fill_time = _ensure_utc(fill_time_utc)
-        created_at = _ensure_utc(created_at_utc or datetime.now(UTC))
-        record = {
-            "fill_id": str(fill_id or uuid4()),
-            "signal_id": str(signal_id) if signal_id else None,
-            "symbol": symbol.upper(),
-            "side": normalized_side,
-            "quantity": int(quantity),
-            "price": float(price),
-            "commission": float(commission),
-            "fill_time_utc": fill_time.isoformat(),
-            "stop_price": float(stop_price) if stop_price is not None else None,
-            "target_price": float(target_price) if target_price is not None else None,
-            "notes": notes,
-            "created_at_utc": created_at.isoformat(),
-        }
         self.connection.execute(
             """
             INSERT INTO fills_manual (
@@ -474,6 +466,49 @@ class OperationsRegistry:
         traceback: TracebackType | None,
     ) -> None:
         self.close()
+
+
+def backup_journal(database_path: Path, backup_dir: Path, *, now: datetime) -> Path | None:
+    """Copy the human and paper trading records to a small same-day backup file.
+
+    Returns None when there is nothing to copy. Raises rather than replacing a
+    same-day backup with one that has fewer rows in any table.
+    """
+    if not database_path.exists():
+        return None
+    source_uri = f"{database_path.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(source_uri, uri=True, isolation_level=None)) as source:
+        source.execute("BEGIN")  # one read transaction across the three tables
+        tables = {}
+        for name in _JOURNAL_TABLES:
+            schema = source.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", [name]
+            ).fetchone()
+            if schema:
+                tables[name] = (schema[0], source.execute(f"SELECT * FROM {name}").fetchall())
+        source.execute("COMMIT")
+    if not any(rows for _, rows in tables.values()):
+        return None
+    target = backup_dir / f"journal-{_ensure_utc(now).date().isoformat()}.sqlite"
+    if target.exists():
+        with closing(sqlite3.connect(f"{target.resolve().as_uri()}?mode=ro", uri=True)) as old:
+            for (name,) in old.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+                (kept,) = old.execute(f"SELECT COUNT(*) FROM {name}").fetchone()
+                if len(tables.get(name, ("", []))[1]) < kept:
+                    raise ValueError(f"journal backup kept: {name} now has fewer than {kept} rows")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    temp = backup_dir / f".{target.name}.{uuid4().hex}.tmp"
+    try:
+        with closing(sqlite3.connect(temp)) as copy, copy:
+            for name, (schema, rows) in tables.items():
+                copy.execute(schema)
+                if rows:
+                    marks = ",".join("?" * len(rows[0]))
+                    copy.executemany(f"INSERT INTO {name} VALUES ({marks})", rows)
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
+    return target
 
 
 def _ensure_utc(value: datetime) -> datetime:

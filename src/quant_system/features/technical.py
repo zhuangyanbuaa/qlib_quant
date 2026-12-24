@@ -31,6 +31,7 @@ class TechnicalFeatureConfig:
     atr_period: int = 20
     adx_period: int = 14
     relative_return_period: int = 60
+    high_close_window: int = 252
 
 
 def build_technical_features(
@@ -70,6 +71,12 @@ def build_technical_features(
     )
     frame["rolling_high20"] = grouped["close"].transform(
         lambda values: values.rolling(config.dip_ma, min_periods=config.dip_ma).max()
+    )
+    # Display-only: deliberately not in required_features, so short histories stay feature_ready.
+    frame["high_close_252"] = grouped["close"].transform(
+        lambda values: values.rolling(
+            config.high_close_window, min_periods=config.high_close_window
+        ).max()
     )
     frame["drawdown_from_high20"] = 1 - frame["close"] / frame["rolling_high20"]
     frame["avg_dollar_volume20"] = (

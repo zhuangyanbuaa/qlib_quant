@@ -91,6 +91,7 @@ class WatchlistMemberConfig(BaseModel):
     subtheme: str
     start_date: date
     end_date: date | None = None
+    retired_reason: str | None = None
     reason: str
     liquidity_tier: Literal["mega", "high", "medium"]
     benchmark_etf: str
@@ -104,6 +105,8 @@ class WatchlistMemberConfig(BaseModel):
     def date_range_is_valid(self) -> WatchlistMemberConfig:
         if self.end_date is not None and self.end_date < self.start_date:
             raise ValueError(f"{self.symbol} end_date must not be before start_date")
+        if self.retired_reason is not None and self.end_date is None:
+            raise ValueError(f"{self.symbol} retired_reason requires end_date")
         return self
 
 
@@ -400,3 +403,142 @@ def resolve_signal_etf(
 
 def backtest_core_backfill_symbols(config: BacktestCoreConfig) -> tuple[str, ...]:
     return tuple(dict.fromkeys((*SIGNAL_BACKFILL_SYMBOLS, *(m.symbol for m in config.symbols))))
+
+
+FutuKind = Literal["equity", "etf", "index", "yield", "futu_only", "leveraged"]
+DAILY_GROUP_KEY = "daily"
+
+
+class FutuMemberConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    futu_code: str
+    yahoo_symbol: str | None  # stored verbatim: "0700.HK", "^RUT", "BRK-B"
+    name: str
+    kind: FutuKind
+
+    @model_validator(mode="after")
+    def futu_only_has_no_yahoo_symbol(self) -> FutuMemberConfig:
+        if self.kind == "futu_only" and self.yahoo_symbol is not None:
+            raise ValueError(f"{self.futu_code} is futu_only and must not map to Yahoo")
+        return self
+
+
+class FutuGroupConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    key: str
+    name: str
+    note: str = ""
+    members: tuple[FutuMemberConfig, ...]
+
+
+class FutuWatchlistConfig(BaseModel):
+    """Display-only mirror of the user's Futu watchlist; never feeds a rule or backtest."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: str
+    source_file: str
+    source_sha256: str
+    exported_on: date
+    groups: tuple[FutuGroupConfig, ...]
+
+    @model_validator(mode="after")
+    def groups_are_consistent(self) -> FutuWatchlistConfig:
+        keys = [group.key for group in self.groups]
+        if len(keys) != len(set(keys)):
+            raise ValueError("futu group keys must be unique")
+        seen: set[str] = set()
+        for group in self.groups:
+            codes = [member.futu_code for member in group.members]
+            if len(codes) != len(set(codes)):
+                raise ValueError(f"repeated member inside group {group.key}")
+            if group.key == DAILY_GROUP_KEY:
+                continue
+            repeated = seen & set(codes)
+            if repeated:
+                raise ValueError(f"only the daily group may repeat members: {sorted(repeated)}")
+            seen |= set(codes)
+        return self
+
+    def members_by_code(self) -> dict[str, FutuMemberConfig]:
+        return {m.futu_code: m for group in self.groups for m in group.members}
+
+
+def load_futu_watchlist_config(
+    path: Path = PROJECT_ROOT / "configs/universe/futu_watchlist.yaml",
+) -> FutuWatchlistConfig:
+    return FutuWatchlistConfig.model_validate(_load_mapping(path, "futu watchlist"))
+
+
+def watchlist_price_symbols(
+    config: FutuWatchlistConfig, *, exclude: tuple[str, ...] = ()
+) -> tuple[str, ...]:
+    """Yahoo symbols to fetch: non-null mappings, verbatim, minus those already requested."""
+    skip = {symbol.upper() for symbol in exclude}
+    wanted = {m.yahoo_symbol.upper() for m in config.members_by_code().values() if m.yahoo_symbol}
+    return tuple(sorted(wanted - skip))
+
+
+class RotationLeaderConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    symbol: str
+    review_date: date
+
+    @field_validator("symbol")
+    @classmethod
+    def normalize_symbol(cls, value: str) -> str:
+        return value.upper()
+
+
+class RotationLeadersConfig(BaseModel):
+    """Per-sector leaders for the R4 scan and a display badge; backtests never read it."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: str
+    leaders: dict[str, tuple[RotationLeaderConfig, ...]]
+
+    @model_validator(mode="after")
+    def sizes_are_fixed(self) -> RotationLeadersConfig:
+        for sector, entries in self.leaders.items():
+            expected = 8 if sector == "semiconductors" else 3
+            if len(entries) != expected:
+                raise ValueError(f"{sector} needs exactly {expected} leaders, got {len(entries)}")
+            if len({e.symbol for e in entries}) != len(entries):
+                raise ValueError(f"{sector} repeats a leader")
+        return self
+
+    def validate_against(
+        self, sector_map: SectorSignalMapConfig, futu: FutuWatchlistConfig
+    ) -> None:
+        unknown = sorted(set(self.leaders) - set(sector_map.sector_signal_etf))
+        if unknown:
+            raise ValueError(f"rotation leader sectors not in sector_signal_map: {unknown}")
+        members = futu.members_by_code()
+        for sector, entries in self.leaders.items():
+            for entry in entries:
+                member = members.get(entry.symbol)
+                if member is None or member.yahoo_symbol is None:
+                    raise ValueError(
+                        f"{sector} leader {entry.symbol} has no Yahoo-mapped Futu row"
+                    )
+
+    @property
+    def symbols(self) -> frozenset[str]:
+        return frozenset(e.symbol for entries in self.leaders.values() for e in entries)
+
+
+def load_rotation_leaders_config(
+    path: Path = PROJECT_ROOT / "configs/universe/rotation_leaders.yaml",
+    *,
+    sector_map: SectorSignalMapConfig | None = None,
+    futu: FutuWatchlistConfig | None = None,
+) -> RotationLeadersConfig:
+    config = RotationLeadersConfig.model_validate(_load_mapping(path, "rotation leaders"))
+    config.validate_against(
+        sector_map or load_sector_signal_map(), futu or load_futu_watchlist_config()
+    )
+    return config

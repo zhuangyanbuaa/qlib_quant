@@ -27,7 +27,7 @@ def watchlist(tmp_path, name, symbols, **overrides):
 def test_default_digest_covers_all_watchlists_without_research_cap():
     config = load_daily_digest_config()
     scope = resolve_digest_universe(config, as_of=date(2026, 11, 4))
-    assert len(scope.universe_paths) == 7
+    assert len(scope.universe_paths) == 6
     assert len(scope.scan_symbols) > 20
     assert len({row.symbol for row in scope.coverage}) == len(scope.coverage)
     assert {p.symbol for p in config.proxies if p.group == "sector"} == {

@@ -192,6 +192,70 @@ Check whether existing manual positions should be held, reduced, or exited:
 uv run quant decision positions --date 2026-08-07
 ```
 
+If a split happens after a holding was recorded, the position check returns
+`REVIEW_MISSING_PLAN` (`split_since_recorded:<date>`) and the portfolio risk
+worksheet is `BLOCKED`. Share counts are never converted automatically. Always
+record the SELL first, then the BUY: the other order is accepted but leaves a
+wrong mixed position, and fills cannot be deleted.
+
+1. SELL: the quantity and average cost currently shown by `quant journal positions`.
+2. BUY: the share count now in the broker account, priced at the old average cost
+   divided by the split ratio, **not** the market price, so that both amounts
+   match (otherwise P&L and portfolio-risk cash are wrong). Enter `--stop-price`
+   and `--target-price` again, also divided by the ratio, and `--signal-id`.
+
+Example, 20-for-1: you hold 100 shares at 800 with stop 700. Record SELL 100 @
+800, then BUY 2000 @ 40 with stop 35.
+
+Set both `--fill-time` values to the market open of the split session. If fills
+dated on or after the split day are already recorded, use the open of the session
+after the last of them instead; the broker's current count is then the right BUY
+quantity. If a post-split sale is not recorded yet, do the steps above first (BUY
+the share count right after the split, before that sale), then record the sale.
+An oversized SELL is refused, and the message does not mention splits.
+
+If post-split fills were already recorded, the two amounts no longer match:
+afterwards set `QUANT_PORTFOLIO_CASH` to the broker's cash and
+`QUANT_PORTFOLIO_CASH_AS_OF` to the date of these two fills or later. P&L on the
+fills already recorded stays inexact. If they include a BUY, use the broker's
+cost price for the new BUY. If the journal shows no position but the broker
+still holds shares, skip the SELL and record only the BUY.
+
+The holding period restarts on the new fill date, and the weekly report counts
+both fills. A fill entered on or after the split date with the old share count is
+not detected, and migrated legacy prices carry no split records.
+
+### Missed stops
+
+The position check also reviews the sessions before `--date`, starting from the
+last time the current holding was journaled. If the holding's own stop was hit,
+it returns `EXIT_STOP` (`missed_stop:<date>`, priced at today's close) every day
+until you record a new fill. Holdings without `--stop-price` are not backfilled,
+and missed targets are not reported. `unchecked_sessions` lists sessions with no
+usable bar. Adjusted prices drift down with dividends, so verify the dated bar.
+A partial sale counts as handling earlier misses; a stop hit after a fill but
+before you journaled it is not reported.
+
+Paper advance backfills too and dates the exit on the day it triggered. Only one
+open paper position per symbol is allowed. A paper position hit
+by a split stays open and blocks new paper buys of that symbol, because there is
+no command to close it yet.
+
+### Journal backups
+
+Each daily run and `journal add-fill` copies `fills_manual`, `paper_fills` and
+`manual_decisions` to `<data dir>/backups/journal-<UTC date>.sqlite`. A same-day
+backup is never overwritten by one with fewer rows. Backups sit on the same disk
+as the source, so they do not survive disk failure. Stop scheduled jobs before
+restoring.
+
+- The database opens: copy `db/operations.sqlite` aside, then in
+  `sqlite3 db/operations.sqlite` run `ATTACH '<backup file>' AS b;` and
+  `INSERT OR IGNORE INTO <table> SELECT * FROM b.<table>;` for each table.
+- The database is gone or will not open: move `operations.sqlite` and any
+  `operations.sqlite-journal` aside first, then copy the backup to
+  `db/operations.sqlite`. The backup holds no run history.
+
 Forward paper trading:
 
 ```bash

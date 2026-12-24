@@ -1,0 +1,57 @@
+# Sector leaders for the R4 scan and a display badge on the watchlist report.
+# Backtests and models never read this file. Reviewed quarterly by hand.
+version: "2026-12-23"
+leaders:
+  semiconductors:
+    - {symbol: NVDA, review_date: 2026-12-22}
+    - {symbol: AMD, review_date: 2026-12-22}
+    - {symbol: AVGO, review_date: 2026-12-22}
+    - {symbol: TSM, review_date: 2026-12-22}
+    - {symbol: MU, review_date: 2026-12-22}
+    - {symbol: ASML, review_date: 2026-12-22}
+    - {symbol: LRCX, review_date: 2026-12-22}
+    - {symbol: MRVL, review_date: 2026-12-22}
+  technology:
+    - {symbol: MSFT, review_date: 2026-12-22}
+    - {symbol: AAPL, review_date: 2026-12-22}
+    - {symbol: ORCL, review_date: 2026-12-22}
+  communication:
+    - {symbol: GOOGL, review_date: 2026-12-22}
+    - {symbol: META, review_date: 2026-12-22}
+    - {symbol: NFLX, review_date: 2026-12-22}
+  consumer_discretionary:
+    - {symbol: AMZN, review_date: 2026-12-22}
+    - {symbol: TSLA, review_date: 2026-12-22}
+    - {symbol: BKNG, review_date: 2026-12-22}
+  financials:
+    - {symbol: JPM, review_date: 2026-12-22}
+    - {symbol: GS, review_date: 2026-12-22}
+    - {symbol: V, review_date: 2026-12-22}
+  health_care:
+    - {symbol: LLY, review_date: 2026-12-22}
+    - {symbol: UNH, review_date: 2026-12-22}
+    - {symbol: ISRG, review_date: 2026-12-22}
+  industrials:
+    - {symbol: GEV, review_date: 2026-12-22}
+    - {symbol: ETN, review_date: 2026-12-22}
+    - {symbol: PWR, review_date: 2026-12-22}
+  utilities:
+    - {symbol: VST, review_date: 2026-12-22}
+    - {symbol: CEG, review_date: 2026-12-22}
+    - {symbol: NEE, review_date: 2026-12-22}
+  energy:
+    - {symbol: XOM, review_date: 2026-12-22}
+    - {symbol: COP, review_date: 2026-12-22}
+    - {symbol: OXY, review_date: 2026-12-22}
+  consumer_staples:
+    - {symbol: COST, review_date: 2026-12-22}
+    - {symbol: WMT, review_date: 2026-12-22}
+    - {symbol: PG, review_date: 2026-12-22}
+  materials:
+    - {symbol: LIN, review_date: 2026-12-22}
+    - {symbol: MP, review_date: 2026-12-22}
+    - {symbol: FCX, review_date: 2026-12-22}
+  real_estate:
+    - {symbol: PLD, review_date: 2026-12-22}
+    - {symbol: DLR, review_date: 2026-12-22}
+    - {symbol: EQIX, review_date: 2026-12-22}

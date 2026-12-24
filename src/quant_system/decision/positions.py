@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from quant_system.backtest.workflow import load_feature_history, load_price_snapshot
-from quant_system.decision.journal import OpenPosition, reconstruct_open_positions
+from quant_system.decision.journal import (
+    OpenPosition,
+    reconstruct_open_positions,
+    recorded_date_ny,
+    split_since_recorded,
+)
 from quant_system.decision.reports import DailyReportArtifacts, write_position_check_report
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.quality.prices import price_quality_mask
@@ -46,13 +53,21 @@ def run_position_check_workflow(
         positions = reconstruct_open_positions(registry.manual_fills())
 
     symbols = tuple(position.symbol for position in positions)
-    bars = _load_daily_bars(
+    # Recorded dates never follow the backfill start, so this window covers both checks.
+    frame, bars = load_daily_bars(
         repository=repository,
         database_path=database_path,
         symbols=symbols,
-        as_of=as_of,
+        start=min([as_of, *(recorded_date_ny(position) for position in positions)]),
+        end=as_of,
         benchmark_symbol=config.strategy.benchmark_symbol,
     )
+    # Splits are read before the quality filter: a rejected bar still changed the share count.
+    splits = {
+        position.symbol: split
+        for position in positions
+        if (split := split_since_recorded(position, frame, as_of=as_of))
+    }
     features, market_regime = _load_position_features_and_regime(
         repository=repository,
         database_path=database_path,
@@ -60,17 +75,45 @@ def run_position_check_workflow(
         as_of=as_of,
         config=config,
     )
-    rows = [
-        evaluate_position(
+    rows = []
+    for position in positions:
+        symbol_bars = bars.get(position.symbol, {})
+        split = splits.get(position.symbol)
+        row = evaluate_position(
             position,
-            bar=bars.get(position.symbol),
+            bar=symbol_bars.get(as_of),
             feature_row=features.get(position.symbol),
             market_regime=market_regime,
             as_of=as_of,
             config=config,
+            split_session=split,
         )
-        for position in positions
-    ]
+        row["unchecked_sessions"] = []
+        if position.stop_price and split is None and row["recommended_action"] != "EXIT_STOP":
+            # A backfilled fill cannot be judged on bars from before it was journaled.
+            since = max(
+                position.last_fill_time_utc,
+                position.last_recorded_at_utc or position.last_fill_time_utc,
+            )
+            hit, unchecked = missed_exit(
+                replace(position, target_price=float("inf")),
+                symbol_bars,
+                since=since,
+                as_of=as_of,
+                config=config,
+                actions={"EXIT_STOP"},
+            )
+            row["unchecked_sessions"] = [day.isoformat() for day in unchecked]
+            if hit:
+                slippage = config.execution.slippage_bps / 10_000
+                row["recommended_action"] = "EXIT_STOP"
+                row["primary_reason"] = f"missed_stop:{hit['as_of']}"
+                # The old price is gone: estimate the sale at today's close, if there is one.
+                today = symbol_bars.get(as_of)
+                row["estimated_exit_price"] = (
+                    round(today["close"] * (1 - slippage), 4) if today else None
+                )
+        rows.append(row)
     report: dict[str, Any] = {
         "metadata": {
             "run_id": str(run_id),
@@ -120,6 +163,7 @@ def evaluate_position(
     market_regime: str,
     as_of: date,
     config: BuyTheDipConfig,
+    split_session: date | None = None,
 ) -> dict[str, Any]:
     """Evaluate one open position using pessimistic daily-bar exit assumptions."""
     sessions_held = _sessions_held(position.entry_time_utc, as_of)
@@ -130,7 +174,7 @@ def evaluate_position(
     )
     stop_price = position.stop_price or fallback_stop
     target_price = position.target_price or fallback_target
-    if bar is None:
+    if bar is None or split_session is not None:
         return _position_payload(
             position,
             as_of=as_of,
@@ -139,7 +183,9 @@ def evaluate_position(
             target_price=target_price,
             sessions_held=sessions_held,
             recommended_action="REVIEW_MISSING_PLAN",
-            primary_reason="missing_price_bar",
+            primary_reason=f"split_since_recorded:{split_session}"
+            if split_session
+            else "missing_price_bar",
             estimated_exit_price=None,
         )
 
@@ -147,6 +193,14 @@ def evaluate_position(
     reason = "exit_rules_not_triggered"
     estimated_exit_price: float | None = None
     slippage = config.execution.slippage_bps / 10_000
+    # A daily bar cannot say whether the low came before or after an intraday buy.
+    day_low = float(bar["low"])
+    entry = pd.Timestamp(position.entry_time_utc)
+    if (
+        entry.tz_convert("America/New_York").date() == as_of
+        and entry > NyseSessionClock().session_open_utc(as_of)
+    ):
+        bar = dict.fromkeys(("open", "high", "low", "close"), bar["close"])
     if stop_price is None or target_price is None:
         action = "REVIEW_MISSING_PLAN"
         reason = "missing_stop_or_target"
@@ -165,6 +219,8 @@ def evaluate_position(
     elif market_regime == "RED":
         action = "DEFENSIVE_ROTATION"
         reason = "benchmark_regime_red"
+    if action == "HOLD" and stop_price is not None and day_low <= stop_price:
+        reason = "stop_touched_on_entry_day_unverified"
     return _position_payload(
         position,
         as_of=as_of,
@@ -231,34 +287,67 @@ def _fallback_exit_prices(
     return stop, target
 
 
-def _load_daily_bars(
+def load_daily_bars(
     *,
     repository: ParquetRepository,
     database_path: Path,
     symbols: tuple[str, ...],
-    as_of: date,
+    start: date,
+    end: date,
     benchmark_symbol: str = "QQQ",
-) -> dict[str, dict[str, float]]:
+) -> tuple[pd.DataFrame, dict[str, dict[date, dict[str, float]]]]:
+    """Return the unfiltered price frame and the quality-passing bars by symbol and day."""
     if not symbols:
-        return {}
+        return pd.DataFrame(), {}
     frame = load_price_snapshot(
         repository=repository,
         database_path=database_path,
         symbols=symbols,
-        start=as_of,
-        end=as_of,
+        start=start,
+        end=end,
         benchmark_symbol=benchmark_symbol,
     )
-    frame = frame.loc[frame["symbol"].isin(symbols) & price_quality_mask(frame)]
-    return {
-        str(row["symbol"]): {
-            "open": float(row["open"]),
-            "high": float(row["high"]),
-            "low": float(row["low"]),
-            "close": float(row["close"]),
+    bars: dict[str, dict[date, dict[str, float]]] = {}
+    usable = frame.loc[frame["symbol"].isin(symbols) & price_quality_mask(frame)]
+    for _, row in usable.iterrows():
+        day = pd.Timestamp(row["session_date_ny"]).date()
+        bars.setdefault(str(row["symbol"]), {})[day] = {
+            name: float(row[name]) for name in ("open", "high", "low", "close")
         }
-        for _, row in frame.iterrows()
-    }
+    return frame, bars
+
+
+def missed_exit(
+    position: OpenPosition,
+    bars: dict[date, dict[str, float]],
+    *,
+    since: datetime,
+    as_of: date,
+    config: BuyTheDipConfig,
+    actions: set[str],
+) -> tuple[dict[str, Any] | None, list[date]]:
+    """First session before `as_of` whose exit rules returned one of `actions`."""
+    first = since.astimezone(ZoneInfo("America/New_York")).date()
+    unchecked: list[date] = []
+    if first >= as_of:
+        return None, unchecked
+    sessions = NyseSessionClock().calendar.sessions_in_range(first, as_of - timedelta(days=1))
+    for label in sessions:
+        day = label.date()
+        if day not in bars:
+            unchecked.append(day)
+            continue
+        result = evaluate_position(
+            replace(position, entry_time_utc=since) if day == first else position,
+            bar=bars[day],
+            feature_row=None,
+            market_regime="UNKNOWN",
+            as_of=day,
+            config=config,
+        )
+        if result["recommended_action"] in actions:
+            return result, unchecked
+    return None, unchecked
 
 
 def _load_position_features_and_regime(

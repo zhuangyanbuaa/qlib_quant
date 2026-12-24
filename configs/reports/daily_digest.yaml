@@ -1,4 +1,4 @@
-version: "2026-11-04"
+version: "2026-12-23"
 score_version: "technical-repair-v1"
 telegram_page_units: 3800
 universe_paths:
@@ -7,12 +7,12 @@ universe_paths:
   - configs/universe/internet_platform_watchlist.yaml
   - configs/universe/space_satellite_watchlist.yaml
   - configs/universe/crypto_compute_watchlist.yaml
-  - configs/universe/power_energy_satellite.yaml
   - configs/universe/hedge_overlay.yaml
 review_paths:
   - configs/universe/raw_review_watchlist.yaml
   - configs/universe/futu_candidates_raw.yaml
 # Read-only proxies; adding a proxy never adds it to the tradable universe.
+# "market" proxies are fetched but stay out of the digest sector/theme tables.
 proxies:
   - {symbol: SPY, name: 标普500, group: market, source_url: "https://www.ssga.com/us/en/intermediary/etfs/spdr-sp-500-etf-trust-spy"}
   - {symbol: QQQ, name: 纳斯达克100, group: market, source_url: "https://www.invesco.com/qqq-etf/en/home.html"}
@@ -31,3 +31,13 @@ proxies:
   - {symbol: SOXX, name: 半导体广泛, group: theme, source_url: "https://www.ishares.com/us/products/239705/ishares-phlx-semiconductor-etf"}
   - {symbol: IGV, name: 软件, group: theme, source_url: "https://www.ishares.com/us/products/239771/ishares-north-american-techsoftware-etf"}
   - {symbol: DTCR, name: 数据中心与数字基础设施, group: theme, source_url: "https://www.globalxetfs.com/funds/dtcr/"}
+  - {symbol: "RSP", name: 标普500等权, group: market, source_url: "https://www.invesco.com/us/financial-products/etfs/product-detail?audienceType=Investor&ticker=RSP"}
+  - {symbol: "HYG", name: 高收益债, group: market, source_url: "https://www.ishares.com/us/products/239565/ishares-iboxx-high-yield-corporate-bond-etf"}
+  - {symbol: "IEF", name: 7-10年美债, group: market, source_url: "https://www.ishares.com/us/products/239456/ishares-710-year-treasury-bond-etf"}
+  - {symbol: "SPHB", name: 高贝塔, group: market, source_url: "https://www.invesco.com/us/financial-products/etfs/product-detail?audienceType=Investor&ticker=SPHB"}
+  - {symbol: "SPLV", name: 低波动, group: market, source_url: "https://www.invesco.com/us/financial-products/etfs/product-detail?audienceType=Investor&ticker=SPLV"}
+  - {symbol: "^VIX3M", name: 3个月VIX, group: market, source_url: "https://www.cboe.com/tradable_products/vix/"}
+  - {symbol: "VOX", name: 通信服务(VOX), group: market, source_url: "https://investor.vanguard.com/investment-products/etfs/profile/vox"}
+  - {symbol: "VNQ", name: 房地产(VNQ), group: market, source_url: "https://investor.vanguard.com/investment-products/etfs/profile/vnq"}
+  - {symbol: "SOXL", name: 三倍做多半导体, group: market, source_url: "https://www.direxion.com/product/daily-semiconductor-bull-bear-3x-etfs"}
+  - {symbol: "SOXS", name: 三倍做空半导体, group: market, source_url: "https://www.direxion.com/product/daily-semiconductor-bull-bear-3x-etfs"}

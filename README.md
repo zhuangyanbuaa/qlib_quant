@@ -105,6 +105,8 @@ universe bias are documented in
 [`docs/strategy-spec.md`](docs/strategy-spec.md).
 
 Runtime datasets, model artifacts, reports, secrets, and virtual environments
-are intentionally excluded from Git. The current architecture and phased
-roadmap live in
+are intentionally excluded from Git.
+
+Current status, priorities, and the state of every plan live in
+[`docs/ROADMAP.md`](docs/ROADMAP.md). The architecture is described in
 [`docs/plans/2026-06-28-quant-repo-refactor.md`](docs/plans/2026-06-28-quant-repo-refactor.md).

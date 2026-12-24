@@ -625,6 +625,52 @@ uv run quant journal positions
 uv run quant decision positions --date 2026-08-07
 ```
 
+#### 持仓期间发生拆股
+
+记录之后发生拆股时，持仓检查会给出 `REVIEW_MISSING_PLAN`（`split_since_recorded:<日期>`），
+风险底稿会 `BLOCKED`。系统不自动换算股数。一定要先录 SELL，再录 BUY：反过来录也会被接受，
+但会留下一个错误的混合持仓，而成交无法删除。
+
+1. SELL：`quant journal positions` 当前显示的数量和平均成本。
+2. BUY：券商账户里现在的实际股数；价格用"原平均成本 ÷ 拆股比例"，**不是**市价，
+   这样两笔金额相等（否则盈亏和风险底稿里的现金会算错）。`--stop-price`、`--target-price`
+   也要除以比例后重新填，`--signal-id` 一并重填。
+
+例（1 拆 20）：持有 100 股、成本 800、止损 700。先录 SELL 100 @ 800，再录 BUY 2000 @ 40，止损 35。
+
+两笔的 `--fill-time` 都写拆股日的开盘时间。如果已经录过拆股日当天或之后的成交，则改用最后一笔
+之后下一个交易日的开盘时间，此时 BUY 数量就用券商当前股数。如果拆股后卖出过但还没录，
+先做上面两步（BUY 用拆股刚完成、卖出之前的股数），再录那笔卖出。超出持仓的 SELL 会被拒绝，
+而报错信息不会提到拆股。
+
+如果拆股后已经录过成交，还要注意：两笔金额不再相等，处理完后请把 `QUANT_PORTFOLIO_CASH` 改成券商的实际现金，
+`QUANT_PORTFOLIO_CASH_AS_OF` 改成这两笔的日期或之后，已录那笔的盈亏仍不准。录过拆股后买入的，
+BUY 价格用券商显示的成本价。日志里已经没有持仓、券商却还有股票的，跳过 SELL，只录 BUY。
+
+之后持有天数从新成交日重新计算，周报会把这两笔算进成交数。
+拆股当天或之后才补录、却仍填旧股数的成交不会被发现；迁移来的旧行情没有拆股记录。
+
+#### 漏掉的止损
+
+持仓检查会从本轮最后一次录入起，补查 `--date` 之前的交易日。碰到过持仓自己的止损时给出 `EXIT_STOP`
+（`missed_stop:<日期>`，预计卖出价按当天收盘价），录入新的成交前每天都会提示。没填 `--stop-price`
+的持仓不补查，漏掉的目标价也不提示。`unchecked_sessions` 列出没有合格 K 线、无法检查的交易日。
+复权价会随分红下调，请按提示日期核对。部分卖出后，之前漏掉的止损视为已处理；
+成交之后、录入之前碰到的止损不会提示。
+
+模拟盘同样补查，并按碰到的那一天记卖出；每只股票只保留一个未平模拟持仓。
+遇到拆股的模拟持仓会一直保持未平，并挡住该股票的新模拟买入：目前没有平掉它的命令。
+
+#### 交易记录备份
+
+每次日报和 `journal add-fill` 会把 `fills_manual`、`paper_fills`、`manual_decisions` 复制到
+`<数据目录>/backups/journal-<UTC 日期>.sqlite`。同一天的备份不会被行数更少的内容覆盖。
+备份和原文件在同一块硬盘上，防不了硬盘损坏。恢复前先停掉定时任务。
+- 库能打开：先另存 `db/operations.sqlite`，在 `sqlite3 db/operations.sqlite` 中 `ATTACH '<备份文件>' AS b;`，
+  对每张表执行 `INSERT OR IGNORE INTO <表> SELECT * FROM b.<表>;`。
+- 库丢失或打不开：先把 `operations.sqlite` 和可能存在的 `operations.sqlite-journal` 移走，再把备份复制为
+  `db/operations.sqlite`。备份不含运行记录。
+
 forward paper trading：
 
 ```bash

@@ -1,0 +1,297 @@
+# Display-only mirror of the user's Futu watchlist (export 2026-12-22). Never feeds a rule,
+# gate or backtest. yahoo_symbol is stored verbatim; null = not fetched (no mapping proven,
+# or excluded by docs/plans/2026-12-23-futu-watchlist-dashboard.md).
+version: "2026-12-23"
+source_file: docs/plans/assets/futu_watchlist_2026-12-22.md
+source_sha256: f1eab80b0f079f86a26df28ffc927f6011188ea83b0aba6fbeb96af4b1aafe08
+exported_on: 2026-12-22
+groups:
+  - key: daily
+    name: "daily"
+    note: "每天的首屏，按此顺序：大盘 → 宏观 → AI 主线 → 亚洲。相对富途现状：加 RSP IGV USDindex，移出 .SPX VOO .IXIC .SOX。唯一允许与其他组重复"
+    members:
+      - {futu_code: "SPY", yahoo_symbol: "SPY", name: "标普500ETF-SPDR", kind: etf}
+      - {futu_code: "QQQ", yahoo_symbol: "QQQ", name: "纳指100ETF-Invesco QQQ Trust", kind: etf}
+      - {futu_code: "RSP", yahoo_symbol: "RSP", name: "SPDR S&P 500 Equal Weight ETF", kind: etf}
+      - {futu_code: ".RUT", yahoo_symbol: "^RUT", name: "罗素2000指数", kind: index}
+      - {futu_code: ".VIX", yahoo_symbol: "^VIX", name: "标普500波动率指数", kind: index}
+      - {futu_code: "US10Y", yahoo_symbol: "^TNX", name: "美国10年期国债收益率", kind: yield}
+      - {futu_code: "USDindex", yahoo_symbol: null, name: "美元指数", kind: futu_only}
+      - {futu_code: "USDJPY", yahoo_symbol: null, name: "美元/日元", kind: futu_only}
+      - {futu_code: "CLmain", yahoo_symbol: null, name: "WTI原油期货主连 (2702)", kind: futu_only}
+      - {futu_code: "BTC", yahoo_symbol: null, name: "比特币", kind: futu_only}
+      - {futu_code: "SOXX", yahoo_symbol: "SOXX", name: "半导体ETF-iShares", kind: etf}
+      - {futu_code: "SOXL", yahoo_symbol: "SOXL", name: "三倍做多半导体ETF-Direxion", kind: leveraged}
+      - {futu_code: "IGV", yahoo_symbol: "IGV", name: "iShares Expanded Tech-Software ETF", kind: etf}
+      - {futu_code: "LIST2548", yahoo_symbol: null, name: "AI芯片", kind: futu_only}
+      - {futu_code: "LIST23979", yahoo_symbol: null, name: "光通信", kind: futu_only}
+      - {futu_code: "NVDA", yahoo_symbol: "NVDA", name: "英伟达", kind: equity}
+      - {futu_code: "MU", yahoo_symbol: "MU", name: "美光科技", kind: equity}
+      - {futu_code: ".N225", yahoo_symbol: "^N225", name: "日经225", kind: index}
+      - {futu_code: ".KOSPI", yahoo_symbol: "^KS11", name: "韩国综合指数", kind: index}
+  - key: market_style
+    name: "① 大盘与风格"
+    note: "RSP/SPY 看广度；HYG/IEF 看信用；IWF/IWD 成长对价值；SPHB/SPLV 高贝塔对低波，看风险偏好"
+    members:
+      - {futu_code: "SPY", yahoo_symbol: "SPY", name: "标普500ETF-SPDR", kind: etf}
+      - {futu_code: "QQQ", yahoo_symbol: "QQQ", name: "纳指100ETF-Invesco QQQ Trust", kind: etf}
+      - {futu_code: ".RUT", yahoo_symbol: "^RUT", name: "罗素2000指数", kind: index}
+      - {futu_code: "RSP", yahoo_symbol: "RSP", name: "SPDR S&P 500 Equal Weight ETF", kind: etf}
+      - {futu_code: ".SOX", yahoo_symbol: "^SOX", name: "费城半导体指数", kind: index}
+      - {futu_code: ".VIX", yahoo_symbol: "^VIX", name: "标普500波动率指数", kind: index}
+      - {futu_code: "HYG", yahoo_symbol: "HYG", name: "iShares iBoxx High Yield Corporate Bond ETF", kind: etf}
+      - {futu_code: "IEF", yahoo_symbol: "IEF", name: "iShares 7-10 Year Treasury Bond ETF", kind: etf}
+      - {futu_code: "IWF", yahoo_symbol: "IWF", name: "iShares Russell 1000 Growth ETF", kind: etf}
+      - {futu_code: "IWD", yahoo_symbol: "IWD", name: "iShares Russell 1000 Value ETF", kind: etf}
+      - {futu_code: "SPHB", yahoo_symbol: "SPHB", name: "Invesco S&P 500 High Beta ETF", kind: etf}
+      - {futu_code: "SPLV", yahoo_symbol: "SPLV", name: "Invesco S&P 500 Low Volatility ETF", kind: etf}
+  - key: macro
+    name: "② 宏观与跨市场"
+    note: ""
+    members:
+      - {futu_code: "US10Y", yahoo_symbol: "^TNX", name: "美国10年期国债收益率", kind: yield}
+      - {futu_code: "US12M", yahoo_symbol: null, name: "美国1年期国债收益率", kind: yield}
+      - {futu_code: "USDindex", yahoo_symbol: null, name: "美元指数", kind: futu_only}
+      - {futu_code: "USDJPY", yahoo_symbol: null, name: "美元/日元", kind: futu_only}
+      - {futu_code: "XAUUSD", yahoo_symbol: null, name: "黄金/美元", kind: futu_only}
+      - {futu_code: "CLmain", yahoo_symbol: null, name: "WTI原油期货主连 (2702)", kind: futu_only}
+      - {futu_code: "BTC", yahoo_symbol: null, name: "比特币", kind: futu_only}
+      - {futu_code: ".N225", yahoo_symbol: "^N225", name: "日经225", kind: index}
+      - {futu_code: ".KOSPI", yahoo_symbol: "^KS11", name: "韩国综合指数", kind: index}
+      - {futu_code: "800000", yahoo_symbol: "^HSI", name: "恒生指数", kind: index}
+      - {futu_code: "000300", yahoo_symbol: null, name: "沪深300", kind: index}
+  - key: sector_etf
+    name: "③ 行业ETF（与APP一致）"
+    note: "= configs/strategy/sector_signal_map.yaml 的 12 个；VOX 可换 XLC、VNQ 可换 XLRE，但 APP 用的是 VOX/VNQ"
+    members:
+      - {futu_code: "SOXX", yahoo_symbol: "SOXX", name: "半导体ETF-iShares", kind: etf}
+      - {futu_code: "XLK", yahoo_symbol: "XLK", name: "Technology Select Sector SPDR", kind: etf}
+      - {futu_code: "VOX", yahoo_symbol: "VOX", name: "Vanguard Communication Services ETF", kind: etf}
+      - {futu_code: "XLY", yahoo_symbol: "XLY", name: "Consumer Discretionary Select Sector SPDR", kind: etf}
+      - {futu_code: "XLP", yahoo_symbol: "XLP", name: "Consumer Staples Select Sector SPDR", kind: etf}
+      - {futu_code: "XLV", yahoo_symbol: "XLV", name: "Health Care Select Sector SPDR", kind: etf}
+      - {futu_code: "XLF", yahoo_symbol: "XLF", name: "Financial Select Sector SPDR", kind: etf}
+      - {futu_code: "XLI", yahoo_symbol: "XLI", name: "Industrial Select Sector SPDR", kind: etf}
+      - {futu_code: "XLE", yahoo_symbol: "XLE", name: "Energy Select Sector SPDR", kind: etf}
+      - {futu_code: "XLU", yahoo_symbol: "XLU", name: "公用事业精选行业指数ETF-SPDR", kind: etf}
+      - {futu_code: "XLB", yahoo_symbol: "XLB", name: "Materials Select Sector SPDR", kind: etf}
+      - {futu_code: "VNQ", yahoo_symbol: "VNQ", name: "Vanguard Real Estate ETF", kind: etf}
+  - key: subsector_etf
+    name: "④ 细分行业ETF"
+    note: "只在富途看，APP 不用"
+    members:
+      - {futu_code: "SMH", yahoo_symbol: "SMH", name: "半导体指数ETF-VanEck", kind: etf}
+      - {futu_code: "DTCR", yahoo_symbol: "DTCR", name: "Global X Data Center & Digital Infrastructure ETF", kind: etf}
+      - {futu_code: "DRAM", yahoo_symbol: "DRAM", name: "Roundhill Memory ETF", kind: etf}
+      - {futu_code: "IGV", yahoo_symbol: "IGV", name: "iShares Expanded Tech-Software ETF", kind: etf}
+      - {futu_code: "SKYY", yahoo_symbol: "SKYY", name: "First Trust Cloud Computing ETF", kind: etf}
+      - {futu_code: "CIBR", yahoo_symbol: "CIBR", name: "First Trust NASDAQ Cybersecurity ETF", kind: etf}
+      - {futu_code: "XBI", yahoo_symbol: "XBI", name: "标普生物科技ETF-SPDR", kind: etf}
+      - {futu_code: "IHI", yahoo_symbol: "IHI", name: "iShares U.S. Medical Devices ETF", kind: etf}
+      - {futu_code: "KRE", yahoo_symbol: "KRE", name: "SPDR S&P Regional Banking ETF", kind: etf}
+      - {futu_code: "XHB", yahoo_symbol: "XHB", name: "SPDR S&P Homebuilders ETF", kind: etf}
+      - {futu_code: "XRT", yahoo_symbol: "XRT", name: "SPDR S&P Retail ETF", kind: etf}
+      - {futu_code: "ITA", yahoo_symbol: "ITA", name: "iShares U.S. Aerospace & Defense ETF", kind: etf}
+      - {futu_code: "IYT", yahoo_symbol: "IYT", name: "iShares Transportation Average ETF", kind: etf}
+      - {futu_code: "XOP", yahoo_symbol: "XOP", name: "SPDR S&P Oil & Gas Exploration ETF", kind: etf}
+      - {futu_code: "XME", yahoo_symbol: "XME", name: "SPDR S&P Metals & Mining ETF", kind: etf}
+      - {futu_code: "TAN", yahoo_symbol: "TAN", name: "Invesco Solar ETF", kind: etf}
+      - {futu_code: "URA", yahoo_symbol: "URA", name: "Global X Uranium ETF", kind: etf}
+      - {futu_code: "GRID", yahoo_symbol: "GRID", name: "First Trust NASDAQ Clean Edge Smart Grid ETF", kind: etf}
+      - {futu_code: "UFO", yahoo_symbol: "UFO", name: "Procure Space ETF", kind: etf}
+      - {futu_code: "KWEB", yahoo_symbol: "KWEB", name: "KraneShares CSI China Internet ETF", kind: etf}
+      - {futu_code: "GDX", yahoo_symbol: "GDX", name: "VanEck Gold Miners ETF", kind: etf}
+  - key: futu_concepts
+    name: "⑤ 富途概念板块"
+    note: "光通信 / 存储概念 / AI芯片，没有合适 ETF 才保留"
+    members:
+      - {futu_code: "LIST23979", yahoo_symbol: null, name: "光通信", kind: futu_only}
+      - {futu_code: "LIST23925", yahoo_symbol: null, name: "存储概念", kind: futu_only}
+      - {futu_code: "LIST2548", yahoo_symbol: null, name: "AI芯片", kind: futu_only}
+  - key: semis_leaders
+    name: "⑥ 半导体龙头"
+    note: "GPU/CPU 5 + 定制网络 2 + 代工 1 + 存储 1 + 设备 2；富途看 11 只，APP rotation_leaders 按 plan 仍限 8 只"
+    members:
+      - {futu_code: "NVDA", yahoo_symbol: "NVDA", name: "英伟达", kind: equity}
+      - {futu_code: "AMD", yahoo_symbol: "AMD", name: "美国超微公司", kind: equity}
+      - {futu_code: "INTC", yahoo_symbol: "INTC", name: "英特尔", kind: equity}
+      - {futu_code: "ARM", yahoo_symbol: "ARM", name: "Arm Holdings", kind: equity}
+      - {futu_code: "QCOM", yahoo_symbol: "QCOM", name: "高通", kind: equity}
+      - {futu_code: "AVGO", yahoo_symbol: "AVGO", name: "博通", kind: equity}
+      - {futu_code: "MRVL", yahoo_symbol: "MRVL", name: "迈威尔科技", kind: equity}
+      - {futu_code: "TSM", yahoo_symbol: "TSM", name: "台积电", kind: equity}
+      - {futu_code: "MU", yahoo_symbol: "MU", name: "美光科技", kind: equity}
+      - {futu_code: "ASML", yahoo_symbol: "ASML", name: "阿斯麦", kind: equity}
+      - {futu_code: "LRCX", yahoo_symbol: "LRCX", name: "泛林集团", kind: equity}
+  - key: ai_infra
+    name: "⑦ AI基建龙头"
+    note: "光通信网络 3 / 存储 7（海力士ADR·硬盘·闪存·主控·存储系统；P = Everpure，原 Pure Storage/PSTG） / 数据中心 3"
+    members:
+      - {futu_code: "ANET", yahoo_symbol: "ANET", name: "Arista Networks", kind: equity}
+      - {futu_code: "COHR", yahoo_symbol: "COHR", name: "Coherent", kind: equity}
+      - {futu_code: "LITE", yahoo_symbol: "LITE", name: "Lumentum", kind: equity}
+      - {futu_code: "SKHY", yahoo_symbol: null, name: "SK海力士", kind: equity}
+      - {futu_code: "STX", yahoo_symbol: "STX", name: "希捷科技", kind: equity}
+      - {futu_code: "WDC", yahoo_symbol: "WDC", name: "西部数据", kind: equity}
+      - {futu_code: "SNDK", yahoo_symbol: "SNDK", name: "闪迪", kind: equity}
+      - {futu_code: "SIMO", yahoo_symbol: "SIMO", name: "慧荣科技", kind: equity}
+      - {futu_code: "NTAP", yahoo_symbol: "NTAP", name: "美国网存", kind: equity}
+      - {futu_code: "P", yahoo_symbol: null, name: "Everpure", kind: equity}
+      - {futu_code: "VRT", yahoo_symbol: "VRT", name: "Vertiv Holdings", kind: equity}
+      - {futu_code: "DELL", yahoo_symbol: "DELL", name: "戴尔科技", kind: equity}
+      - {futu_code: "EQIX", yahoo_symbol: "EQIX", name: "易昆尼克斯", kind: equity}
+  - key: ai_apps
+    name: "⑧ AI应用"
+    note: "大模型 ANT（Anthropic）/ 数据/决策 PLTR / 企业软件 NOW CRM SAP ADBE INTU WDAY / 数据基础 SNOW DDOG MDB / 安全 CRWD PANW ZS NET / 广告消费 APP RDDT DUOL / 小票 SOUN PATH；大模型平台（MSFT GOOGL META AMZN ORCL）在 ⑨，ETF 看 ④ 的 IGV"
+    members:
+      - {futu_code: "ANT", yahoo_symbol: null, name: "Anthropic", kind: equity}
+      - {futu_code: "PLTR", yahoo_symbol: "PLTR", name: "Palantir", kind: equity}
+      - {futu_code: "NOW", yahoo_symbol: "NOW", name: "ServiceNow", kind: equity}
+      - {futu_code: "CRM", yahoo_symbol: "CRM", name: "赛富时", kind: equity}
+      - {futu_code: "SAP", yahoo_symbol: "SAP", name: "SAP SE", kind: equity}
+      - {futu_code: "ADBE", yahoo_symbol: "ADBE", name: "Adobe", kind: equity}
+      - {futu_code: "INTU", yahoo_symbol: "INTU", name: "财捷", kind: equity}
+      - {futu_code: "WDAY", yahoo_symbol: "WDAY", name: "Workday", kind: equity}
+      - {futu_code: "SNOW", yahoo_symbol: "SNOW", name: "Snowflake", kind: equity}
+      - {futu_code: "DDOG", yahoo_symbol: "DDOG", name: "Datadog", kind: equity}
+      - {futu_code: "MDB", yahoo_symbol: "MDB", name: "MongoDB", kind: equity}
+      - {futu_code: "CRWD", yahoo_symbol: "CRWD", name: "CrowdStrike", kind: equity}
+      - {futu_code: "PANW", yahoo_symbol: "PANW", name: "Palo Alto Networks", kind: equity}
+      - {futu_code: "ZS", yahoo_symbol: "ZS", name: "Zscaler", kind: equity}
+      - {futu_code: "NET", yahoo_symbol: "NET", name: "Cloudflare", kind: equity}
+      - {futu_code: "APP", yahoo_symbol: "APP", name: "AppLovin", kind: equity}
+      - {futu_code: "RDDT", yahoo_symbol: "RDDT", name: "Reddit", kind: equity}
+      - {futu_code: "DUOL", yahoo_symbol: "DUOL", name: "多邻国", kind: equity}
+      - {futu_code: "SOUN", yahoo_symbol: "SOUN", name: "SoundHound AI", kind: equity}
+      - {futu_code: "PATH", yahoo_symbol: "PATH", name: "UiPath", kind: equity}
+  - key: sector_leaders
+    name: "⑨ 行业龙头"
+    note: "科技/通信/可选/金融/医疗/工业/公用/能源/必需/材料/地产 各 3（地产 2 + ⑦ 的 EQIX）；另加太空龙头 SPCX（SpaceX）"
+    members:
+      - {futu_code: "MSFT", yahoo_symbol: "MSFT", name: "微软", kind: equity}
+      - {futu_code: "AAPL", yahoo_symbol: "AAPL", name: "苹果", kind: equity}
+      - {futu_code: "ORCL", yahoo_symbol: "ORCL", name: "甲骨文", kind: equity}
+      - {futu_code: "GOOGL", yahoo_symbol: "GOOGL", name: "谷歌-A", kind: equity}
+      - {futu_code: "META", yahoo_symbol: "META", name: "Meta Platforms", kind: equity}
+      - {futu_code: "NFLX", yahoo_symbol: "NFLX", name: "奈飞", kind: equity}
+      - {futu_code: "AMZN", yahoo_symbol: "AMZN", name: "亚马逊", kind: equity}
+      - {futu_code: "TSLA", yahoo_symbol: "TSLA", name: "特斯拉", kind: equity}
+      - {futu_code: "BKNG", yahoo_symbol: "BKNG", name: "Booking Holdings", kind: equity}
+      - {futu_code: "JPM", yahoo_symbol: "JPM", name: "摩根大通", kind: equity}
+      - {futu_code: "GS", yahoo_symbol: "GS", name: "高盛", kind: equity}
+      - {futu_code: "V", yahoo_symbol: "V", name: "Visa", kind: equity}
+      - {futu_code: "LLY", yahoo_symbol: "LLY", name: "礼来", kind: equity}
+      - {futu_code: "UNH", yahoo_symbol: "UNH", name: "联合健康", kind: equity}
+      - {futu_code: "ISRG", yahoo_symbol: "ISRG", name: "直觉外科公司", kind: equity}
+      - {futu_code: "GEV", yahoo_symbol: "GEV", name: "GE Vernova", kind: equity}
+      - {futu_code: "ETN", yahoo_symbol: "ETN", name: "伊顿", kind: equity}
+      - {futu_code: "PWR", yahoo_symbol: "PWR", name: "广达服务", kind: equity}
+      - {futu_code: "VST", yahoo_symbol: "VST", name: "Vistra Energy", kind: equity}
+      - {futu_code: "CEG", yahoo_symbol: "CEG", name: "Constellation Energy", kind: equity}
+      - {futu_code: "NEE", yahoo_symbol: "NEE", name: "新纪元能源", kind: equity}
+      - {futu_code: "XOM", yahoo_symbol: "XOM", name: "埃克森美孚", kind: equity}
+      - {futu_code: "COP", yahoo_symbol: "COP", name: "康菲石油", kind: equity}
+      - {futu_code: "OXY", yahoo_symbol: "OXY", name: "西方石油", kind: equity}
+      - {futu_code: "COST", yahoo_symbol: "COST", name: "Costco", kind: equity}
+      - {futu_code: "WMT", yahoo_symbol: "WMT", name: "Walmart", kind: equity}
+      - {futu_code: "PG", yahoo_symbol: "PG", name: "Procter & Gamble", kind: equity}
+      - {futu_code: "LIN", yahoo_symbol: "LIN", name: "林德气体", kind: equity}
+      - {futu_code: "MP", yahoo_symbol: "MP", name: "MP Materials", kind: equity}
+      - {futu_code: "FCX", yahoo_symbol: "FCX", name: "Freeport-McMoRan", kind: equity}
+      - {futu_code: "PLD", yahoo_symbol: "PLD", name: "Prologis", kind: equity}
+      - {futu_code: "DLR", yahoo_symbol: "DLR", name: "数字房地产信托公司", kind: equity}
+      - {futu_code: "SPCX", yahoo_symbol: null, name: "SpaceX", kind: equity}
+  - key: second_tier
+    name: "⑩ 行业二线（≤50）"
+    note: "半导体9+EDA2+2 / 连接网络3 / 软件1 / 互联网5+媒体2 / 金融4+6 / 电力3 / 医疗1 / 工业1；比龙头低一档，不进 rotation_leaders"
+    members:
+      - {futu_code: "AMAT", yahoo_symbol: "AMAT", name: "应用材料", kind: equity}
+      - {futu_code: "KLAC", yahoo_symbol: "KLAC", name: "科磊", kind: equity}
+      - {futu_code: "TXN", yahoo_symbol: "TXN", name: "德州仪器", kind: equity}
+      - {futu_code: "ADI", yahoo_symbol: "ADI", name: "亚德诺", kind: equity}
+      - {futu_code: "ON", yahoo_symbol: "ON", name: "安森美半导体", kind: equity}
+      - {futu_code: "MCHP", yahoo_symbol: "MCHP", name: "微芯科技", kind: equity}
+      - {futu_code: "TER", yahoo_symbol: "TER", name: "泰瑞达", kind: equity}
+      - {futu_code: "AMKR", yahoo_symbol: "AMKR", name: "艾马克技术", kind: equity}
+      - {futu_code: "TSEM", yahoo_symbol: "TSEM", name: "Tower半导体", kind: equity}
+      - {futu_code: "APH", yahoo_symbol: "APH", name: "安费诺", kind: equity}
+      - {futu_code: "GLW", yahoo_symbol: "GLW", name: "康宁", kind: equity}
+      - {futu_code: "CSCO", yahoo_symbol: "CSCO", name: "思科", kind: equity}
+      - {futu_code: "BABA", yahoo_symbol: "BABA", name: "阿里巴巴", kind: equity}
+      - {futu_code: "PDD", yahoo_symbol: "PDD", name: "拼多多", kind: equity}
+      - {futu_code: "SHOP", yahoo_symbol: "SHOP", name: "Shopify", kind: equity}
+      - {futu_code: "UBER", yahoo_symbol: "UBER", name: "优步", kind: equity}
+      - {futu_code: "MELI", yahoo_symbol: "MELI", name: "MercadoLibre", kind: equity}
+      - {futu_code: "MA", yahoo_symbol: "MA", name: "万事达", kind: equity}
+      - {futu_code: "BAC", yahoo_symbol: "BAC", name: "美国银行", kind: equity}
+      - {futu_code: "BX", yahoo_symbol: "BX", name: "黑石", kind: equity}
+      - {futu_code: "KKR", yahoo_symbol: "KKR", name: "KKR & Co", kind: equity}
+      - {futu_code: "POWL", yahoo_symbol: "POWL", name: "Powell Industries", kind: equity}
+      - {futu_code: "BE", yahoo_symbol: "BE", name: "Bloom Energy", kind: equity}
+      - {futu_code: "FLNC", yahoo_symbol: "FLNC", name: "Fluence Energy", kind: equity}
+      - {futu_code: "CDNS", yahoo_symbol: "CDNS", name: "铿腾电子", kind: equity}
+      - {futu_code: "SNPS", yahoo_symbol: "SNPS", name: "新思科技", kind: equity}
+      - {futu_code: "NXPI", yahoo_symbol: "NXPI", name: "恩智浦", kind: equity}
+      - {futu_code: "MPWR", yahoo_symbol: "MPWR", name: "Monolithic Power Systems", kind: equity}
+      - {futu_code: "IBM", yahoo_symbol: "IBM", name: "IBM Corp", kind: equity}
+      - {futu_code: "DIS", yahoo_symbol: "DIS", name: "迪士尼", kind: equity}
+      - {futu_code: "SPOT", yahoo_symbol: "SPOT", name: "Spotify Technology", kind: equity}
+      - {futu_code: "WFC", yahoo_symbol: "WFC", name: "富国银行", kind: equity}
+      - {futu_code: "MS", yahoo_symbol: "MS", name: "摩根士丹利", kind: equity}
+      - {futu_code: "AXP", yahoo_symbol: "AXP", name: "美国运通", kind: equity}
+      - {futu_code: "BLK", yahoo_symbol: "BLK", name: "贝莱德", kind: equity}
+      - {futu_code: "SCHW", yahoo_symbol: "SCHW", name: "嘉信理财", kind: equity}
+      - {futu_code: "BRK.B", yahoo_symbol: "BRK-B", name: "伯克希尔-B", kind: equity}
+      - {futu_code: "ABT", yahoo_symbol: "ABT", name: "雅培", kind: equity}
+      - {futu_code: "TT", yahoo_symbol: "TT", name: "Trane技术", kind: equity}
+  - key: watch_pool
+    name: "⑪ 观察池（≤30，每季清理）"
+    note: ""
+    members:
+      - {futu_code: "CRDO", yahoo_symbol: "CRDO", name: "Credo Technology", kind: equity}
+      - {futu_code: "ALAB", yahoo_symbol: "ALAB", name: "Astera Labs", kind: equity}
+      - {futu_code: "AAOI", yahoo_symbol: "AAOI", name: "Applied Optoelectronics", kind: equity}
+      - {futu_code: "FN", yahoo_symbol: "FN", name: "Fabrinet", kind: equity}
+      - {futu_code: "CIEN", yahoo_symbol: "CIEN", name: "Ciena", kind: equity}
+      - {futu_code: "LPTH", yahoo_symbol: "LPTH", name: "LightPath Technologies", kind: equity}
+      - {futu_code: "AXTI", yahoo_symbol: "AXTI", name: "AXT Inc", kind: equity}
+      - {futu_code: "CRWV", yahoo_symbol: "CRWV", name: "CoreWeave", kind: equity}
+      - {futu_code: "NBIS", yahoo_symbol: "NBIS", name: "NEBIUS", kind: equity}
+      - {futu_code: "SMCI", yahoo_symbol: "SMCI", name: "超微电脑", kind: equity}
+      - {futu_code: "IREN", yahoo_symbol: "IREN", name: "IREN Ltd", kind: equity}
+      - {futu_code: "CIFR", yahoo_symbol: "CIFR", name: "Cipher Digital", kind: equity}
+      - {futu_code: "WULF", yahoo_symbol: "WULF", name: "TeraWulf", kind: equity}
+      - {futu_code: "CORZ", yahoo_symbol: "CORZ", name: "Core Scientific", kind: equity}
+      - {futu_code: "APLD", yahoo_symbol: "APLD", name: "Applied Digital", kind: equity}
+      - {futu_code: "OKLO", yahoo_symbol: "OKLO", name: "Oklo Inc", kind: equity}
+      - {futu_code: "SMR", yahoo_symbol: "SMR", name: "NuScale Power", kind: equity}
+      - {futu_code: "IONQ", yahoo_symbol: "IONQ", name: "IonQ Inc", kind: equity}
+      - {futu_code: "COIN", yahoo_symbol: "COIN", name: "Coinbase", kind: equity}
+      - {futu_code: "HOOD", yahoo_symbol: "HOOD", name: "Robinhood", kind: equity}
+      - {futu_code: "MSTR", yahoo_symbol: "MSTR", name: "Strategy", kind: equity}
+      - {futu_code: "SOFI", yahoo_symbol: "SOFI", name: "SoFi Technologies", kind: equity}
+      - {futu_code: "HIMS", yahoo_symbol: "HIMS", name: "Hims & Hers Health", kind: equity}
+      - {futu_code: "RKLB", yahoo_symbol: "RKLB", name: "Rocket Lab", kind: equity}
+      - {futu_code: "ASTS", yahoo_symbol: "ASTS", name: "AST SpaceMobile", kind: equity}
+      - {futu_code: "WYFI", yahoo_symbol: "WYFI", name: "WhiteFiber", kind: equity}
+      - {futu_code: "AMPG", yahoo_symbol: "AMPG", name: "AmpliTech Group", kind: equity}
+  - key: trading_tools
+    name: "⑫ 交易工具"
+    note: "杠杆/反向，不作观察指标"
+    members:
+      - {futu_code: "SOXL", yahoo_symbol: "SOXL", name: "三倍做多半导体ETF-Direxion", kind: leveraged}
+      - {futu_code: "SOXS", yahoo_symbol: "SOXS", name: "三倍做空半导体ETF-Direxion", kind: leveraged}
+      - {futu_code: "NVDU", yahoo_symbol: "NVDU", name: "2倍做多NVDA ETF-Direxion", kind: leveraged}
+      - {futu_code: "NVDS", yahoo_symbol: "NVDS", name: "1.5倍做空NVDA ETF-Tradr", kind: leveraged}
+  - key: overseas
+    name: "⑬ 海外"
+    note: "285A = 铠侠 Kioxia（东证）；海力士用 ⑦ 的 SKHY"
+    members:
+      - {futu_code: "00700", yahoo_symbol: "0700.HK", name: "腾讯控股", kind: equity}
+      - {futu_code: "002594", yahoo_symbol: "002594.SZ", name: "比亚迪", kind: equity}
+      - {futu_code: "601127", yahoo_symbol: "601127.SS", name: "赛力斯", kind: equity}
+      - {futu_code: "688256", yahoo_symbol: "688256.SS", name: "寒武纪", kind: equity}
+      - {futu_code: "8035", yahoo_symbol: "8035.T", name: "Tokyo Electron", kind: equity}
+      - {futu_code: "285A", yahoo_symbol: "285A.T", name: "Kioxia", kind: equity}
+      - {futu_code: "7203", yahoo_symbol: "7203.T", name: "丰田汽车", kind: equity}
+      - {futu_code: "ATEYY", yahoo_symbol: null, name: "爱德万测试(ADR)", kind: equity}
