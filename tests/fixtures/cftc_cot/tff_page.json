@@ -1,0 +1,38 @@
+[
+ {
+  "cftc_contract_market_code": "1170E1",
+  "report_date_as_yyyy_mm_dd": "2026-12-08T00:00:00.000",
+  "lev_money_positions_long": "20000",
+  "lev_money_positions_short": "60000",
+  "asset_mgr_positions_long": "30000",
+  "asset_mgr_positions_short": "10000",
+  "open_interest_all": "300000"
+ },
+ {
+  "cftc_contract_market_code": "13874A",
+  "report_date_as_yyyy_mm_dd": "2026-12-08T00:00:00.000",
+  "lev_money_positions_long": "50000",
+  "lev_money_positions_short": "150000",
+  "asset_mgr_positions_long": "900000",
+  "asset_mgr_positions_short": "300000",
+  "open_interest_all": "2000000"
+ },
+ {
+  "cftc_contract_market_code": "1170E1",
+  "report_date_as_yyyy_mm_dd": "2026-12-15T00:00:00.000",
+  "lev_money_positions_long": "25000",
+  "lev_money_positions_short": "55000",
+  "asset_mgr_positions_long": "31000",
+  "asset_mgr_positions_short": "9000",
+  "open_interest_all": "310000"
+ },
+ {
+  "cftc_contract_market_code": "13874A",
+  "report_date_as_yyyy_mm_dd": "2026-12-15T00:00:00.000",
+  "lev_money_positions_long": "60000",
+  "lev_money_positions_short": "140000",
+  "asset_mgr_positions_long": "910000",
+  "asset_mgr_positions_short": "290000",
+  "open_interest_all": "2100000"
+ }
+]

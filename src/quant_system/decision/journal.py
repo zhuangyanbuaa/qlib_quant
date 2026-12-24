@@ -27,6 +27,7 @@ class OpenPosition:
     target_price: float | None = None
     first_recorded_at_utc: datetime | None = None
     last_recorded_at_utc: datetime | None = None
+    strategy: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -62,22 +63,29 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
                 "signal_id": None,
                 "stop_price": None,
                 "target_price": None,
+                "strategy": None,
                 "first_recorded_at_utc": None,
                 "last_recorded_at_utc": None,
             },
         )
         recorded = _parse_utc(str(row["created_at_utc"]))
         if side == "BUY":
+            strategy = row.get("strategy") or ("unknown" if row.get("signal_id") else "manual")
             if state["quantity"] == 0:
-                state["entry_time_utc"] = fill_time
-                state["cost_basis"] = 0.0
-                state["buy_commission"] = 0.0
-                state["realized_sell_commission"] = 0.0
-                state["signal_id"] = None
-                state["stop_price"] = None
-                state["target_price"] = None
-                state["first_recorded_at_utc"] = None
-                state["last_recorded_at_utc"] = None
+                state.update(
+                    entry_time_utc=fill_time,
+                    cost_basis=0.0,
+                    buy_commission=0.0,
+                    realized_sell_commission=0.0,
+                    signal_id=None,
+                    stop_price=None,
+                    target_price=None,
+                    strategy=strategy,
+                    first_recorded_at_utc=None,
+                    last_recorded_at_utc=None,
+                )
+            elif state["strategy"] != strategy:
+                state["strategy"] = "mixed"
             state["first_recorded_at_utc"] = min(
                 state["first_recorded_at_utc"] or recorded, recorded
             )
@@ -120,6 +128,7 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
                 target_price=state["target_price"],
                 first_recorded_at_utc=state["first_recorded_at_utc"],
                 last_recorded_at_utc=state["last_recorded_at_utc"],
+                strategy=state["strategy"],
             )
         )
     return positions

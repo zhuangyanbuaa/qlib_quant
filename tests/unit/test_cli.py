@@ -501,6 +501,25 @@ def test_journal_add_fill_rejects_fills_that_break_the_record(tmp_path, monkeypa
         get_settings.cache_clear()
 
 
+@pytest.mark.parametrize("label", ["unknown", "Mixed", "  "])
+def test_journal_add_fill_rejects_reserved_strategy(tmp_path, monkeypatch, label):
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+    args = ["journal", "add-fill", "--symbol", "NVDA", "--side", "BUY"]
+    try:
+        result = runner.invoke(
+            app, [*args, "--quantity", "1", "--price", "100", "--strategy", label]
+        )
+    finally:
+        get_settings.cache_clear()
+    assert result.exit_code == 2 and isinstance(result.exception, SystemExit), result.output
+    assert "strategy" in result.output
+    database = tmp_path / "data" / "db" / "operations.sqlite"
+    if database.exists():
+        with OperationsRegistry(database) as registry:
+            assert registry.manual_fills() == []
+
+
 @pytest.mark.parametrize("broken", [False, True])
 def test_journal_add_fill_backs_up_and_survives_backup_failure(tmp_path, monkeypatch, broken):
     monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))

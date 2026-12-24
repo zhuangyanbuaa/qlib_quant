@@ -663,11 +663,14 @@ BUY 价格用券商显示的成本价。日志里已经没有持仓、券商却�
 
 #### 交易记录备份
 
-每次日报和 `journal add-fill` 会把 `fills_manual`、`paper_fills`、`manual_decisions` 复制到
+每次日报和 `journal add-fill` 会把 `fills_manual`、`paper_fills`、`manual_decisions`、`signal_log` 复制到
 `<数据目录>/backups/journal-<UTC 日期>.sqlite`。同一天的备份不会被行数更少的内容覆盖。
 备份和原文件在同一块硬盘上，防不了硬盘损坏。恢复前先停掉定时任务。
 - 库能打开：先另存 `db/operations.sqlite`，在 `sqlite3 db/operations.sqlite` 中 `ATTACH '<备份文件>' AS b;`，
-  对每张表执行 `INSERT OR IGNORE INTO <表> SELECT * FROM b.<表>;`。
+  用 `SELECT name FROM b.sqlite_master WHERE type='table';` 列出备份里的表；对每张表先用
+  `SELECT group_concat(name, ', ') FROM pragma_table_info('<表>', 'b');` 取出备份的列名，再执行
+  `INSERT OR IGNORE INTO main.<表> (<列名>) SELECT <列名> FROM b.<表>;`。
+  不要用 `SELECT *`：旧备份的列数或顺序可能和现在的表不同。
 - 库丢失或打不开：先把 `operations.sqlite` 和可能存在的 `operations.sqlite-journal` 移走，再把备份复制为
   `db/operations.sqlite`。备份不含运行记录。
 

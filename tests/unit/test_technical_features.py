@@ -117,3 +117,62 @@ def test_high_close_252_excludes_peaks_older_than_the_window() -> None:
     assert build_technical_features(inside)["high_close_252"].iloc[-1] == 500.0
     edge = price_frame("AAA", [500.0] + [100.0] * 252)  # 253 bars: peak just dropped out
     assert build_technical_features(edge)["high_close_252"].iloc[-1] == 100.0
+
+
+def test_rotation_technical_windows_are_causal_and_per_symbol() -> None:
+    prices = pd.concat(
+        [
+            price_frame("QQQ", list(range(1, 254))),
+            price_frame("OTHER", [1000.0] * 253),
+        ],
+        ignore_index=True,
+    )
+    qqq = build_technical_features(prices).query("symbol == 'QQQ'").reset_index(drop=True)
+
+    assert pd.isna(qqq.loc[218, "ma200_slope20"])
+    assert np.isclose(qqq.loc[219, "ma200_slope20"], 120.5 / 100.5 - 1)
+    assert pd.isna(qqq.loc[250, "high_close_252"])
+    assert qqq.loc[251, "high_close_252"] == 252
+    assert pd.isna(qqq.loc[49, "high_close_50_prior"])
+    assert qqq.loc[50, "high_close_50_prior"] == 50
+
+    cutoff = prices["session_date_ny"].unique()[251]
+    shuffled = prices.sort_values("session_date_ny", ascending=False).copy()
+    shuffled.loc[shuffled["session_date_ny"] > cutoff, "close"] = 9999
+    changed = build_technical_features(shuffled).query("symbol == 'QQQ'").reset_index(drop=True)
+    columns = ["ma200_slope20", "high_close_252", "high_close_50_prior"]
+    pd.testing.assert_frame_equal(qqq.loc[:251, columns], changed.loc[:251, columns])
+
+
+def test_nan_rows_make_rolling_features_nan_and_restart_wilder_smoothers() -> None:
+    rng = np.random.default_rng(4)
+    closes = 100 + rng.normal(0, 1, 60).cumsum()
+    plain = price_frame("XYZ", list(closes))
+    gapped = plain.copy()
+    gapped.loc[30, ["open", "high", "low", "close", "volume"]] = np.nan
+    config = TechnicalFeatureConfig()
+    base = build_technical_features(plain, benchmark_symbol="XYZ", config=config)
+    out = build_technical_features(gapped, benchmark_symbol="XYZ", config=config)
+
+    # unaffected before the gap, NaN across the gap windows
+    cols = ["ma5", "ma20", "atr20", "rsi14", "adx14", "return60"]
+    pd.testing.assert_frame_equal(out.loc[:29, cols], base.loc[:29, cols])
+    assert out.loc[30:34, "ma5"].isna().all() and not np.isnan(out.loc[35, "ma5"])
+    assert out.loc[30:49, "ma20"].isna().all()
+    # ATR restarts: NaN until 20 consecutive valid sessions (31..50) have accumulated
+    assert out.loc[30:49, "atr20"].isna().all() and np.isfinite(out.loc[50, "atr20"])
+    assert out.loc[30:43, "rsi14"].isna().all()
+    assert not out.loc[30:, "feature_ready"].any()
+
+
+def test_gap_free_features_match_independent_wilder_reference() -> None:
+    rng = np.random.default_rng(9)
+    frame = price_frame("XYZ", list(100 + rng.normal(0, 1, 80).cumsum()))
+    out = build_technical_features(frame, benchmark_symbol="XYZ")
+    prev = frame["close"].shift(1)
+    tr = pd.concat(
+        [frame["high"] - frame["low"], (frame["high"] - prev).abs(), (frame["low"] - prev).abs()],
+        axis=1,
+    ).max(axis=1)
+    expected = tr.ewm(alpha=1 / 20, adjust=False, min_periods=20).mean()
+    np.testing.assert_array_equal(out["atr20"].to_numpy(), expected.to_numpy())

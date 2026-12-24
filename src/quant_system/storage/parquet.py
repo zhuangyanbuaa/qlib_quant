@@ -6,6 +6,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Iterable
+from datetime import time
 from pathlib import Path
 from uuid import UUID
 
@@ -20,9 +21,19 @@ from quant_system.domain.market_context import MarketObservation
 from quant_system.domain.models import (
     CompanyEvent,
     DailyPrice,
+    EarningsCalendarFetch,
     EarningsSchedule,
+    FederalRegisterDocument,
+    MacroObservation,
+    MacroReleaseDate,
+    MacroReleaseFetch,
+    ManualEvent,
     NewsArticle,
+    OptionFetchRun,
+    OptionQuote,
     ReferenceCik,
+    SurveyObservation,
+    UpcomingEarnings,
 )
 from quant_system.domain.securities import SecurityLifecycleEvent
 from quant_system.domain.snapshots import IntradaySnapshot
@@ -30,14 +41,24 @@ from quant_system.storage.schemas import (
     COMPANY_EVENT_SCHEMA,
     COMPANY_MAPPING_SCHEMA,
     DAILY_PRICE_SCHEMA,
+    EARNINGS_CALENDAR_FETCH_SCHEMA,
+    EARNINGS_CALENDAR_UPCOMING_SCHEMA,
     EARNINGS_SCHEDULE_SCHEMA,
+    FEDERAL_REGISTER_DOCUMENT_SCHEMA,
     INTRADAY_SNAPSHOT_SCHEMA,
+    MACRO_OBSERVATION_SCHEMA,
+    MACRO_RELEASE_DATE_SCHEMA,
+    MACRO_RELEASE_FETCH_SCHEMA,
+    MANUAL_EVENT_SCHEMA,
     MANUAL_RESEARCH_SCHEMA,
     MARKET_OBSERVATION_SCHEMA,
     NEWS_ARTICLE_SCHEMA,
     NEWS_COVERAGE_SCHEMA,
+    OPTION_FETCH_RUN_SCHEMA,
+    OPTION_QUOTE_SCHEMA,
     REFERENCE_CIK_SCHEMA,
     SECURITY_LIFECYCLE_SCHEMA,
+    SURVEY_OBSERVATION_SCHEMA,
 )
 
 _SAFE_BATCH_ID = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -101,6 +122,20 @@ class ParquetRepository:
         self.manual_research_root = self.data_root / "raw" / "manual_research"
         self.intraday_snapshots_root = self.data_root / "raw" / "intraday_snapshots"
         self.market_observations_root = self.data_root / "raw" / "market_observations"
+        self.macro_observations_root = self.data_root / "raw" / "macro_observations"
+        self.macro_release_fetches_root = self.data_root / "raw" / "macro_release_fetches"
+        self.macro_release_dates_root = self.data_root / "raw" / "macro_release_dates"
+        self.manual_events_root = self.data_root / "raw" / "manual_events"
+        self.federal_register_root = self.data_root / "raw" / "federal_register_documents"
+        self.survey_observations_root = self.data_root / "raw" / "survey_observations"
+        self.earnings_calendar_fetches_root = (
+            self.data_root / "raw" / "earnings_calendar_fetches"
+        )
+        self.earnings_calendar_upcoming_root = (
+            self.data_root / "raw" / "earnings_calendar_upcoming"
+        )
+        self.option_quotes_root = self.data_root / "raw" / "option_quotes"
+        self.option_fetch_runs_root = self.data_root / "raw" / "option_fetch_runs"
 
     def write_market_observations(
         self, records: Iterable[MarketObservation], *, run_id: UUID, batch_id: str = "context"
@@ -125,6 +160,177 @@ class ParquetRepository:
 
     def read_market_observations(self) -> pa.Table:
         return self._read_table(self.market_observations_root, MARKET_OBSERVATION_SCHEMA)
+
+    def write_macro_observations(
+        self, records: Iterable[MacroObservation], *, run_id: UUID, batch_id: str = "fred"
+    ) -> list[Path]:
+        """Append macro vintages; never rewrites earlier files."""
+        rows = []
+        for record in records:
+            if record.ingestion_run_id != run_id:
+                raise ValueError("macro observation run ID must match the write run")
+            row = record.model_dump(mode="python")
+            row["ingestion_run_id"] = str(record.ingestion_run_id)
+            row["quality_flags"] = list(record.quality_flags)
+            rows.append(row)
+        return self._write_partitioned_table(
+            pa.Table.from_pylist(rows, schema=MACRO_OBSERVATION_SCHEMA),
+            root=self.macro_observations_root,
+            schema=MACRO_OBSERVATION_SCHEMA,
+            partition_source_column="available_at_utc",
+            dataset_name="macro-observation",
+            run_id=run_id,
+            batch_id=batch_id,
+        )
+
+    def read_macro_observations(self) -> pa.Table:
+        return self._read_table(self.macro_observations_root, MACRO_OBSERVATION_SCHEMA)
+
+    def _write_simple(
+        self, records, model, *, run_id: UUID, batch_id: str, root: Path, schema, name: str
+    ) -> list[Path]:
+        rows = []
+        for record in records:
+            if not isinstance(record, model):
+                raise TypeError(f"expected {model.__name__}")
+            if record.ingestion_run_id != run_id:
+                raise ValueError(f"{name} run ID must match the write run")
+            row = record.model_dump(mode="python")
+            row["ingestion_run_id"] = str(record.ingestion_run_id)
+            row["quality_flags"] = list(record.quality_flags)
+            for key, value in row.items():
+                if isinstance(value, UUID):
+                    row[key] = str(value)
+                elif isinstance(value, time):
+                    row[key] = value.strftime("%H:%M")
+                elif isinstance(value, tuple):
+                    row[key] = list(value)
+            rows.append(row)
+        return self._write_partitioned_table(
+            pa.Table.from_pylist(rows, schema=schema),
+            root=root,
+            schema=schema,
+            partition_source_column="available_at_utc",
+            dataset_name=name,
+            run_id=run_id,
+            batch_id=batch_id,
+        )
+
+    def write_macro_release_dates(
+        self, records: Iterable[MacroReleaseDate], *, run_id: UUID, batch_id: str = "fred"
+    ) -> list[Path]:
+        """Append release-date snapshot rows; write these before the fetch marker."""
+        return self._write_simple(
+            records, MacroReleaseDate, run_id=run_id, batch_id=batch_id,
+            root=self.macro_release_dates_root, schema=MACRO_RELEASE_DATE_SCHEMA,
+            name="macro-release-date",
+        )  # fmt: skip
+
+    def write_macro_release_fetches(
+        self, records: Iterable[MacroReleaseFetch], *, run_id: UUID, batch_id: str = "fred"
+    ) -> list[Path]:
+        return self._write_simple(
+            records, MacroReleaseFetch, run_id=run_id, batch_id=batch_id,
+            root=self.macro_release_fetches_root, schema=MACRO_RELEASE_FETCH_SCHEMA,
+            name="macro-release-fetch",
+        )  # fmt: skip
+
+    def read_macro_release_dates(self) -> pa.Table:
+        return self._read_table(self.macro_release_dates_root, MACRO_RELEASE_DATE_SCHEMA)
+
+    def read_macro_release_fetches(self) -> pa.Table:
+        return self._read_table(self.macro_release_fetches_root, MACRO_RELEASE_FETCH_SCHEMA)
+
+    def write_federal_register_documents(
+        self, records: Iterable[FederalRegisterDocument], *, run_id: UUID, batch_id: str
+    ) -> list[Path]:
+        """Append one page of documents; use a distinct batch_id per page of a run."""
+        return self._write_simple(
+            records, FederalRegisterDocument, run_id=run_id, batch_id=batch_id,
+            root=self.federal_register_root, schema=FEDERAL_REGISTER_DOCUMENT_SCHEMA,
+            name="federal-register-document",
+        )  # fmt: skip
+
+    def read_federal_register_documents(self) -> pa.Table:
+        return self._read_table(self.federal_register_root, FEDERAL_REGISTER_DOCUMENT_SCHEMA)
+
+    def write_survey_observations(
+        self, records: Iterable[SurveyObservation], *, run_id: UUID, batch_id: str
+    ) -> list[Path]:
+        """Append COT / survey rows; use a distinct batch_id per page of a run."""
+        return self._write_simple(
+            records, SurveyObservation, run_id=run_id, batch_id=batch_id,
+            root=self.survey_observations_root, schema=SURVEY_OBSERVATION_SCHEMA,
+            name="survey-observation",
+        )  # fmt: skip
+
+    def read_survey_observations(self) -> pa.Table:
+        return self._read_table(self.survey_observations_root, SURVEY_OBSERVATION_SCHEMA)
+
+    def write_upcoming_earnings(
+        self, records: Iterable[UpcomingEarnings], *, run_id: UUID, batch_id: str = "av"
+    ) -> list[Path]:
+        """Append snapshot rows; write these before the fetch marker."""
+        return self._write_simple(
+            records, UpcomingEarnings, run_id=run_id, batch_id=batch_id,
+            root=self.earnings_calendar_upcoming_root,
+            schema=EARNINGS_CALENDAR_UPCOMING_SCHEMA, name="earnings-calendar-upcoming",
+        )  # fmt: skip
+
+    def write_earnings_calendar_fetches(
+        self, records: Iterable[EarningsCalendarFetch], *, run_id: UUID, batch_id: str = "av"
+    ) -> list[Path]:
+        return self._write_simple(
+            records, EarningsCalendarFetch, run_id=run_id, batch_id=batch_id,
+            root=self.earnings_calendar_fetches_root,
+            schema=EARNINGS_CALENDAR_FETCH_SCHEMA, name="earnings-calendar-fetch",
+        )  # fmt: skip
+
+    def read_upcoming_earnings(self) -> pa.Table:
+        return self._read_table(
+            self.earnings_calendar_upcoming_root, EARNINGS_CALENDAR_UPCOMING_SCHEMA
+        )
+
+    def read_earnings_calendar_fetches(self) -> pa.Table:
+        return self._read_table(
+            self.earnings_calendar_fetches_root, EARNINGS_CALENDAR_FETCH_SCHEMA
+        )
+
+    def write_option_quotes(
+        self, records: Iterable[OptionQuote], *, run_id: UUID, batch_id: str = "yahoo"
+    ) -> list[Path]:
+        """Append quote rows; write these before the run markers."""
+        return self._write_simple(
+            records, OptionQuote, run_id=run_id, batch_id=batch_id,
+            root=self.option_quotes_root, schema=OPTION_QUOTE_SCHEMA, name="option-quote",
+        )  # fmt: skip
+
+    def write_option_fetch_runs(
+        self, records: Iterable[OptionFetchRun], *, run_id: UUID, batch_id: str = "yahoo"
+    ) -> list[Path]:
+        return self._write_simple(
+            records, OptionFetchRun, run_id=run_id, batch_id=batch_id,
+            root=self.option_fetch_runs_root, schema=OPTION_FETCH_RUN_SCHEMA,
+            name="option-fetch-run",
+        )  # fmt: skip
+
+    def read_option_quotes(self) -> pa.Table:
+        return self._read_table(self.option_quotes_root, OPTION_QUOTE_SCHEMA)
+
+    def read_option_fetch_runs(self) -> pa.Table:
+        return self._read_table(self.option_fetch_runs_root, OPTION_FETCH_RUN_SCHEMA)
+
+    def write_manual_events(
+        self, records: Iterable[ManualEvent], *, run_id: UUID, batch_id: str = "manual"
+    ) -> list[Path]:
+        """Append manual events; every entry is a new file, nothing is overwritten."""
+        return self._write_simple(
+            records, ManualEvent, run_id=run_id, batch_id=batch_id,
+            root=self.manual_events_root, schema=MANUAL_EVENT_SCHEMA, name="manual-event",
+        )  # fmt: skip
+
+    def read_manual_events(self) -> pa.Table:
+        return self._read_table(self.manual_events_root, MANUAL_EVENT_SCHEMA)
 
     def write_intraday_snapshots(
         self, records: Iterable[IntradaySnapshot], *, run_id: UUID, batch_id: str = "quotes"
@@ -446,7 +652,11 @@ class ParquetRepository:
         if missing:
             raise ValueError(f"{dataset_name} table is missing columns: {sorted(missing)}")
         canonical = table.select(schema.names).cast(schema)
-        null_columns = [name for name in canonical.column_names if canonical[name].null_count > 0]
+        null_columns = [
+            field.name
+            for field in schema
+            if not field.nullable and canonical[field.name].null_count > 0
+        ]
         if null_columns:
             raise ValueError(f"non-null {dataset_name} columns contain nulls: {null_columns}")
         return canonical.replace_schema_metadata(schema.metadata)

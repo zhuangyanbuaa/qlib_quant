@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID, uuid4
@@ -14,6 +14,14 @@ from typer.core import TyperGroup
 
 from quant_system import __version__
 from quant_system.backtest.daily_scan import run_daily_scan_research
+from quant_system.backtest.exit_study import (
+    DEV_DATA_END,
+    DEV_ENTRY_START,
+    StudyParams,
+    run_exit_study,
+    study_populations,
+    write_report,
+)
 from quant_system.backtest.levels_validation import prepare_features, run_levels_validation
 from quant_system.backtest.panic_report import run_panic_report
 from quant_system.backtest.routed_report import run_routed_report
@@ -53,23 +61,38 @@ from quant_system.decision.watchlist import run_watchlist_workflow
 from quant_system.decision.workbench import run_daily_workbench_workflow
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.domain.companies import ReviewedCompanyMapping
-from quant_system.domain.models import EarningsSchedule
+from quant_system.domain.models import EarningsSchedule, ManualEvent
 from quant_system.domain.securities import SecurityLifecycleEvent
 from quant_system.features.levels import load_levels_config
+from quant_system.ingestion.base import ProviderError
 from quant_system.ingestion.budgets import SQLiteDailyCallBudget
+from quant_system.ingestion.cftc_cot import load_cftc_cot_settings
+from quant_system.ingestion.cftc_cot import resume_since as cot_resume_since
 from quant_system.ingestion.cik_map import fetch_cik_map
 from quant_system.ingestion.config import (
     load_news_source_settings,
     load_price_source_settings,
 )
+from quant_system.ingestion.earnings_calendar import load_earnings_calendar_settings
 from quant_system.ingestion.factory import (
+    build_cftc_cot_adapter,
+    build_earnings_calendar_adapter,
+    build_federal_register_adapter,
+    build_fred_adapter,
     build_guard,
     build_news_service,
+    build_options_adapter,
     build_sec_backfill_service,
 )
+from quant_system.ingestion.federal_register import (
+    load_federal_register_settings,
+    resume_since,
+)
+from quant_system.ingestion.fred import load_macro_source_settings, release_configs
 from quant_system.ingestion.prices import PriceUpdateService
 from quant_system.ingestion.reliability import (
     ProviderGuard,
+    RequestBudgetExceeded,
     SlidingWindowRateLimiter,
 )
 from quant_system.ingestion.sec import SecCompanyEventAdapter
@@ -99,7 +122,7 @@ from quant_system.settings import PROJECT_ROOT, get_settings
 from quant_system.storage.duckdb import DuckDBAnalytics
 from quant_system.storage.events import cik_map, load_earnings_events, session_position
 from quant_system.storage.parquet import ParquetRepository
-from quant_system.storage.sqlite import OperationsRegistry, backup_journal
+from quant_system.storage.sqlite import OperationsRegistry, backup_journal, normalize_strategy
 from quant_system.strategy.config import (
     load_buy_the_dip_config,
     load_panic_reentry_config,
@@ -115,6 +138,7 @@ from quant_system.universe.config import (
     load_backtest_core_config,
     load_daily_digest_config,
     load_futu_watchlist_config,
+    load_rotation_config,
     load_rotation_leaders_config,
     load_sector_signal_map,
     load_watchlist_config,
@@ -171,6 +195,10 @@ portfolio_app = typer.Typer(
 app.add_typer(portfolio_app, name="portfolio")
 automation_app = typer.Typer(help="Exchange-calendar scheduling and Telegram notifications.")
 app.add_typer(automation_app, name="automation")
+events_app = typer.Typer(help="Display-only event calendar (B1).", no_args_is_help=True)
+app.add_typer(events_app, name="events")
+sentiment_app = typer.Typer(help="Display-only sentiment board (B3).", no_args_is_help=True)
+app.add_typer(sentiment_app, name="sentiment")
 
 DAILY_SCHEDULE_PATH = PROJECT_ROOT / "configs/operations/daily.yaml"
 
@@ -976,6 +1004,611 @@ def sec_earnings_backfill(
     )
 
 
+MACRO_CONFIG_PATH = PROJECT_ROOT / "configs" / "sources" / "macro.yaml"
+
+
+@data_app.command("fred-backfill")
+def fred_backfill(
+    series: Annotated[
+        str | None,
+        typer.Option("--series", help="Comma-separated FRED series IDs; default all configured."),
+    ] = None,
+    config_path: Annotated[
+        Path, typer.Option("--config", exists=True, dir_okay=False)
+    ] = MACRO_CONFIG_PATH,
+) -> None:
+    """Append every ALFRED vintage of the configured macro series (raw/macro_observations)."""
+    settings = get_settings()
+    if not settings.fred_key_configured:
+        typer.secho(
+            "QUANT_FRED_API_KEY is not set; get a free key at "
+            "https://fred.stlouisfed.org/docs/api/api_key.html and put it in .env.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(1)
+    config = load_macro_source_settings(config_path)
+    selected = config.series
+    if series:
+        wanted = [item.strip().upper() for item in series.split(",") if item.strip()]
+        unknown = sorted(set(wanted) - {item.series_id for item in config.series})
+        if unknown:
+            raise typer.BadParameter(f"--series not in {config_path.name}: {unknown}")
+        selected = tuple(item for item in config.series if item.series_id in wanted)
+    adapter = build_fred_adapter(settings, config)
+    repository = ParquetRepository(settings.resolved_data_dir)
+    summary: list[dict[str, object]] = []
+    failed = False
+    for item in selected:
+        run_id = uuid4()
+        try:
+            result = adapter.fetch_series(
+                item, fetched_at_utc=datetime.now(UTC), run_id=run_id
+            )
+        except (ProviderError, RequestBudgetExceeded) as error:
+            summary.append({"series_id": item.series_id, "error": str(error)})
+            failed = True
+            break  # no further calls after a failure; the guard already bounded retries
+        repository.write_macro_observations(result.observations, run_id=run_id)
+        summary.append(
+            {
+                "series_id": item.series_id,
+                "rows_written": len(result.observations),
+                "skipped_future_release": result.skipped_future,
+                "pages": result.pages,
+                "ingestion_run_id": str(run_id),
+            }
+        )
+    typer.echo(json.dumps({"series": summary}, indent=2))
+    if failed:
+        raise typer.Exit(1)
+
+
+@data_app.command("fred-release-dates")
+def fred_release_dates(
+    config_path: Annotated[
+        Path, typer.Option("--config", exists=True, dir_okay=False)
+    ] = MACRO_CONFIG_PATH,
+) -> None:
+    """Append a release-calendar snapshot per configured FRED release (raw/macro_release_*)."""
+    settings = get_settings()
+    if not settings.fred_key_configured:
+        typer.secho(
+            "QUANT_FRED_API_KEY is not set; get a free key at "
+            "https://fred.stlouisfed.org/docs/api/api_key.html and put it in .env.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(1)
+    config = load_macro_source_settings(config_path)
+    adapter = build_fred_adapter(settings, config)
+    repository = ParquetRepository(settings.resolved_data_dir)
+    summary: list[dict[str, object]] = []
+    failed = False
+    for release in release_configs(config.series):
+        run_id = uuid4()
+        try:
+            snapshot = adapter.fetch_release_dates(
+                release, fetched_at_utc=datetime.now(UTC), run_id=run_id
+            )
+        except (ProviderError, RequestBudgetExceeded) as error:
+            summary.append({"release_id": release.release_id, "error": str(error)})
+            failed = True
+            break  # no further calls after a failure
+        # dates first, fetch marker last: a crash in between leaves no visible snapshot
+        repository.write_macro_release_dates(snapshot.dates, run_id=run_id)
+        repository.write_macro_release_fetches([snapshot.fetch], run_id=run_id)
+        summary.append(
+            {
+                "release_id": release.release_id,
+                "dates": len(snapshot.dates),
+                "pages": snapshot.pages,
+                "ingestion_run_id": str(run_id),
+            }
+        )
+    typer.echo(json.dumps({"releases": summary}, indent=2))
+    if failed:
+        raise typer.Exit(1)
+
+
+FEDERAL_REGISTER_CONFIG_PATH = PROJECT_ROOT / "configs" / "sources" / "federal_register.yaml"
+EARNINGS_CALENDAR_CONFIG_PATH = PROJECT_ROOT / "configs" / "sources" / "earnings_calendar.yaml"
+
+
+@data_app.command("federal-register")
+def federal_register(
+    config_path: Annotated[
+        Path, typer.Option("--config", exists=True, dir_okay=False)
+    ] = FEDERAL_REGISTER_CONFIG_PATH,
+) -> None:
+    """Append BIS / semiconductor Federal Register documents page by page (raw only)."""
+    settings = get_settings()
+    config = load_federal_register_settings(config_path)
+    adapter = build_federal_register_adapter(settings, config)
+    repository = ParquetRepository(settings.resolved_data_dir)
+    stored_max: dict[str, date] = {}
+    for row in repository.read_federal_register_documents().select(
+        ["matched_query", "publication_date"]
+    ).to_pylist():
+        name, published = row["matched_query"], row["publication_date"]
+        if name not in stored_max or published > stored_max[name]:
+            stored_max[name] = published
+    now = datetime.now(UTC)
+    summary: list[dict[str, object]] = []
+    failed = False
+    for query in config.expanded_queries():
+        since = resume_since(
+            stored_max.get(query.name),
+            today=now.date(),
+            lookback_days=config.first_run_lookback_days,
+            overlap_days=config.overlap_days,
+        )
+        run_id = uuid4()
+        entry: dict[str, object] = {
+            "query": query.name, "since": since.isoformat(), "pages": 0, "documents": 0,
+            "skipped_future": 0, "ingestion_run_id": str(run_id),
+        }  # fmt: skip
+        summary.append(entry)
+        try:
+            for page in adapter.iter_pages(query, since=since, fetched_at_utc=now, run_id=run_id):
+                repository.write_federal_register_documents(
+                    page.documents, run_id=run_id, batch_id=f"fr-p{page.page}"
+                )
+                entry["pages"] += 1  # type: ignore[operator]
+                entry["documents"] += len(page.documents)  # type: ignore[operator]
+                entry["skipped_future"] += page.skipped_future  # type: ignore[operator]
+        except (ProviderError, RequestBudgetExceeded) as error:
+            entry["error"] = str(error)
+            failed = True
+            break  # no further calls after a failure; stored pages stay valid
+    typer.echo(json.dumps({"queries": summary}, indent=2))
+    if failed:
+        raise typer.Exit(1)
+
+
+CFTC_COT_CONFIG_PATH = PROJECT_ROOT / "configs" / "sources" / "cftc_cot.yaml"
+
+
+@data_app.command("cftc-cot")
+def cftc_cot(
+    config_path: Annotated[
+        Path, typer.Option("--config", exists=True, dir_okay=False)
+    ] = CFTC_COT_CONFIG_PATH,
+) -> None:
+    """Append CFTC TFF positioning rows (ES, VIX) page by page; available at fetch time."""
+    settings = get_settings()
+    config = load_cftc_cot_settings(config_path)
+    adapter = build_cftc_cot_adapter(settings, config)
+    repository = ParquetRepository(settings.resolved_data_dir)
+    stored_max: date | None = None
+    for row in repository.read_survey_observations().select(
+        ["series_id", "observation_date"]
+    ).to_pylist():
+        if row["series_id"].startswith("COT_") and (
+            stored_max is None or row["observation_date"] > stored_max
+        ):
+            stored_max = row["observation_date"]
+    now = datetime.now(UTC)
+    since = cot_resume_since(
+        stored_max,
+        today=now.date(),
+        lookback_days=config.first_run_lookback_days,
+        overlap_days=config.overlap_days,
+    )
+    run_id = uuid4()
+    entry: dict[str, object] = {
+        "since": since.isoformat(), "pages": 0, "rows": 0, "skipped_future": 0,
+        "ingestion_run_id": str(run_id),
+    }  # fmt: skip
+    failed = False
+    try:
+        for page in adapter.iter_pages(since=since, fetched_at_utc=now, run_id=run_id):
+            repository.write_survey_observations(
+                page.observations, run_id=run_id, batch_id=f"cot-p{page.page}"
+            )
+            entry["pages"] += 1  # type: ignore[operator]
+            entry["rows"] += len(page.observations)  # type: ignore[operator]
+            entry["skipped_future"] += page.skipped_future  # type: ignore[operator]
+    except (ProviderError, RequestBudgetExceeded) as error:
+        entry["error"] = str(error)
+        failed = True
+    typer.echo(json.dumps(entry, indent=2))
+    if failed:
+        raise typer.Exit(1)
+
+
+@data_app.command("import-survey")
+def data_import_survey(
+    kind: Annotated[str, typer.Option("--kind", help="naaim or aaii")],
+    source_path: Annotated[Path, typer.Option("--file", exists=True, dir_okay=False)],
+) -> None:
+    """Append manually transcribed NAAIM / AAII rows; the whole file is validated first."""
+    from quant_system.ingestion.surveys import COLUMNS, parse_survey_csv
+
+    if kind not in COLUMNS:
+        raise typer.BadParameter("--kind must be naaim or aaii")
+    settings = get_settings()
+    run_id = uuid4()
+    try:
+        records = parse_survey_csv(
+            source_path.read_text(encoding="utf-8"),
+            kind,
+            fetched_at_utc=datetime.now(UTC),
+            run_id=run_id,
+        )
+        with pipeline_lock(settings.resolved_data_dir):
+            paths = ParquetRepository(settings.resolved_data_dir).write_survey_observations(
+                records, run_id=run_id, batch_id=f"survey-{kind}"
+            )
+    except (ValueError, OSError, PipelineBusy) as error:
+        raise typer.BadParameter(f"survey import rejected: {error}") from None
+    typer.echo(
+        json.dumps(
+            {"kind": kind, "rows_written": len(records), "run_id": str(run_id),
+             "paths": [str(p) for p in paths]},
+            indent=2,
+        )
+    )
+
+
+def _earnings_calendar_symbols(settings) -> tuple[str, ...]:
+    """Open positions plus the configured daily-digest universe files."""
+    with OperationsRegistry(settings.resolved_data_dir / "db" / "operations.sqlite") as store:
+        held = [p.symbol for p in reconstruct_open_positions(store.manual_fills())]
+    from quant_system.universe.config import load_daily_digest_config
+
+    members = [
+        member.symbol
+        for path in load_daily_digest_config().universe_paths
+        for member in load_watchlist_config(path).symbols
+    ]
+    return tuple(sorted({symbol.upper() for symbol in (*held, *members)}))
+
+
+@data_app.command("earnings-calendar")
+def earnings_calendar(
+    config_path: Annotated[
+        Path, typer.Option("--config", exists=True, dir_okay=False)
+    ] = EARNINGS_CALENDAR_CONFIG_PATH,
+) -> None:
+    """Append an upcoming-earnings snapshot for held and universe symbols (display only)."""
+    settings = get_settings()
+    if not settings.alpha_vantage_key_configured:
+        typer.secho(
+            "QUANT_ALPHA_VANTAGE_API_KEY is not set (or is a placeholder).",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(1)
+    config = load_earnings_calendar_settings(config_path)
+    symbols = _earnings_calendar_symbols(settings)
+    if not symbols:
+        typer.secho("No held or universe symbols to filter on.", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+    adapter = build_earnings_calendar_adapter(settings, config)
+    repository = ParquetRepository(settings.resolved_data_dir)
+    run_id = uuid4()
+    try:
+        snapshot = adapter.fetch_upcoming(
+            symbols, fetched_at_utc=datetime.now(UTC), run_id=run_id
+        )
+    except (ProviderError, RequestBudgetExceeded) as error:
+        typer.echo(json.dumps({"error": str(error)}, indent=2))
+        raise typer.Exit(1) from None
+    # rows first, fetch marker last: a crash in between leaves no visible snapshot
+    repository.write_upcoming_earnings(snapshot.rows, run_id=run_id)
+    repository.write_earnings_calendar_fetches([snapshot.fetch], run_id=run_id)
+    typer.echo(
+        json.dumps(
+            {"rows": len(snapshot.rows), "provider_rows": snapshot.provider_rows,
+             "symbols_requested": len(symbols), "ingestion_run_id": str(run_id)},
+            indent=2,
+        )
+    )
+
+
+@data_app.command("add-event")
+def add_event(
+    event_type: Annotated[
+        str,
+        typer.Option(
+            "--type", help="korea_exports, tsmc_monthly_revenue, sia_monthly_sales or other."
+        ),
+    ],
+    event_date: Annotated[str, typer.Option("--date", help="YYYY-MM-DD.")],
+    title: Annotated[str, typer.Option("--title")],
+    timezone: Annotated[str, typer.Option("--timezone", help="IANA, e.g. Asia/Seoul.")],
+    local_time: Annotated[str | None, typer.Option("--time", help="Local HH:MM.")] = None,
+    source_url: Annotated[str, typer.Option("--source-url")] = "",
+    note: Annotated[str, typer.Option("--note")] = "",
+) -> None:
+    """Append a manually entered dated event (raw/manual_events); display only."""
+    try:
+        day = date.fromisoformat(event_date)
+        parsed_time = time.fromisoformat(local_time) if local_time else None
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from None
+    now = datetime.now(UTC)
+    run_id = uuid4()
+    try:
+        record = ManualEvent(
+            event_id=uuid4(), event_type=event_type.strip().lower(), event_date=day,
+            local_time=parsed_time, timezone=timezone, title=title, source_url=source_url,
+            note=note, source="manual", source_version="manual-events-v1",
+            fetched_at_utc=now, available_at_utc=now, ingestion_run_id=run_id,
+            is_stale=False, quality_flags=("manual_entry",),
+        )  # fmt: skip
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from None
+    settings = get_settings()
+    ParquetRepository(settings.resolved_data_dir).write_manual_events([record], run_id=run_id)
+    typer.echo(
+        json.dumps(
+            {"event_id": str(record.event_id), "event_type": record.event_type,
+             "event_date": day.isoformat(), "available_at_utc": now.isoformat(),
+             "ingestion_run_id": str(run_id)},
+            indent=2,
+        )
+    )
+
+
+@data_app.command("macro-latest")
+def macro_latest(
+    cutoff: Annotated[
+        str | None,
+        typer.Option("--cutoff", help="ISO datetime; naive values are read as UTC. Default now."),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON.")] = False,
+    config_path: Annotated[
+        Path, typer.Option("--config", exists=True, dir_okay=False)
+    ] = MACRO_CONFIG_PATH,
+) -> None:
+    """Show the latest macro vintage per series as known at the cutoff, with freshness."""
+    cutoff_utc = _parse_cli_datetime(cutoff) if cutoff else datetime.now(UTC)
+    config = load_macro_source_settings(config_path)
+    settings = get_settings()
+    repository = ParquetRepository(settings.resolved_data_dir)
+    with DuckDBAnalytics(
+        settings.resolved_data_dir / "db" / "analytics.duckdb", repository.daily_prices_root
+    ) as analytics:
+        analytics.refresh_macro_views()
+        frame = analytics.query_macro_observations(
+            cutoff_utc=cutoff_utc, series_ids=tuple(item.series_id for item in config.series)
+        )
+    rows = []
+    for item in config.series:
+        own = frame[frame["series_id"] == item.series_id]
+        entry: dict[str, object] = {
+            "series_id": item.series_id,
+            "units": item.units,
+            "stale_after_days": item.stale_after_days,
+            "latest_observation_date": None,
+            "latest_value": None,
+            "latest_released_at_utc": None,
+            "stale": True,
+        }
+        if not own.empty:
+            released = own["released_at_utc"].max().to_pydatetime()
+            valued = own.dropna(subset=["value"])
+            if not valued.empty:
+                last = valued.iloc[-1]
+                entry["latest_observation_date"] = last["observation_date"].strftime("%Y-%m-%d")
+                entry["latest_value"] = float(last["value"])
+            entry["latest_released_at_utc"] = released.astimezone(UTC).isoformat()
+            entry["stale"] = (cutoff_utc - released) > timedelta(days=item.stale_after_days)
+        rows.append(entry)
+    payload = {"cutoff_utc": cutoff_utc.isoformat(), "series": rows}
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    for entry in rows:
+        typer.echo(
+            f"{entry['series_id']}: {entry['latest_value']} "
+            f"({entry['latest_observation_date']}) released {entry['latest_released_at_utc']}"
+            f"{' STALE' if entry['stale'] else ''}"
+        )
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+@events_app.command("calendar")
+def events_calendar(
+    as_of: Annotated[
+        str | None,
+        typer.Option("--as-of", help="ISO UTC cutoff (Z allowed). Default: now."),
+    ] = None,
+) -> None:
+    """Merge B1 event sources into calendar.json and calendar.ics (display only)."""
+    from quant_system.events.calendar import StaleConfig, build_calendar, write_calendar
+    from quant_system.events.fomc import load_fomc_calendar
+    from quant_system.ingestion.federal_register import load_federal_register_settings
+
+    cutoff_utc = _parse_cli_datetime(as_of) if as_of else _utc_now()
+    macro = load_macro_source_settings(MACRO_CONFIG_PATH)
+    release_days: dict[int, int] = {}
+    for item in macro.series:
+        release_days[item.release_id] = min(
+            item.stale_after_days, release_days.get(item.release_id, item.stale_after_days)
+        )
+    stale = StaleConfig(
+        fred_release_days=release_days,
+        federal_register_days=load_federal_register_settings(
+            FEDERAL_REGISTER_CONFIG_PATH
+        ).stale_after_days,
+        earnings_days=load_earnings_calendar_settings(
+            EARNINGS_CALENDAR_CONFIG_PATH
+        ).stale_after_days,
+    )
+    settings = get_settings()
+    repository = ParquetRepository(settings.resolved_data_dir)
+    with DuckDBAnalytics(
+        settings.resolved_data_dir / "db" / "analytics.duckdb", repository.daily_prices_root
+    ) as analytics:
+        analytics.refresh_macro_views()
+        payload = build_calendar(
+            analytics, cutoff=cutoff_utc, fomc=load_fomc_calendar(), stale=stale
+        )
+    json_path, ics_path = write_calendar(payload, settings.resolved_data_dir / "reports")
+    typer.echo(
+        json.dumps(
+            {
+                "session": payload["session"],
+                "cutoff_utc": payload["cutoff_utc"],
+                "rows": {k: len(v["rows"]) for k, v in payload["windows"].items()},
+                "missing_sources": payload["missing_sources"],
+                "warnings": payload["warnings"],
+                "json": str(json_path),
+                "ics": str(ics_path),
+            },
+            indent=2,
+        )
+    )
+
+
+OPTIONS_CONFIG_PATH = PROJECT_ROOT / "configs" / "sources" / "options.yaml"
+options_app = typer.Typer(help="Display-only option snapshots (B5).", no_args_is_help=True)
+app.add_typer(options_app, name="options")
+
+
+def _options_symbols(settings) -> tuple[str, ...]:
+    """Open positions first, then the semiconductor leaders (priority order for the cap)."""
+    with OperationsRegistry(settings.resolved_data_dir / "db" / "operations.sqlite") as store:
+        held = sorted({p.symbol.upper() for p in reconstruct_open_positions(store.manual_fills())})
+    try:
+        leaders = load_rotation_leaders_config().symbols_for("semiconductors")
+    except Exception as error:  # option history cannot be backfilled: keep the holdings
+        typer.secho(f"warning: rotation leaders unavailable, holdings only: {error}", err=True)
+        leaders = ()
+    return tuple(dict.fromkeys([*held, *leaders]))
+
+
+@options_app.command("snapshot")
+def options_snapshot(
+    config_path: Annotated[
+        Path, typer.Option("--config", exists=True, dir_okay=False)
+    ] = OPTIONS_CONFIG_PATH,
+) -> None:
+    """Append near-the-money option quotes for held and semiconductor-leader symbols."""
+    from zoneinfo import ZoneInfo
+
+    from quant_system.ingestion.options import load_options_settings
+
+    settings = get_settings()
+    config = load_options_settings(config_path)
+    now = datetime.now(UTC)
+    today = now.astimezone(ZoneInfo("America/New_York")).date()
+    symbols = _options_symbols(settings)
+    if not symbols:
+        typer.secho("No held or leader symbols.", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+    repository = ParquetRepository(settings.resolved_data_dir)
+    earnings: dict[str, date] = {}
+    with DuckDBAnalytics(
+        settings.resolved_data_dir / "db" / "analytics.duckdb", repository.daily_prices_root
+    ) as analytics:
+        analytics.refresh_macro_views()
+        frame = analytics.query_earnings_calendar_upcoming(cutoff_utc=now, symbols=symbols)
+    for row in frame.itertuples():
+        report = row.report_date.date() if hasattr(row.report_date, "date") else row.report_date
+        if report >= today and (row.symbol not in earnings or report < earnings[row.symbol]):
+            earnings[row.symbol] = report
+    adapter = build_options_adapter(settings, config)
+    run_id = uuid4()
+    snapshot = adapter.fetch_snapshot(
+        symbols, fetched_at_utc=now, run_id=run_id, earnings_dates=earnings
+    )
+    # rows first, run markers last: a crash in between leaves no visible snapshot
+    repository.write_option_quotes(snapshot.quotes, run_id=run_id)
+    repository.write_option_fetch_runs(snapshot.runs, run_id=run_id)
+    by_status: dict[str, list[str]] = {"ok": [], "empty": [], "failed": []}
+    for run in snapshot.runs:
+        by_status[run.status].append(run.symbol)
+    typer.echo(
+        json.dumps(
+            {
+                "rows": len(snapshot.quotes),
+                **by_status,
+                "errors": dict(snapshot.errors),
+                "stopped": snapshot.stopped,
+                "not_attempted": list(snapshot.symbols_skipped),
+                "units_charged": snapshot.units_charged,
+                "ingestion_run_id": str(run_id),
+            },
+            indent=2,
+        )
+    )
+    if snapshot.runs and not by_status["ok"] and not by_status["empty"]:
+        raise typer.Exit(1)
+
+
+@options_app.command("board")
+def options_board(
+    as_of: Annotated[
+        str | None,
+        typer.Option("--as-of", help="ISO UTC cutoff (Z allowed). Default: now."),
+    ] = None,
+) -> None:
+    """Write reports/options/<session>/options.json (display only; no rule reads it)."""
+    from quant_system.board.options import build_board, write_board
+
+    cutoff_utc = _parse_cli_datetime(as_of) if as_of else _utc_now()
+    settings = get_settings()
+    repository = ParquetRepository(settings.resolved_data_dir)
+    with DuckDBAnalytics(
+        settings.resolved_data_dir / "db" / "analytics.duckdb", repository.daily_prices_root
+    ) as analytics:
+        board = build_board(analytics, cutoff=cutoff_utc)
+    path = write_board(board, settings.resolved_data_dir / "reports")
+    typer.echo(
+        json.dumps(
+            {
+                "session": board["session"],
+                "cutoff_utc": board["cutoff_utc"],
+                "missing": [r["symbol"] for r in board["rows"] if "missing" in r["flags"]],
+                "no_usable_atm": [
+                    r["symbol"] for r in board["rows"] if "no_usable_atm" in r["flags"]
+                ],
+                "json": str(path),
+            },
+            indent=2,
+        )
+    )
+
+
+@sentiment_app.command("board")
+def sentiment_board(
+    as_of: Annotated[
+        str | None,
+        typer.Option("--as-of", help="ISO UTC cutoff (Z allowed). Default: now."),
+    ] = None,
+) -> None:
+    """Write reports/sentiment/<session>/board.json (display only; no rule reads it)."""
+    from quant_system.board.sentiment import build_board, write_board
+
+    cutoff_utc = _parse_cli_datetime(as_of) if as_of else _utc_now()
+    settings = get_settings()
+    repository = ParquetRepository(settings.resolved_data_dir)
+    with DuckDBAnalytics(
+        settings.resolved_data_dir / "db" / "analytics.duckdb", repository.daily_prices_root
+    ) as analytics:
+        board = build_board(analytics, cutoff=cutoff_utc, rotation=load_rotation_config())
+    path = write_board(board, settings.resolved_data_dir / "reports")
+    typer.echo(
+        json.dumps(
+            {
+                "session": board["session"],
+                "cutoff_utc": board["cutoff_utc"],
+                "missing": [r["name"] for r in board["indicators"] if "missing" in r["flags"]],
+                "stale": [r["name"] for r in board["indicators"] if "stale" in r["flags"]],
+                "json": str(path),
+            },
+            indent=2,
+        )
+    )
+
+
 @data_app.command("check-sources")
 def source_check(
     symbols: Annotated[str, typer.Option("--symbols")] = "AAPL,MSFT,NVDA",
@@ -1342,6 +1975,61 @@ def backtest_levels_validation(
         progress=lambda message: typer.echo(message, err=True),
     )
     typer.echo(json.dumps({"verdict": report["checkpoint_2b"], "report": str(out_dir)}, indent=2))
+
+
+@backtest_app.command("exit-study")
+def backtest_exit_study(
+    snapshot_run_id: Annotated[str, typer.Option("--snapshot-run-id", help="Price snapshot id.")],
+    period: Annotated[str, typer.Option("--period", help="Only dev is implemented.")] = "dev",
+    output_dir: Annotated[
+        Path | None,
+        typer.Option("--output-dir", help="Default: data/reports/exit_study/<snapshot-run-id>/."),
+    ] = None,
+) -> None:
+    """R1.2 exit study on the dev period (entries 2010-03-01..2019-12-31, bars to 2020-12-31)."""
+    if period != "dev":
+        raise typer.BadParameter("only --period dev is implemented")
+    settings = get_settings()
+    data_dir = settings.resolved_data_dir
+    manifest_path = data_dir / "research" / "price_snapshots" / snapshot_run_id / "manifest.json"
+    if not manifest_path.exists():
+        raise typer.BadParameter(f"unknown snapshot: {snapshot_run_id}")
+    rotation = load_rotation_config()
+    core = load_backtest_core_config(sector_map=load_sector_signal_map())
+    members = [(m.symbol, m.sector, m.basket) for m in core.symbols]
+    populations = study_populations(rotation, members)
+    symbols = tuple(dict.fromkeys(s for members in populations.values() for s in members))
+    features = load_feature_history(
+        repository=ParquetRepository(data_dir),
+        database_path=data_dir / "db" / "exit_study.duckdb",
+        symbols=symbols,
+        benchmark_symbol="SPY",
+        start=DEV_ENTRY_START,
+        end=DEV_DATA_END,
+        warmup_calendar_days=6000,
+        snapshot_run_id=snapshot_run_id,
+        critical_gap_policy="block_session",
+    )
+    report, trades = run_exit_study(
+        features,
+        populations,
+        StudyParams.from_config(rotation),
+        snapshot_run_id,
+        meta={"rotation_version": rotation.version, "core_version": core.version},
+        progress=lambda message: typer.echo(message, err=True),
+    )
+    out_dir = output_dir or data_dir / "reports" / "exit_study" / snapshot_run_id
+    write_report(report, trades, out_dir)
+    typer.echo(
+        json.dumps(
+            {
+                "chosen": report["selection"]["chosen"],
+                "multiple_comparisons": report["meta"]["multiple_comparisons"],
+                "report": str(out_dir),
+            },
+            indent=2,
+        )
+    )
 
 
 @backtest_app.command("signals")
@@ -2815,11 +3503,19 @@ def journal_add_fill(
         typer.Option("--target-price", min=0.01, help="Optional planned target price."),
     ] = None,
     notes: Annotated[str, typer.Option("--notes", help="Human note.")] = "",
+    strategy: Annotated[
+        str | None,
+        typer.Option("--strategy", help="Explicit strategy label for the fill."),
+    ] = None,
 ) -> None:
     """Record a manual broker fill in operations SQLite."""
     settings = get_settings()
     filled_at = _parse_cli_datetime(fill_time) if fill_time else datetime.now(UTC)
     created_at = datetime.now(UTC)
+    try:
+        strategy = normalize_strategy(strategy)
+    except ValueError as error:
+        raise typer.BadParameter(str(error), param_hint="--strategy") from error
     with OperationsRegistry(settings.resolved_data_dir / "db" / "operations.sqlite") as store:
         trial = {
             "symbol": symbol,
@@ -2827,6 +3523,8 @@ def journal_add_fill(
             "quantity": quantity,
             "price": price,
             "commission": commission,
+            "strategy": strategy,
+            "signal_id": signal_id,
             "fill_time_utc": filled_at.isoformat(),
             "created_at_utc": created_at.isoformat(),
         }
@@ -2842,6 +3540,7 @@ def journal_add_fill(
             fill_time_utc=filled_at,
             commission=commission,
             signal_id=signal_id,
+            strategy=strategy,
             stop_price=stop_price,
             target_price=target_price,
             notes=notes,

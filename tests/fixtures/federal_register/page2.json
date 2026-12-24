@@ -1,0 +1,19 @@
+{
+  "count": 3,
+  "description": "fixture",
+  "total_pages": 2,
+  "results": [
+    {
+      "document_number": "2026-00003",
+      "title": "Semiconductor manufacturing equipment controls",
+      "type": "Proposed Rule",
+      "abstract": "Proposed rule text.",
+      "html_url": "https://www.federalregister.gov/documents/2026/12/17/2026-00003/semiconductor",
+      "pdf_url": "https://www.govinfo.gov/content/pkg/FR-2026-12-17/pdf/2026-00003.pdf",
+      "publication_date": "2026-12-17",
+      "agencies": [
+        {"raw_name": "Bureau of Industry and Security", "name": "Industry and Security Bureau", "id": 241, "slug": "industry-and-security-bureau"}
+      ]
+    }
+  ]
+}

@@ -481,6 +481,9 @@ def watchlist_price_symbols(
     return tuple(sorted(wanted - skip))
 
 
+LEADER_REVIEW_STALE_DAYS = 120
+
+
 class RotationLeaderConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -509,7 +512,23 @@ class RotationLeadersConfig(BaseModel):
                 raise ValueError(f"{sector} needs exactly {expected} leaders, got {len(entries)}")
             if len({e.symbol for e in entries}) != len(entries):
                 raise ValueError(f"{sector} repeats a leader")
+        listed = [e.symbol for entries in self.leaders.values() for e in entries]
+        repeated = sorted({s for s in listed if listed.count(s) > 1})
+        if repeated:
+            raise ValueError(f"leader listed in two sectors: {repeated}")
         return self
+
+    def symbols_for(self, sector: str) -> tuple[str, ...]:
+        return tuple(e.symbol for e in self.leaders.get(sector, ()))
+
+    def stale_reviews(self, as_of: date) -> tuple[str, ...]:
+        return tuple(
+            f"{sector} {e.symbol}: review_date {e.review_date} is "
+            f"{(as_of - e.review_date).days} days old"
+            for sector, entries in self.leaders.items()
+            for e in entries
+            if (as_of - e.review_date).days >= LEADER_REVIEW_STALE_DAYS
+        )
 
     def validate_against(
         self, sector_map: SectorSignalMapConfig, futu: FutuWatchlistConfig
@@ -542,3 +561,51 @@ def load_rotation_leaders_config(
         sector_map or load_sector_signal_map(), futu or load_futu_watchlist_config()
     )
     return config
+
+
+class E1Config(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    cooldown_sessions: int = Field(default=5, ge=0)
+
+
+class ExitsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    max_hold_sessions: int = Field(default=252, gt=0)
+    chandelier_ks: tuple[int, ...] = (3, 4)
+    hold_sessions: tuple[int, ...] = (5, 252)
+
+
+class RotationConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: str = Field(min_length=1)
+    benchmark: str
+    sector_etfs: tuple[str, ...]
+    breadth_members: tuple[str, ...]
+    return_windows: tuple[int, int]
+    rank_change_lookback: int = Field(gt=0)
+    breadth_ma_window: int = Field(gt=0)
+    credit_ma_window: int = Field(gt=0)
+    e1: E1Config = E1Config()
+    exits: ExitsConfig = ExitsConfig()
+
+    @model_validator(mode="after")
+    def validate_members(self):
+        if len(self.sector_etfs) != 12 or len(set(self.sector_etfs)) != 12:
+            raise ValueError("sector_etfs must be 12 distinct symbols")
+        if len(self.breadth_members) != 11 or len(set(self.breadth_members)) != 11:
+            raise ValueError("breadth_members must be 11 distinct symbols")
+        if not set(self.breadth_members) <= set(self.sector_etfs):
+            raise ValueError("breadth_members must be a subset of sector_etfs")
+        if self.benchmark in self.sector_etfs:
+            raise ValueError("benchmark must not be a sector ETF")
+        return self
+
+
+def load_rotation_config(path: Path | None = None) -> RotationConfig:
+    path = path or PROJECT_ROOT / "configs/strategy/rotation.yaml"
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return RotationConfig.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))

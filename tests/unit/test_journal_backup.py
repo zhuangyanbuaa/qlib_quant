@@ -6,7 +6,7 @@ import pytest
 from quant_system.storage.sqlite import OperationsRegistry, backup_journal
 
 NOW = datetime(2026, 7, 27, 21, tzinfo=UTC)
-TABLES = ("fills_manual", "paper_fills", "manual_decisions")
+TABLES = ("fills_manual", "paper_fills", "manual_decisions", "signal_log")
 
 
 def rows(path):
@@ -20,10 +20,15 @@ def journal(tmp_path):
         for record in (store.record_manual_fill, store.record_paper_fill):
             record(symbol="NVDA", side="BUY", quantity=1, price=100.0, fill_time_utc=NOW)
         store.record_manual_decision(symbol="NVDA", decision_session="2026-07-27", action="WATCH")
+        store.append_signal_log(
+            strategy="rotation", symbol="SOXX", signal_kind="entry", event_code="E1",
+            signal_session=NOW.date(), available_at_utc=NOW, rule_version="t",
+            data_cutoff_utc=NOW,
+        )  # fmt: skip
     return database
 
 
-def test_backup_copies_the_three_tables_and_leaves_the_source_alone(tmp_path):
+def test_backup_copies_the_journal_tables_and_leaves_the_source_alone(tmp_path):
     database = journal(tmp_path)
     before = database.stat()
 
@@ -58,3 +63,43 @@ def test_same_day_backup_is_not_overwritten_by_fewer_rows(tmp_path, damage):
 
     assert rows(target) == kept
     assert list(target.parent.iterdir()) == [target]
+
+
+def schema(path):
+    with sqlite3.connect(path) as db:
+        query = "SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')"
+        return {name for (name,) in db.execute(query)}
+
+
+SIGNAL_OBJECTS = {"signal_log", "signal_log_no_update", "signal_log_no_delete"}
+
+
+def test_opening_the_journal_creates_signal_log_and_its_triggers(tmp_path):
+    database = tmp_path / "operations.sqlite"
+    with OperationsRegistry(database) as store:
+        store.initialize_journal()
+    assert schema(database) >= SIGNAL_OBJECTS
+
+    target = backup_journal(journal(tmp_path / "source"), tmp_path / "backups", now=NOW)
+    assert not {"signal_log_no_update", "signal_log_no_delete"} & schema(target)
+    with OperationsRegistry(target) as store:  # a backup copied into place
+        store.initialize_journal()
+    assert schema(target) >= SIGNAL_OBJECTS
+
+
+def test_documented_restore_brings_back_signal_log_rows(tmp_path):
+    backup = backup_journal(journal(tmp_path / "source"), tmp_path / "backups", now=NOW)
+    database = tmp_path / "new.sqlite"
+    with OperationsRegistry(database) as store:
+        store.initialize_journal()
+    with sqlite3.connect(database) as db:
+        db.execute("ATTACH ? AS b", [str(backup)])
+        for table in TABLES:  # the statements in docs/daily-runbook.md
+            (columns,) = db.execute(
+                "SELECT group_concat(name, ', ') FROM pragma_table_info(?, 'b')", [table]
+            ).fetchone()
+            db.execute(
+                f"INSERT OR IGNORE INTO main.{table} ({columns}) SELECT {columns} FROM b.{table}"
+            )
+    assert rows(database) == rows(backup)
+    assert len(rows(database)["signal_log"]) == 1

@@ -80,6 +80,7 @@ def run_watchlist_workflow(
             "source_sha256": futu_config.source_sha256,
             "futu_version": futu_config.version,
             "decision_scope": "DISPLAY_ONLY",
+            "leader_review_warnings": list(leaders.stale_reviews(as_of)),
         },
         "counts": counts,
         "groups": [{"key": g.key, "name": g.name, "note": g.note} for g in futu_config.groups],
