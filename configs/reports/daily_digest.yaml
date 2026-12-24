@@ -41,3 +41,5 @@ proxies:
   - {symbol: "VNQ", name: 房地产(VNQ), group: market, source_url: "https://investor.vanguard.com/investment-products/etfs/profile/vnq"}
   - {symbol: "SOXL", name: 三倍做多半导体, group: market, source_url: "https://www.direxion.com/product/daily-semiconductor-bull-bear-3x-etfs"}
   - {symbol: "SOXS", name: 三倍做空半导体, group: market, source_url: "https://www.direxion.com/product/daily-semiconductor-bull-bear-3x-etfs"}
+  - {symbol: "^VVIX", name: VIX的波动率, group: market, source_url: "https://www.cboe.com/us/indices/dashboard/VVIX/"}
+  - {symbol: "^SKEW", name: 偏斜指数, group: market, source_url: "https://www.cboe.com/us/indices/dashboard/SKEW/"}

@@ -86,7 +86,7 @@ def seed(repository, records):
     )
 
 
-def build(tmp_path, *, extra=(), as_of=AS_OF):
+def build(tmp_path, *, extra=(), as_of=AS_OF, leaders=LEADERS):
     repository = ParquetRepository(tmp_path / "data")
     records = [bar("AAA", s, 100 + i) for i, s in enumerate(UP_TO_AS_OF)]  # 100.. rising
     records += [bar("OLD", s, 50.0) for s in UP_TO_AS_OF[:-5]]  # last bar 5 sessions early
@@ -104,7 +104,7 @@ def build(tmp_path, *, extra=(), as_of=AS_OF):
         database_path=tmp_path / "analytics.duckdb",
         report_root=tmp_path / "reports",
         futu_config=config(),
-        leaders=LEADERS,
+        leaders=leaders,
         as_of=as_of,
         context_prices_status="DEGRADED",
         run_id=uuid4(),
@@ -133,6 +133,16 @@ def test_changes_ma_states_and_high_distance(tmp_path):
     assert meta["data_cutoff_utc"] == CLOCK.available_at_utc(AS_OF).isoformat()
     assert artifacts.json_path.name == "watchlist.json"
     assert json.loads(artifacts.json_path.read_text())["counts"] == report["counts"]
+
+
+def test_stale_leader_reviews_reach_the_report_metadata(tmp_path):
+    old = RotationLeadersConfig.model_validate(
+        {"version": "t", "leaders": {"technology": [{"symbol": s, "review_date": "2026-01-02"}
+                                                    for s in ("AAA", "X1", "X2")]}}
+    )  # fmt: skip
+    report, _, _ = build(tmp_path, leaders=old)
+    assert len(report["metadata"]["leader_review_warnings"]) == 3
+    assert build(tmp_path / "fresh")[0]["metadata"]["leader_review_warnings"] == []
 
 
 def test_bars_not_yet_available_are_ignored(tmp_path):

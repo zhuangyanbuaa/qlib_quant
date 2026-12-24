@@ -259,15 +259,19 @@ no command to close it yet.
 
 ## Journal backups
 
-Each daily run and `journal add-fill` copies `fills_manual`, `paper_fills` and
-`manual_decisions` to `<data dir>/backups/journal-<UTC date>.sqlite`. A same-day
+Each daily run and `journal add-fill` copies `fills_manual`, `paper_fills`,
+`manual_decisions` and `signal_log` to `<data dir>/backups/journal-<UTC date>.sqlite`. A same-day
 backup is never overwritten by one with fewer rows. Backups sit on the same disk
 as the source, so they do not survive disk failure. Stop scheduled jobs before
 restoring.
 
 - The database opens: copy `db/operations.sqlite` aside, then in
-  `sqlite3 db/operations.sqlite` run `ATTACH '<backup file>' AS b;` and
-  `INSERT OR IGNORE INTO <table> SELECT * FROM b.<table>;` for each table.
+  `sqlite3 db/operations.sqlite` run `ATTACH '<backup file>' AS b;`. Then for
+  each table listed by `SELECT name FROM b.sqlite_master WHERE type='table';`, get
+  the backup's column names with
+  `SELECT group_concat(name, ', ') FROM pragma_table_info('<table>', 'b');` and run
+  `INSERT OR IGNORE INTO main.<table> (<columns>) SELECT <columns> FROM b.<table>;`.
+  Never use `SELECT *`: an older backup can have fewer or differently ordered columns.
 - The database is gone or will not open: move `operations.sqlite` and any
   `operations.sqlite-journal` aside first, then copy the backup to
   `db/operations.sqlite`. The backup holds no run history.

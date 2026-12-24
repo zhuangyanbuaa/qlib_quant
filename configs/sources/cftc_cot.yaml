@@ -1,0 +1,14 @@
+# CFTC Commitments of Traders, TFF Futures Only (Track B3). Display only; no rule may read it.
+# Socrata public reporting API, no key. Dataset id gpe5-46if and the field names below follow the
+# public Socrata TFF schema; the live API was not re-verified when this file was written.
+provider: cftc
+calls_per_minute: 10
+daily_call_budget: 20
+timeout_seconds: 30
+page_limit: 1000
+first_run_lookback_days: 3650
+overlap_days: 21
+retry:
+  attempts: 2
+source_urls:
+  - https://publicreporting.cftc.gov/resource/gpe5-46if.json

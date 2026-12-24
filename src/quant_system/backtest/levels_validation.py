@@ -239,6 +239,13 @@ def by_month(dates: pd.Series, values: pd.Series) -> dict[str, tuple[float, int]
     return {m: (float(s), int(c)) for m, s, c in zip(agg.sum().index, agg.sum(), agg.count(), strict=True)}  # noqa: E501
 
 
+def by_quarter(dates: pd.Series, values: pd.Series) -> dict[str, tuple[float, int]]:
+    """Calendar-quarter blocks (all symbols pooled): quarter (e.g. "2015Q3") -> (sum, count)."""
+    quarter = pd.to_datetime(dates).dt.to_period("Q").astype(str)
+    agg = pd.DataFrame({"q": quarter.to_numpy(), "v": values.to_numpy(float)}).groupby("q")["v"]
+    return {q: (float(s), int(c)) for q, s, c in zip(agg.sum().index, agg.sum(), agg.count(), strict=True)}  # noqa: E501
+
+
 def _bootstrap_draws(a, b, n_boot: int, seed: int) -> tuple[float, np.ndarray]:
     months = sorted(set(a) | set(b or {}))
     if not months:

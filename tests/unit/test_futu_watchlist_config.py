@@ -1,5 +1,5 @@
 import hashlib
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -141,6 +141,25 @@ def test_rotation_leaders_reject_unknown_sector_and_unmapped_symbol():
     bad["leaders"]["technology"][0]["symbol"] = "SPCX"  # in the Futu list, but unmapped
     with pytest.raises(ValueError, match="Yahoo"):
         RotationLeadersConfig.model_validate(bad).validate_against(sector_map, futu)
+
+
+@pytest.mark.parametrize(("age", "stale"), [(119, False), (120, True), (121, True)])
+def test_rotation_leader_review_age_boundary(age, stale):
+    config = load_rotation_leaders_config(LEADERS)
+    warnings = config.stale_reviews(date(2026, 12, 22) + timedelta(days=age))
+    assert len(warnings) == (len(config.symbols) if stale else 0)
+    assert any("NVDA" in w for w in warnings) is stale
+
+
+def test_rotation_leaders_reject_cross_sector_repeat_and_keep_file_order():
+    config = load_rotation_leaders_config(LEADERS)
+    assert config.symbols_for("technology") == ("MSFT", "AAPL", "ORCL")
+    assert config.symbols_for("semiconductors")[:2] == ("NVDA", "AMD")
+    assert config.symbols_for("nope") == ()
+    bad = rotation_payload()
+    bad["leaders"]["technology"][0]["symbol"] = "NVDA"
+    with pytest.raises(ValidationError, match="two sectors"):
+        RotationLeadersConfig.model_validate(bad)
 
 
 @pytest.mark.parametrize("name", RETIRING_FILES)
