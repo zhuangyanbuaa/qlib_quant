@@ -352,10 +352,15 @@ def test_scan_and_backtest_share_a_nonempty_point_in_time_signal(tmp_path) -> No
 @pytest.mark.parametrize("blocked", [False, True])
 def test_daily_research_exports_canonical_signal_and_keeps_no_fill(tmp_path, blocked):
     from quant_system.backtest.daily_scan import run_daily_scan_research
+    from quant_system.decision.digest import DigestUniverse, load_digest_states
     from quant_system.universe.config import load_daily_digest_config
 
     repository = ParquetRepository(tmp_path / "data")
     config = seed_smoke_prices(repository)
+    session = date(2026, 6, 30)
+    lead = price("QQQ", session, 118)
+    refetched = lead.fetched_at_utc + timedelta(seconds=30)
+    seed(repository, [lead.model_copy(update={"fetched_at_utc": refetched})])
     if blocked:
         stale = price("SPY", date(2026, 6, 30), 115, stale=True)
         stale = stale.model_copy(
@@ -383,6 +388,18 @@ def test_daily_research_exports_canonical_signal_and_keeps_no_fill(tmp_path, blo
     assert daily.retrospective_rule_signals.tolist() == [0, 0 if blocked else 1]
     assert summary["execution"]["filled_orders"] == 0
     assert summary["execution"]["strategy_return"] is None
+    scans = pd.read_parquet(directory / "daily_scans.parquet")
+    qqq = scans[(scans.symbol == "QQQ") & (scans.session == "2026-06-30")].iloc[0]
+    if blocked:
+        assert qqq.score_status == "UNAVAILABLE"
+    else:
+        parts = {c["metric"]: c.get("value") for c in json.loads(qqq.score_components)}
+        assert parts["relative_return_20d"] > 0
+        states = load_digest_states(
+            repository=repository, database_path=tmp_path / "research.duckdb",
+            config=digest, scope=DigestUniverse((), ("AAPL",), (), ()), session=session,
+        )
+        assert states["QQQ"]["relative_return_20d"] == parts["relative_return_20d"]
     signals = json.loads((directory / "signals.json").read_text())
     if blocked:
         assert signals == []

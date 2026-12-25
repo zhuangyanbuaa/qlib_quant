@@ -502,7 +502,11 @@ must never be committed.
 Technical scores are canonical `reversal_score * 10`, not probabilities. The same
 hierarchy classifier emits input/threshold/pass/contribution records, unclamped total
 and clamp adjustment. SPY/QQQ benchmark details, sector ETF details and stock details
-share this implementation. Market aggregation uses fixed 50/50 weights and requires
+share this implementation. Relative strength is measured against QQQ; QQQ itself is measured
+against SPY (`technical-repair-v2`; in v1 it was compared with itself, so v1 and v2 market
+scores are not comparable). So unless they tie, exactly one of SPY/QQQ earns the relative
+strength point: that part says which index leads, not how strong the market is. The hierarchy report and its eligibility gates keep QQQ's relative
+return at 0. Market aggregation uses fixed 50/50 weights and requires
 both benchmarks; watchlist theme aggregation requires all members. Missing/current-price
 failures return null with reasons. `strategy_score` retains the canonical 60-day relative
 return. Score/config versions and a strategy/config hash are recorded in metadata.
