@@ -14,6 +14,7 @@ import re
 import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pandas as pd
@@ -1049,10 +1050,10 @@ def _load_local_news(
     lookback_hours: int,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     repository = ParquetRepository(data_root)
-    database_path = data_root / "db" / "analytics.duckdb"
     cutoff = _news_cutoff(selected_date)
-    with DuckDBAnalytics(
-        database_path,
+    # Private database: the shared one allows one writer, so page and daily job would collide.
+    with TemporaryDirectory() as scratch, DuckDBAnalytics(
+        Path(scratch) / "news.duckdb",
         repository.daily_prices_root,
         repository.news_articles_root,
         repository.company_events_root,
