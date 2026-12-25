@@ -235,3 +235,38 @@ def test_panic_failure_only_marks_the_section_unavailable(monkeypatch, tmp_path)
     assert section["status"] == "UNAVAILABLE" and section["error_type"] == "RuntimeError"
     assert section["simulated_state"] is True
     assert panic_scan.SCHEMA_VERSION
+
+
+def split_frame(symbol, day, factor=3.0, *, extra=()):
+    """`symbol` splits on `day` while its earlier rows stay on the old basis."""
+    feats = frame(extra=extra)
+    feats["split_factor"] = 1.0
+    mine = feats["symbol"] == symbol
+    feats.loc[mine & (feats["session_date_ny"] < SESSIONS[day]),
+              ["open", "high", "low", "close"]] *= factor  # fmt: skip
+    feats.loc[mine & (feats["session_date_ny"] == SESSIONS[day]), "split_factor"] = factor
+    return feats
+
+
+def test_mixed_split_basis_blocks_the_symbol_beyond_65_sessions():
+    out = scan(split_frame("SOXX", 40, extra=("AAA",)), 130,
+               trading={"AAA": "SOXX", "QQQ": "QQQ"})  # fmt: skip
+    reason = f"split_basis_mismatch:SOXX:{SESSIONS[40].date()}"
+    assert row(out, "AAA")["blocked_reasons"] == [reason]  # through its signal ETF
+    assert row(out, "QQQ")["status"] == "OK" and out["status"] == "COMPLETED"
+
+
+@pytest.mark.parametrize("symbol", ["QQQ", "SPY"])
+def test_mixed_split_basis_of_a_critical_symbol_blocks_the_scan(symbol):
+    out = scan(split_frame(symbol, 40), 130)
+    assert out["status"] == "BLOCKED" and out["symbols"] == []
+    assert out["blocked_reasons"] == [f"split_basis_mismatch:{symbol}:{SESSIONS[40].date()}"]
+
+
+@pytest.mark.parametrize("factor", [1.057, 0.9535])
+def test_small_split_factor_on_a_quiet_series_is_not_flagged(factor):
+    feats = frame()
+    feats["split_factor"] = 1.0
+    feats.loc[(feats["symbol"] == "QQQ") & (feats["session_date_ny"] == SESSIONS[40]),
+              "split_factor"] = factor  # fmt: skip
+    assert scan(feats, 70)["status"] == "COMPLETED"

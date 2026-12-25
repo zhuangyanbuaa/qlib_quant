@@ -1,7 +1,7 @@
 import json
 import os
-from datetime import UTC, date, datetime
-from uuid import UUID
+from datetime import UTC, date, datetime, timedelta
+from uuid import UUID, uuid4
 
 import pandas as pd
 import pytest
@@ -9,6 +9,7 @@ from test_price_update_service import FakeProvider, provider_bar, service
 
 from quant_system.backtest.workflow import load_feature_history
 from quant_system.domain.clocks import NyseSessionClock
+from quant_system.domain.models import DailyPrice
 from quant_system.ingestion.base import ProviderBatchResult
 from quant_system.ingestion.snapshots import SnapshotBlocked, create_price_snapshot
 from quant_system.quality.prices import PriceDataBlocked
@@ -308,6 +309,40 @@ def test_block_historical_still_raises_for_the_as_of_session(tmp_path) -> None:
     )  # fmt: skip
     assert scan["status"] == "BLOCKED"
     assert any("critical_price_not_current:SPY" in r for r in scan["blocked_reasons"])
+
+
+def late_spy(kwargs, **update) -> None:
+    """A SPY bar for SESSIONS[1] that only becomes visible at the final cutoff."""
+    clock = NyseSessionClock()
+    bar = DailyPrice(
+        symbol="SPY", timestamp_utc=clock.session_close_utc(SESSIONS[1]),
+        session_date_ny=SESSIONS[1], open=100.0, high=102.0, low=99.0, close=101.0,
+        volume=1_000, adjusted=True, source="late", source_version="1",
+        fetched_at_utc=NOW + timedelta(hours=1),  # newer than the service run
+        available_at_utc=clock.available_at_utc(SESSIONS[2]), ingestion_run_id=RUN,
+        is_stale=False,
+    )  # fmt: skip
+    kwargs["repository"].write_daily_prices([bar.model_copy(update=update)], run_id=uuid4())
+
+
+@pytest.mark.parametrize(
+    ("missing", "stale"), [(SESSIONS[1], False), (None, True)], ids=["backfilled", "bad_revision"]
+)
+def test_block_historical_late_versions_never_clear_or_hide_a_gap(tmp_path, missing, stale):
+    kwargs = live_case(tmp_path, missing)
+    late_spy(kwargs, is_stale=stale)
+    frame = load_feature_history(**kwargs, critical_gap_policy="block_historical")
+    assert frame.attrs["blocked_critical_sessions"] == ["2026-06-29"]
+    day = pd.to_datetime(frame["session_date_ny"]).dt.date
+    assert not frame.loc[day == SESSIONS[1], "critical_prices_available"].any()
+    assert frame.loc[day != SESSIONS[1], "critical_prices_available"].all()
+
+
+def test_block_historical_good_revision_is_not_a_gap(tmp_path) -> None:
+    kwargs = live_case(tmp_path, None)
+    late_spy(kwargs)
+    frame = load_feature_history(**kwargs, critical_gap_policy="block_historical")
+    assert frame.attrs["blocked_critical_sessions"] == []
 
 
 def test_unknown_gap_policy_is_rejected(tmp_path) -> None:
