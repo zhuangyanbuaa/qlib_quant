@@ -13,6 +13,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from quant_system.backtest.workflow import load_feature_history
@@ -21,6 +22,7 @@ from quant_system.quality.prices import (
     PriceDataBlocked,
     critical_gap_sessions,
     price_quality_mask,
+    split_basis_mismatches,
 )
 from quant_system.settings import PROJECT_ROOT
 from quant_system.storage.events import (
@@ -183,6 +185,10 @@ def scan_panic(
         gap_days = critical_gap_sessions(features, sessions) - {as_of}
         blocked_critical_sessions = sorted(d.isoformat() for d in gap_days)
     blocked_critical_sessions = list(blocked_critical_sessions)
+    mixed = _mixed_basis(features, as_of, lookback_sessions=min(500, len(sessions)))
+    reasons = [mixed[s] for s in CRITICAL if s in mixed]
+    if reasons:
+        return _blocked(as_of, history_start, reasons, blocked_critical_sessions)
     window = [d for d in sessions if d < as_of][-(cfg.entry_window + (cfg.rearm_cooldown or 0)):]
     window_iso = {d.isoformat() for d in window}
     recent = [d for d in blocked_critical_sessions if d in window_iso]
@@ -214,6 +220,7 @@ def scan_panic(
             if not good
         ]  # fmt: skip
         why += [g for n in (symbol, etf, VIX) if (g := recent_gap(n))]
+        why += [mixed[n] for n in (symbol, etf) if n in mixed]
         if why:
             blocked[symbol] = list(dict.fromkeys(why))
         else:
@@ -359,6 +366,21 @@ def unavailable_summary(as_of: date, error: BaseException) -> dict[str, Any]:
         "blocked_reasons": [],
         "blocked_critical_sessions": [],
     }
+
+
+def _mixed_basis(features: pd.DataFrame, as_of: date, *, lookback_sessions: int) -> dict[str, str]:
+    """Blocked reason per symbol whose latest history still mixes pre- and post-split prices."""
+    if "split_factor" not in features:
+        return {}
+    k = features["split_factor"]
+    # shortcut: ratios under 1.5 (spin-offs, special payouts) look like daily moves, so a mixed
+    # basis from them is not detected. A real one-day move near the ratio before a split blocks
+    # the symbol until the split leaves the lookback; revisit if a traded stock is stuck.
+    hits = split_basis_mismatches(
+        features.assign(split_factor=k.mask(np.maximum(k, 1 / k) < 1.5, 1.0)),
+        lookback_sessions=lookback_sessions, as_of=as_of, clock=_clock,
+    )  # fmt: skip
+    return {symbol: f"split_basis_mismatch:{symbol}:{day}" for symbol, day in hits.items()}
 
 
 def _blocked(as_of: date, history_start: date, reasons, gaps=()) -> dict[str, Any]:

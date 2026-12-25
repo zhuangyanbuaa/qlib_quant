@@ -584,6 +584,21 @@ blocked for the replay (`critical_gap_policy="block_historical"`) instead of abo
 `as_of` itself blocks the scan. The document contains no wall-clock time: the same data and
 `as_of` give identical output.
 
+Price basis: gap and quality gates use the versions visible at each session's own cutoff, while
+numbers and lineage come from the latest version of each (symbol, session) visible at the
+`as_of` cutoff, so one split basis is replayed. Versions that become visible later are not read.
+A row passes only if both versions pass, so late data never clears a gap, and a bad latest QQQ /
+SPY version adds one (on `as_of` it blocks the scan). Revised rows of this frame have an
+`available_at_utc` after their session: gaps must be taken from
+`attrs["blocked_critical_sessions"]`, not recomputed from the frame.
+
+If the latest versions still mix bases (split not yet refetched), a split within the last
+500 sessions since `history_start` gives `split_basis_mismatch:<symbol>:<date>`: it blocks the
+rows using that trading symbol or signal ETF, and for QQQ / SPY the whole scan. A revision is
+available from its fetch time, which is after the split day's cutoff, so the symbol is expected
+to be `BLOCKED` on the split day until the next session. Split ratios under 1.5 are not checked
+(indistinguishable from daily moves).
+
 Top level: `schema_version`, `status` (`COMPLETED` | `BLOCKED`), `as_of`, `history_start`,
 `earliest_order_session`, `earliest_order_time_utc` (open of the next session, UTC),
 `simulated_state` (always `true`) with `simulated_state_note`, `earnings_data_available`
