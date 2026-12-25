@@ -74,13 +74,13 @@ def test_frame_passes_numbers_through_and_adds_badges():
 
 def test_status_labels_and_missing_ma_states():
     data = report()
-    statuses = ["ok", "stale", "insufficient_history", "no_data", "brand_new"]
+    statuses = ["ok", "stale", "insufficient_history", "no_data", "price_break", "brand_new"]
     data["rows"] = [
         row("daily", str(i), data_status=status, ma50_state=None, ma200_state=None)
         for i, status in enumerate(statuses)
     ]
     frame = _prepare_watchlist_frame(data, "daily")
-    assert list(frame["状态"]) == ["正常", "过期", "历史不足", "无数据", "brand_new"]
+    assert list(frame["状态"]) == ["正常", "过期", "历史不足", "无数据", "价格断层", "brand_new"]
     assert frame.iloc[0]["MA50"] is None and frame.iloc[0]["MA200"] is None
 
 
@@ -91,12 +91,13 @@ def test_run_id_mismatch_is_flagged():
     assert _watchlist_run_mismatch(report(), None) is None
 
 
-def run_app(tmp_path, monkeypatch, with_report, **metadata):
+def run_app(tmp_path, monkeypatch, with_report, rows=(), **metadata):
     daily = tmp_path / "reports/daily/2026-12-22/run1"
     daily.mkdir(parents=True)
     if with_report:
         data = report()
         data["metadata"] |= metadata
+        data["rows"] += rows
         (daily / "watchlist.json").write_text(json.dumps(data), encoding="utf-8")
     else:
         (daily / "daily_index.json").write_text("{}", encoding="utf-8")
@@ -155,3 +156,19 @@ def test_stale_review_warning_is_translated(tmp_path, monkeypatch):
     warning = "technology LOW: review_date 2026-01-02 is 354 days old"
     app = run_app(tmp_path, monkeypatch, with_report=True, leader_review_warnings=[warning])
     assert any("technology LOW：复核日期 2026-01-02，已过 354 天" in w.value for w in app.warning)
+
+
+def test_price_break_warning_covers_every_group_once(tmp_path, monkeypatch):
+    hit = {"data_status": "price_break", "price_break_session": "2026-06-10"}
+    rows = [row("rest", "KLAC", **hit), row("rest", "KLAC", **hit)]
+    app = run_app(tmp_path, monkeypatch, with_report=True, rows=rows)
+    assert not app.exception
+    [warning] = [w.value for w in app.warning if "价格断层" in w.value]
+    assert warning.count("KLAC") == 1 and "2026-06-10" in warning
+    assert "请重新下载历史价格" in warning
+
+
+def test_old_report_has_no_price_break_warning(tmp_path, monkeypatch):
+    app = run_app(tmp_path, monkeypatch, with_report=True)
+    assert not app.exception
+    assert not any("价格断层" in w.value for w in app.warning)

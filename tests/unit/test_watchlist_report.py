@@ -2,9 +2,10 @@ import json
 from datetime import UTC, date, datetime
 from uuid import uuid4
 
+import pandas as pd
 import pytest
 
-from quant_system.decision.watchlist import run_watchlist_workflow
+from quant_system.decision.watchlist import build_watchlist_rows, run_watchlist_workflow
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.domain.models import DailyPrice
 from quant_system.storage.parquet import ParquetRepository
@@ -242,3 +243,105 @@ def test_non_us_short_windows_tolerate_a_holiday_week(tmp_path):
     week = rows[("rest", "WEEK")]
     assert week["change_1d"] is not None and week["change_5d"] is not None
     assert week["change_20d"] is not None and week["ma50_state"] is not None
+
+
+def break_row(closes, *, kind="equity", opens=None, sessions=None):
+    """Row for one member whose daily closes (and opens, default = close) end at AS_OF."""
+    sessions = sessions or UP_TO_AS_OF[-len(closes) :]
+    records = []
+    for session, close, opened in zip(sessions, closes, opens or closes, strict=True):
+        record = bar("BRK", session, close).model_dump()
+        record.update(open=opened, high=max(opened, close) + 1, low=min(opened, close) - 0.5)
+        records.append(record)
+    futu = FutuWatchlistConfig.model_validate(
+        {
+            "version": "t",
+            "source_file": "x",
+            "source_sha256": "0" * 64,
+            "exported_on": "2026-12-22",
+            "groups": [{"key": "g", "name": "g", "members": [member("BRK", "BRK", kind)]}],
+        }
+    )
+    return build_watchlist_rows(pd.DataFrame(records), futu, frozenset(), as_of=AS_OF)[0]
+
+
+SPLIT = [400.0] * 290 + [100.0] * 10  # 4:1 split basis seam, no split record
+
+
+@pytest.mark.parametrize("closes", [SPLIT, [100.0] * 290 + [400.0] * 10])
+def test_split_basis_break_is_flagged_and_counted(tmp_path, closes):
+    sessions = UP_TO_AS_OF[-len(closes) :]
+    step = next(i for i in range(1, len(closes)) if closes[i] != closes[i - 1])
+    extra = [bar("GONE", s, c) for s, c in zip(sessions, closes, strict=True)]
+    report, _, rows = build(tmp_path, extra=extra)
+    row = rows[("rest", "GONE")]
+    assert row["data_status"] == "price_break"
+    assert row["price_break_session"] == sessions[step].isoformat()
+    assert row["close"] == closes[-1] and row["ma200_state"] is not None
+    assert row["dist_high_252_pct"] is not None
+    assert report["counts"]["price_break"] == 1
+    assert rows[("daily", "AAA")]["price_break_session"] is None
+    assert rows[("rest", "NONE")]["price_break_session"] is None
+
+
+def test_two_bad_days_report_the_recovery_session():
+    row = break_row([100.0] * 280 + [30.0] * 2 + [100.0] * 18)
+    assert row["price_break_session"] == UP_TO_AS_OF[-18].isoformat()
+
+
+def test_real_moves_below_the_ratio_are_ok():
+    assert break_row([100.0] * 290 + [150.0] * 10)["data_status"] == "ok"
+    closes = [100.0] * 299 + [50.0]  # opens normally, halves during the day
+    assert break_row(closes, opens=[100.0] * 300)["data_status"] == "ok"
+
+
+@pytest.mark.parametrize("kind", ["leveraged", "index", "yield"])
+def test_volatile_kinds_are_not_checked(kind):
+    assert break_row(SPLIT, kind=kind)["price_break_session"] is None
+
+
+def test_etf_is_checked():
+    assert break_row(SPLIT, kind="etf")["data_status"] == "price_break"
+
+
+def test_stale_wins_over_price_break(tmp_path):
+    sessions = UP_TO_AS_OF[:-5][-300:]
+    row = break_row(SPLIT, sessions=sessions)
+    assert row["data_status"] == "stale"
+    assert row["price_break_session"] == sessions[290].isoformat()
+    report, _, _ = build(
+        tmp_path, extra=[bar("GONE", s, c) for s, c in zip(sessions, SPLIT, strict=True)]
+    )
+    assert report["counts"]["price_break"] == 1
+
+
+def test_price_break_outranks_insufficient_history():
+    assert break_row([400.0] * 90 + [100.0] * 10)["data_status"] == "price_break"
+
+
+@pytest.mark.parametrize(("after", "hit"), [(252, False), (251, True)])
+def test_break_window_is_the_last_252_rows(after, hit):
+    """`after` = rows from the first post-break bar through the last one."""
+    row = break_row([400.0] * (300 - after) + [100.0] * after)
+    assert (row["price_break_session"] is not None) is hit
+
+
+def test_revision_counts_only_once_available(tmp_path):
+    sessions = UP_TO_AS_OF[-300:]
+    next_session = SESSIONS[len(UP_TO_AS_OF)]
+    extra = [bar("GONE", s, c) for s, c in zip(sessions, SPLIT, strict=True)]
+    extra += [
+        bar("GONE", s, 100.0, available=CLOCK.available_at_utc(next_session))
+        for s in sessions[:290]
+    ]
+    before = build(tmp_path / "before", extra=extra)[2][("rest", "GONE")]
+    assert before["data_status"] == "price_break"
+    after = build(tmp_path / "after", extra=extra, as_of=next_session)[2][("rest", "GONE")]
+    assert after["price_break_session"] is None
+
+
+def test_threshold_sits_between_a_two_for_one_split_and_real_gaps():
+    split = break_row([199.0] * 290 + [100.0] * 10)
+    assert split["data_status"] == "price_break"
+    real = break_row([170.0] * 290 + [100.0] * 10)
+    assert real["data_status"] == "ok"
