@@ -218,7 +218,9 @@ def load_digest_states(*, repository, database_path, config, scope, session):
         HierarchyProxy(symbol=s, layer="stock", role="digest_only", proxy_for=s, tradable=False)
         for s in symbols
     )
-    states = compute_symbol_states(prices=prices, proxies=proxies, as_of=session)
+    states = compute_symbol_states(
+        prices=prices, proxies=proxies, as_of=session, self_benchmark_symbol="SPY"
+    )
     for symbol, state in states.items():
         rows = prices.loc[prices["symbol"] == symbol].sort_values("session_date_ny")
         latest = rows.tail(1)

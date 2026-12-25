@@ -1,5 +1,5 @@
 version: "2026-12-23"
-score_version: "technical-repair-v1"
+score_version: "technical-repair-v2"
 telegram_page_units: 3800
 universe_paths:
   - configs/universe/ai_watchlist.yaml
