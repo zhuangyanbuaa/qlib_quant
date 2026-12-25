@@ -305,7 +305,10 @@ The dashboard reads `daily_index.json`, daily reports, and
 `data/db/operations.sqlite`. It is local and human-in-the-loop only. The main
 tabs are:
 
-- `Today`: daily index summary and next steps.
+- `今日结论` (first tab): whether the data can be trusted, which positions need
+  attention, and existing reminders. Read-only; it creates no signal and shows
+  unknown as unknown.
+- `Candidates overview`: daily index summary and next steps.
 - `Candidates`: premarket and calibration candidates.
 - `Research`: manual research list and buckets.
 - `News`: local point-in-time news articles and SEC/company events for report

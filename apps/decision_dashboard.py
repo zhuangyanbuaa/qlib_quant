@@ -5,6 +5,8 @@ Run from the project root:
     streamlit run apps/decision_dashboard.py
 """
 
+# ruff: noqa: RUF001
+
 from __future__ import annotations
 
 import json
@@ -21,12 +23,11 @@ SRC_ROOT = PROJECT_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from quant_system.decision.journal import reconstruct_open_positions  # noqa: E402
+from quant_system.decision.daily_summary import load_daily_summary, read_journal  # noqa: E402
 from quant_system.domain.clocks import NyseSessionClock  # noqa: E402
 from quant_system.settings import get_settings  # noqa: E402
 from quant_system.storage.duckdb import DuckDBAnalytics  # noqa: E402
 from quant_system.storage.parquet import ParquetRepository  # noqa: E402
-from quant_system.storage.sqlite import OperationsRegistry  # noqa: E402
 
 
 def main() -> None:
@@ -60,6 +61,7 @@ def main() -> None:
     watchlist = _latest_json(date_root, "watchlist.json")
 
     (
+        tab_summary,
         tab_today,
         tab_candidates,
         tab_research,
@@ -73,7 +75,8 @@ def main() -> None:
         tab_watchlist,
     ) = st.tabs(
         [
-            "Today",
+            "今日结论",
+            "Candidates overview",
             "Candidates",
             "Research",
             "News",
@@ -86,6 +89,11 @@ def main() -> None:
             "自选",
         ]
     )
+    with tab_summary:
+        try:
+            _render_daily_summary(data_root, selected_date)
+        except Exception as error:  # the other tabs must still render
+            st.error(f"今日结论生成失败，状态未知：{type(error).__name__}")
     with tab_today:
         _render_today(index_report, premarket, positions, leverage)
     with tab_candidates:
@@ -263,9 +271,15 @@ def _available_report_dates(daily_root: Path) -> list[str]:
 
 def _latest_json(date_root: Path, filename: str) -> dict[str, Any] | None:
     paths = sorted(date_root.glob(f"*/{filename}"), key=lambda p: p.stat().st_mtime)
-    if not paths:
-        return None
-    return json.loads(paths[-1].read_text(encoding="utf-8"))
+    for path in reversed(paths):
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            report = None
+        if isinstance(report, dict):
+            return report
+        st.warning(f"跳过无法读取的报告文件：{path.relative_to(date_root.parent)}")
+    return None
 
 
 def _inject_style() -> None:
@@ -295,13 +309,98 @@ def _inject_style() -> None:
     )
 
 
+def _render_daily_summary(data_root: Path, selected_date: str) -> None:
+    summary = load_daily_summary(data_root, selected_date, datetime.now(UTC))
+    show = {"red": st.error, "yellow": st.warning, "green": st.success}[summary["level"]]
+    if summary["level"] == "yellow":
+        for message in summary["messages"]:
+            show(message)
+    else:
+        show("  \n".join(summary["messages"]))
+    st.caption(summary["note"])
+    if summary["skipped"]:
+        st.caption("跳过无法读取的文件：" + "、".join(summary["skipped"]))
+
+    positions = summary["positions"]
+    st.subheader("持仓")
+    if check := positions["check"]:
+        st.caption(f"持仓检查：{check['generated_at_utc']} · run_id {check['run_id']}")
+    if positions["message"]:
+        st.info(positions["message"])
+    if positions["rows"]:
+        st.dataframe(pd.DataFrame(positions["rows"]), hide_index=True, width="stretch")
+    if risk := summary["risk"]:
+        _render_summary_risk(risk)
+
+    if reminders := summary["reminders"]:
+        st.subheader("现有提醒（不是买入许可）")
+        st.write(
+            f"- 规则通过的候选：{reminders['candidate_count']} 个，"
+            f"可执行 {reminders['execution_eligible_candidate_count']} 个（Candidates）\n"
+            f"- 研究名单：{reminders['research_candidate_count']} 个（Research）\n"
+            f"- 2x 关注：{reminders['leverage_attention_count']} 个（2x Overlay）"
+        )
+        panic = reminders["panic"]
+        if panic["status"] == "COMPLETED":
+            st.write(
+                f"恐慌再入场：今日触发 {panic['triggered']} 个，在跟踪的回合 "
+                f"{panic['active_total']} 个（模拟状态，不是真实持仓；Reports）"
+            )
+            if panic["blocked_note"]:
+                st.write(f"恐慌再入场：{panic['blocked_note']}")
+        else:
+            st.write(f"恐慌再入场：{panic['status']}")
+
+    st.subheader("数据状态")
+    data = summary["data_status"]
+    if data is None:
+        st.write("未知")
+        return
+    st.write(
+        f"- 状态：{data['status']}\n"
+        f"- 信号日：{data['signal_session']}\n"
+        f"- 价格截止：{data['price_cutoff_utc']}\n"
+        f"- 最早可下单日：{data['earliest_order_session']}\n"
+        f"- 生成时间：{data['generated_at_utc']}\n"
+        f"- run_id：{data['run_id']}\n"
+        f"- 市场状态：{data['market_regime']}（沿用现有 regime）"
+    )
+    for reason in data["degraded_reasons"]:
+        st.write(f"DEGRADED 原因：{reason}")
+
+
+def _render_summary_risk(risk: dict[str, Any]) -> None:
+    st.markdown("**风险底稿**")
+    if risk["command"]:
+        st.caption(f"生成底稿：`{risk['command']}`")
+    if risk["status"] is None:
+        st.write("没有风险底稿，风险未知。")
+        return
+    st.write(f"日期：{risk['session']} · 状态：{risk['status']}")
+    if risk["stale"]:
+        st.warning("旧底稿，仅供参考")
+    if risk["status"] == "BLOCKED":
+        st.write("阻断原因：" + ("、".join(map(str, risk["blocked_reasons"])) or "未知"))
+        return
+    if risk["violations"]:
+        st.write("违规项")
+        st.dataframe(pd.DataFrame(risk["violations"]), hide_index=True, width="stretch")
+    for note in risk["notes"]:
+        st.write(note)
+    if rows := risk["stress_tests"]:
+        st.write("压力测试")
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    else:
+        st.write("压力测试：未知" if rows is None else "无压力测试结果")
+
+
 def _render_today(
     index_report: dict[str, Any] | None,
     premarket: dict[str, Any] | None,
     positions: dict[str, Any] | None,
     leverage: dict[str, Any] | None,
 ) -> None:
-    st.header("Today")
+    st.header("Candidates overview")
     if index_report is not None:
         _render_daily_index_summary(index_report)
     if premarket is None:
@@ -783,10 +882,11 @@ def _prepare_watchlist_frame(report: dict[str, Any], group_key: str) -> pd.DataF
 
 
 def _render_live_journal(data_root: Path) -> None:
-    database_path = data_root / "db" / "operations.sqlite"
-    with OperationsRegistry(database_path) as store:
-        open_positions = reconstruct_open_positions(store.manual_fills())
-    rows = pd.DataFrame(position.to_dict() for position in open_positions)
+    journal = read_journal(data_root / "db" / "operations.sqlite")
+    if journal is None:
+        st.warning("交易日志不可读")
+        return
+    rows = pd.DataFrame(position.to_dict() for position in journal["positions"])
     if rows.empty:
         st.info("No open manual positions in the SQLite journal.")
     else:

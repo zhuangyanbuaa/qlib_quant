@@ -135,7 +135,8 @@ streamlit run apps/decision_dashboard.py
 
 What it shows:
 
-- `Today`: `daily_index` summary and next manual steps;
+- `今日结论` (first tab): data blocks, positions needing attention, and existing reminders (read-only, no new signals);
+- `Candidates overview`: `daily_index` summary and next manual steps;
 - `Candidates`: premarket and calibration candidates;
 - `Research`: wider manual research list;
 - `News`: local point-in-time news already stored in Parquet;

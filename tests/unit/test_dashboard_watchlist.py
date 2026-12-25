@@ -111,7 +111,7 @@ def run_app(tmp_path, monkeypatch, with_report, **metadata):
 
 def test_watchlist_tab_renders(tmp_path, monkeypatch):
     app = run_app(tmp_path, monkeypatch, with_report=True)
-    assert [t.label for t in app.tabs][-1] == "自选" and len(app.tabs) == 11
+    assert [t.label for t in app.tabs][-1] == "自选" and len(app.tabs) == 12
     assert not app.exception
     assert any("Run ID: r1" in c.value for c in app.caption)
     table = next(df for df in app.dataframe if df.value.shape[0] == 4)
