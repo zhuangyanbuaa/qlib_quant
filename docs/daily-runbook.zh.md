@@ -523,7 +523,8 @@ streamlit run apps/decision_dashboard.py
 
 dashboard 会展示：
 
-- `Today`：当天 `daily_index` 摘要和下一步；
+- `今日结论`（第一个标签）：数据能否信任、持仓有无要处理的、现有提醒（只读，不产生新信号）；
+- `Candidates overview`：当天 `daily_index` 摘要和下一步；
 - `Candidates`：盘前候选和 calibration candidates；
 - `Research`：更宽的人工研究列表；
 - `News`：本地 Parquet 里已经存在的 point-in-time 新闻和 SEC/company events；
