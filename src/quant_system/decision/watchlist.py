@@ -27,6 +27,9 @@ STALE_AFTER_SESSIONS = 1
 NON_US_HOLIDAY_SESSIONS = 5  # extra lag: a non-US market can be closed for a week
 HISTORY_DAYS = 460  # about 315 sessions: 252 plus room for the quality mask and holidays
 GAP_WINDOWS = (*(n + 1 for n in CHANGE_SESSIONS), 50, 200, 252)  # rows each value spans
+# shortcut: a ratio below this (e.g. 3:2 split) is missed and a real overnight move above it is
+# a false positive for up to 252 rows; corporate-action data would be the upgrade.
+PRICE_BREAK_RATIO = 1.8
 _NON_US_SUFFIXES = (".HK", ".SZ", ".SS", ".T")
 _NON_US_INDEXES = {"^N225", "^KS11", "^HSI"}
 
@@ -67,6 +70,7 @@ def run_watchlist_workflow(
         )
     rows = build_watchlist_rows(prices, futu_config, leaders.symbols, as_of=as_of, clock=clock)
     counts = {"member_rows": len(rows)}
+    counts["price_break"] = sum(row["price_break_session"] is not None for row in rows)
     for status in ("ok", "stale", "insufficient_history", "no_mapping", "no_data"):
         counts[status] = sum(row["data_status"] == status for row in rows)
     report: dict[str, Any] = {
@@ -140,7 +144,13 @@ def _symbol_states(
         # Masked bars can leave a window spanning months, so its mean / max would be wrong.
         approximate = is_approximate(str(symbol))
         gapped = {n for n in GAP_WINDOWS if _window_gap(group, n, approximate, clock)}
+        recent = group.tail(252)  # the rows the averages and the 52-week high use
+        step = recent["open"].astype(float) / recent["close"].astype(float).shift(1)
+        breaks = recent.loc[(step >= PRICE_BREAK_RATIO) | (1 / step >= PRICE_BREAK_RATIO)]
         states[str(symbol).upper()] = {
+            "price_break": (
+                None if breaks.empty else breaks["session_date_ny"].iloc[-1].date().isoformat()
+            ),
             "last_session": last_session,
             "lag": lag,
             "closes": group["close"].astype(float).to_list(),
@@ -184,6 +194,7 @@ def _row(
         "dist_high_252_pct": None,
         "spark": [],
         "lag_sessions": None,
+        "price_break_session": None,
         "data_status": "no_mapping" if member.yahoo_symbol is None else "no_data",
     }
     if state is None:
@@ -207,9 +218,13 @@ def _row(
     high = state["high_close_252"]
     if high and not is_yield:  # a percent distance means nothing for a yield level
         row["dist_high_252_pct"] = round((close / high - 1) * 100, 4)
+    if member.kind in {"equity", "etf"}:  # other kinds can really gap this much
+        row["price_break_session"] = state["price_break"]
     stale_after = STALE_AFTER_SESSIONS + (NON_US_HOLIDAY_SESSIONS if row["approximate"] else 0)
     if state["lag"] > stale_after:
         row["data_status"] = "stale"
+    elif row["price_break_session"]:
+        row["data_status"] = "price_break"
     elif any(state[key] is None for key in ("ma50", "ma200", "high_close_252")):
         row["data_status"] = "insufficient_history"
     else:

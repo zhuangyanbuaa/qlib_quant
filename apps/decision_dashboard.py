@@ -879,6 +879,7 @@ _STATE_LABELS = {"above": "站上", "below": "跌破"}
 _STATUS_LABELS = {
     "ok": "正常",
     "stale": "过期",
+    "price_break": "价格断层",
     "insufficient_history": "历史不足",
     "no_mapping": "仅富途",
     "no_data": "无数据",
@@ -929,6 +930,17 @@ def _render_watchlist(
     col1.metric("过期", counts.get("stale", 0))
     col2.metric("无数据", counts.get("no_data", 0))
     col3.metric("历史不足", counts.get("insufficient_history", 0))
+    breaks = {  # every group, once per code; older reports lack the field
+        row["futu_code"]: row["price_break_session"]
+        for row in report.get("rows", [])
+        if row.get("price_break_session")
+    }
+    if breaks:
+        listed = "、".join(f"{code} ({session})" for code, session in breaks.items())
+        st.warning(
+            f"价格断层: {listed}。涨跌幅、均线和距高点可能有误, 请重新下载历史价格; "
+            "已重新下载的, 修订只进入下载之后的交易日报告。"
+        )
     groups = report.get("groups", [])
     keys = [g["key"] for g in groups]
     names = {g["key"]: g["name"] for g in groups}
