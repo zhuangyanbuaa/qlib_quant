@@ -4,6 +4,29 @@ A reproducible daily research and decision-support system for a rules-first
 Buy-the-Dip strategy. The project is being rebuilt as a modular Python
 application; it does not place brokerage orders.
 
+## Structure
+
+```mermaid
+flowchart TD
+    sources["External sources<br/>prices, macro, options, sentiment"] --> ingestion["ingestion, quality<br/>fetch and check data"]
+    ingestion --> parquet[("Parquet<br/>raw data, append-only")]
+    parquet --> duckdb[("DuckDB<br/>query layer, rebuildable")]
+    duckdb --> rules["features, strategy<br/>one shared set of indicators and rules"]
+    rules --> research["backtest, models<br/>research and rule checks"]
+    rules --> daily["decision, board, events<br/>daily report, positions, watchlist"]
+    sqlite[("SQLite<br/>trade journal, run state")] --> daily
+    research --> reports["data/reports<br/>JSON and Markdown"]
+    daily --> reports
+    reports --> dashboard["apps<br/>Streamlit dashboard"]
+    reports --> telegram["Telegram<br/>daily digest"]
+```
+
+Main data flow only, not every import. Packages are under `src/quant_system/`.
+Used across the layers: `cli.py` (all commands), `operations` (scheduling and
+delivery), `domain` (exchange calendar, shared models), `universe` (symbol lists)
+and `configs/`. Current status and next steps are in
+[`docs/ROADMAP.md`](docs/ROADMAP.md).
+
 ## Requirements
 
 - Python 3.11 or newer
