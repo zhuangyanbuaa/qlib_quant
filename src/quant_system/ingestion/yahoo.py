@@ -19,6 +19,8 @@ from quant_system.ingestion.base import (
 
 DownloadFunction = Callable[..., pd.DataFrame]
 _REQUIRED_PRICE_COLUMNS = ("Open", "High", "Low", "Close", "Volume")
+# auto_adjust multiplies each price separately, so high/low can miss open/close by ~1e-16.
+_ROUNDING_TOLERANCE = 1e-12
 
 
 class YahooFinancePriceAdapter:
@@ -37,7 +39,7 @@ class YahooFinancePriceAdapter:
 
     @property
     def version(self) -> str:
-        return f"yfinance-{version('yfinance')}/adapter-5"
+        return f"yfinance-{version('yfinance')}/adapter-6"
 
     def fetch_daily(
         self,
@@ -178,6 +180,12 @@ class YahooFinancePriceAdapter:
                     isfinite(value) for value in (open_price, high, low, close, volume_value)
                 ):
                     raise ValueError
+                if min(open_price, high, low, close) > 0:
+                    top, bottom = max(open_price, close), min(open_price, close)
+                    if 0 < top - high <= _ROUNDING_TOLERANCE * top:
+                        high = top
+                    if 0 < low - bottom <= _ROUNDING_TOLERANCE * bottom:
+                        low = bottom
                 if (
                     min(open_price, high, low, close) <= 0
                     or volume_value < 0

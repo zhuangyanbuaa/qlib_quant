@@ -116,6 +116,23 @@ python scripts/backfill_universe_prices.py --max-chunks 0
 python scripts/backfill_universe_prices.py --execute --max-chunks 1
 ```
 
+Freeze a research snapshot (`--end` defaults to the latest completed session), then check it
+against the raw layer (writes `data/reports/data_gate/<run_id>/`). `data-gate` needs the 12
+sector ETFs, SPY, `^VIX`, `^VIX3M`, HYG and IEF in the snapshot, and raw history for them
+covering the dev period; SOXL and SOXS are needed to pass the split check.
+
+The backfill below covers only the symbols whose raw history starts in 2021 on the current data
+device. On an empty data directory, add the other symbols to it; do not backfill symbols that
+already have 2009+ history, a refetch on a later adjustment basis leaves seams.
+
+```bash
+uv run quant data update-prices --backfill-start 2009-01-01 \
+  --symbols 'HYG,IEF,SOXL,SOXS,^VIX3M'
+uv run quant data price-snapshot --start 2009-01-01 \
+  --symbols 'SOXX,XLK,VOX,XLY,XLP,XLV,XLF,XLI,XLE,XLU,XLB,VNQ,SPY,QQQ,^VIX,^VIX3M,HYG,IEF,SOXL,SOXS'
+uv run quant backtest data-gate --snapshot-run-id <run_id>
+```
+
 Each run writes
 `data/reports/quality/price-update-<run_id>.json` with requested, updated,
 unchanged, empty, stale, and failed symbols; missing-session counts; provider

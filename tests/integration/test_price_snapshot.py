@@ -314,3 +314,35 @@ def test_unknown_gap_policy_is_rejected(tmp_path) -> None:
     kwargs = live_case(tmp_path, SESSIONS[1])
     with pytest.raises(ValueError, match="unknown critical_gap_policy"):
         load_feature_history(**kwargs, critical_gap_policy="skip_all")
+
+
+def test_end_drops_later_bars_and_applies_tail_rule_to_it(tmp_path) -> None:
+    # AAA stops at SESSIONS[1]: stale by default, complete for end=SESSIONS[1].
+    bars = tuple(
+        provider_bar(s, d, 101.0) for s in ALL for d in SESSIONS if (s, d) != ("AAA", SESSIONS[2])
+    )
+    _r, svc = make(tmp_path, bars=bars)
+    with pytest.raises(SnapshotBlocked, match="stale:AAA"):
+        create_price_snapshot(svc, ALL, start=START, now_utc=NOW, run_id=RUN)
+    _d, manifest = create_price_snapshot(
+        svc, ALL, start=START, end=SESSIONS[1], now_utc=NOW, run_id=RUN
+    )
+    assert manifest["end"] == "2026-06-29" and manifest["fetched_at"] == NOW.isoformat()
+    frame = read(tmp_path)
+    assert pd.to_datetime(frame["session_date_ny"]).dt.date.max() == SESSIONS[1]
+    assert len(frame) == 8 and svc.provider.calls[-1][2] == SESSIONS[2]
+
+
+@pytest.mark.parametrize(
+    "end,match",
+    [
+        (date(2026, 7, 1), "latest completed"),
+        (date(2026, 6, 28), "not an NYSE session"),
+        (date(2026, 5, 29), "start is later"),
+    ],
+)
+def test_invalid_end_rejected_before_any_fetch(tmp_path, end, match) -> None:
+    _r, svc = make(tmp_path)
+    with pytest.raises(ValueError, match=match):
+        create_price_snapshot(svc, ALL, start=START, end=end, now_utc=NOW, run_id=RUN)
+    assert not svc.provider.calls

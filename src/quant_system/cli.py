@@ -14,6 +14,7 @@ from typer.core import TyperGroup
 
 from quant_system import __version__
 from quant_system.backtest.daily_scan import run_daily_scan_research
+from quant_system.backtest.data_gate import run_data_gate, write_data_gate
 from quant_system.backtest.exit_study import (
     DEV_DATA_END,
     DEV_ENTRY_START,
@@ -22,6 +23,7 @@ from quant_system.backtest.exit_study import (
     study_populations,
     write_report,
 )
+from quant_system.backtest.gate_check import run_gate_check, write_gate_check
 from quant_system.backtest.levels_validation import prepare_features, run_levels_validation
 from quant_system.backtest.panic_report import run_panic_report
 from quant_system.backtest.routed_report import run_routed_report
@@ -687,6 +689,12 @@ def update_prices(
 def price_snapshot(
     symbols: Annotated[str, typer.Option("--symbols", help="Comma-separated symbols.")],
     start: Annotated[datetime, typer.Option("--start", formats=["%Y-%m-%d"])],
+    end: Annotated[
+        datetime | None,
+        typer.Option(
+            "--end", formats=["%Y-%m-%d"], help="Default: latest completed NYSE session."
+        ),
+    ] = None,
     config_path: Annotated[
         Path, typer.Option("--config", exists=True, dir_okay=False)
     ] = PROJECT_ROOT / "configs" / "sources" / "prices.yaml",
@@ -717,7 +725,10 @@ def price_snapshot(
             )
             try:
                 directory, manifest = create_price_snapshot(
-                    service, tuple(symbols.split(",")), start=start.date()
+                    service,
+                    tuple(symbols.split(",")),
+                    start=start.date(),
+                    end=end.date() if end else None,
                 )
             except SnapshotBlocked as blocked:
                 typer.echo(json.dumps({"status": "BLOCKED", "blocked_reasons": blocked.reasons}))
@@ -2030,6 +2041,62 @@ def backtest_exit_study(
             indent=2,
         )
     )
+
+
+@backtest_app.command("data-gate")
+def backtest_data_gate(
+    snapshot_run_id: Annotated[str, typer.Option("--snapshot-run-id", help="Price snapshot id.")],
+) -> None:
+    """R0 data checks and raw-vs-snapshot seam check; no strategy returns."""
+    data_dir = get_settings().resolved_data_dir
+    try:
+        report = run_data_gate(
+            ParquetRepository(data_dir),
+            data_dir / "db" / "data_gate.duckdb",
+            snapshot_run_id,
+            load_rotation_config(),
+        )
+    except (ValueError, FileNotFoundError) as error:
+        typer.echo(json.dumps({"status": "BLOCKED", "blocked_reasons": [str(error)]}))
+        raise typer.Exit(2) from None
+    out_dir = data_dir / "reports" / "data_gate" / snapshot_run_id
+    write_data_gate(report, out_dir)
+    typer.echo(
+        json.dumps(
+            {
+                "g2_kept": report["g2"]["kept"],
+                "live_input_path": report["seam"]["live_input_path"],
+                "differing_sessions": report["seam"]["differing_sessions"],
+                "split_check_passed": all(c["passed"] for c in report["split_check"].values()),
+                "report": str(out_dir),
+            },
+            indent=2,
+        )
+    )
+
+
+@backtest_app.command("gate-check")
+def backtest_gate_check(
+    snapshot_run_id: Annotated[str, typer.Option("--snapshot-run-id", help="Price snapshot id.")],
+) -> None:
+    """Market-gate check on the dev period; prints only where the report was written."""
+    data_dir = get_settings().resolved_data_dir
+    out_dir = data_dir / "reports" / "gate_check" / snapshot_run_id
+    try:
+        if (out_dir / "report.json").exists():
+            raise ValueError(f"report already exists, rename it as a backup first: {out_dir}")
+        rotation = load_rotation_config()
+        report = run_gate_check(
+            ParquetRepository(data_dir),
+            snapshot_run_id,
+            rotation,
+            StudyParams.from_config(rotation),
+        )
+    except (ValueError, FileNotFoundError) as error:
+        typer.echo(json.dumps({"status": "BLOCKED", "blocked_reasons": [str(error)]}))
+        raise typer.Exit(2) from None
+    write_gate_check(report, out_dir)
+    typer.echo(str(out_dir))
 
 
 @backtest_app.command("signals")
