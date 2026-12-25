@@ -45,6 +45,23 @@ stdout 三行：`status: ...`、`portfolio_risk.json` 路径、`portfolio_risk.m
 
 覆盖：持仓 underlying（`positions[].underlying`）、行业 ETF、宏观（Fed、CPI/PPI、主要指数、VIX）。限近 48 小时，每条附来源链接。
 
+### CNN 恐惧与贪婪指数
+
+CNN 不允许程序读取（接口返回 HTTP 418），所以只从公开网页的转载查，例如搜索 `CNN Fear and Greed Index <session>`。不得抓 CNN 的数据接口，不得伪装浏览器绕过拦截，不得用 `quant data import-cnn` 录入转载数字。
+
+全部满足才写数值：
+
+- 至少两个互相独立的来源，都写明是 **CNN** 的指数，且数值日期等于步骤 2 的 `session`。互相转载的只算一个。
+- 两个数值相差不超过 2。
+- 不采用同名但自己计算的指数（如 feargreedindex.net）、加密货币恐惧贪婪指数，以及没写日期或没写明 CNN 的数字。
+
+任何一条不满足就写“未知”，不得猜、不得取平均、不得沿用前一天。写在 `s3.md` 第一条，二选一：
+
+- `- CNN 恐惧与贪婪指数（<session>）：<数值>（<来源 1 名称和链接>；<来源 2 名称和链接>），查询时间 <UTC 时间>。转载数字，未经 CNN 核实，仅供参考，不参与任何规则。`
+- `- CNN 恐惧与贪婪指数（<session>）：未知。原因：<例如只找到一个写明 CNN 的来源>；查到的数字和链接：<逐个列出，没有就写无>。`
+
+来源数字互相冲突时，同时写进 `s5.md`。
+
 ## 步骤 4：写简报并追加预测
 
 用 Write 工具把你负责的部分写进固定目录 `data/reports/briefs/.tmp/<session>/`：
