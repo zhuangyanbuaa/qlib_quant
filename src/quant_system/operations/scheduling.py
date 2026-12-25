@@ -199,6 +199,11 @@ class ScheduleState:
                 (key, destination, now.isoformat(), text, key),
             )
 
+    def has_bundle(self, key):
+        """Queued text is immutable, so a re-render (e.g. after an upgrade) must be skipped."""
+        query = "SELECT 1 FROM telegram_outbox WHERE bundle_key=?"
+        return self.db.execute(query, (key,)).fetchone() is not None
+
     def enqueue_pages(self, key, destination, pages, now, *, expires_at=None):
         if not pages:
             raise ValueError("notification bundle must contain pages")
@@ -429,8 +434,8 @@ def tick_daily(settings, config, *, now_utc=None, pipeline=run_daily_pipeline, c
                         state.finish(key, job_status, output)
                         job = state.job(key, window["session"], now)
                     output = json.loads(job["result_json"])
-                    if output:
-                        delivery_key = f"{key}|{destination}|{job['attempts']}"
+                    delivery_key = f"{key}|{destination}|{job['attempts']}"
+                    if output and not state.has_bundle(delivery_key):
                         pages = notification_pages(
                             output,
                             window["session"],

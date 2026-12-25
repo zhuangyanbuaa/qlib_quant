@@ -199,7 +199,7 @@ def test_panic_lines_three_renderings():
                     "episodes": [{"alert_date": "2026-11-02", "state": "holding", "batches": "1",
                                   "trigger": "hold", "decision": "pending", "exit_signal": ""}]}],
     }))  # fmt: skip
-    assert "信号 SOXX" in active and "SOXX=ARMED" in active and "历史关键价缺口" in active
+    assert "信号 SOXX" in active and "SOXX=待触发" in active and "历史关键价缺口" in active
     assert _panic_lines({}) == []
 
 

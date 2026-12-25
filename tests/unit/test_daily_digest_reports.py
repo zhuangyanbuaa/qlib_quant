@@ -1,3 +1,4 @@
+# ruff: noqa: RUF001
 import json
 from copy import deepcopy
 from datetime import date
@@ -103,7 +104,7 @@ def test_markdown_contains_full_prompt_and_escapes_untrusted_cells(tmp_path):
     value.metadata["model_status"] = "<script>|unsafe"
     text = render_digest_markdown(value, base_dir=tmp_path)
     assert "Test prompt" in text and "```json" in text
-    assert "暂无符合条件的入场候选" in text
+    assert "能不能买：不能判断：没有完成评估的股票" in text
     assert "&lt;script&gt;&#124;&#96;unsafe&#96;" in text
 
 

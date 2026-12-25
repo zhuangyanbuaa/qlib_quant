@@ -62,17 +62,14 @@ def test_scheduled_manual_pipeline_and_notification_smoke(tmp_path):
     assert len(prices.calls) == len(calls) == 1 and not news.calls
     # One call for the context proxies, one for the separate watchlist stage.
     assert len(kwargs["context_price_service"].calls) == 2
-    assert "DEGRADED" in calls[0] and "CNN" in calls[0] and "VIX" in calls[0]
+    assert "能不能买：" in calls[0] and "持仓：交易日志里没有持仓" in calls[0]
     assert "本机" not in calls[0] and "prompt" not in calls[0]
     assert "CNN 恐惧与贪婪：42.5/100" in calls[0] and "VIX：18.3" in calls[0]
     digest = reports[0]["digest"]
     markdown = (settings.resolved_data_dir / "reports/daily/latest.md").read_text()
     assert f"系统技术分：{digest['market']['technical_score']['value']:g}/100" in calls[0]
-    for sector in digest["sectors"]:
-        if sector["proxy_kind"] == "ETF":
-            assert sector["name"] in calls[0] and sector["name"] in markdown
-        else:
-            assert sector["symbol"] in markdown
-    assert "网络与光通信" in calls[0]
+    assert "最强：" in calls[0] and "最强：" in markdown
+    assert set(digest["market"]["regime_inputs"]) >= {"close", "ma200", "ma50_slope20"}
+    assert digest["positions"]["rows"] == []
     for stock in digest["pending_candidates"]:
         assert stock["symbol"] in calls[0] and stock["symbol"] in markdown

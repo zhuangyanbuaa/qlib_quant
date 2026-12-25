@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from quant_system.decision.digest import DailyDigest
 from quant_system.decision.digest_reports import render_digest_summary
+from quant_system.decision.labels import panic_label
 
 
 def utf16_units(text):
@@ -46,11 +47,12 @@ def render_digest_notifications(digest, *, label="美股日报", max_units=3800)
     stamp = meta.get("evaluated_at_utc", meta.get("generated_at_utc"))
     if stamp:
         observed = datetime.fromisoformat(stamp).astimezone(ZoneInfo("America/New_York"))
-        summary.insert(1, f"评估：{observed:%m-%d %H:%M} 纽约｜状态：{value.status}")
+        summary.insert(1, f"评估：{observed:%m-%d %H:%M} 纽约")
     panic = value.data_health.get("panic_reentry")
     if panic:
         reasons = "；".join(panic.get("reasons", []))[:200]
-        summary.append(f"恐慌小节（模拟）：{panic['status']}" + (f"｜{reasons}" if reasons else ""))
+        status = panic_label(panic["status"])
+        summary.append(f"恐慌小节（模拟）：{status}" + (f"｜{reasons}" if reasons else ""))
     gate = value.data_health.get("latest_gate", {})
     if gate:
         summary += ["", "本次检查明细（入场资格仍以筛选状态为准）"]
@@ -75,6 +77,7 @@ def notification_pages(result, session, *, attempt=1, label="美股日报", max_
     lines = [
         f"状态：{result.get('status', 'FAILED')}",
         "数据异常，暂停入场建议；本次没有可用的推荐报告。",
+        "持仓：未检查",
         f"第 {attempt} 次运行；" + str(result.get("error_type", "digest_unavailable")),
     ]
     lines += [str(reason) for reason in result.get("blocked_reasons", [])]

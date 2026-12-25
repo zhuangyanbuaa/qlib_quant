@@ -82,8 +82,8 @@ def test_apptest_sentiment_tab_without_daily(tmp_path, monkeypatch) -> None:
     finally:
         get_settings.cache_clear()
     assert not app.exception
-    assert [t.label for t in app.tabs] == ["Sentiment"]
-    assert next(i.value for i in app.info).startswith("No daily reports found")
+    assert [t.label for t in app.tabs] == ["市场情绪"]
+    assert next(i.value for i in app.info).startswith("还没有日报")
     assert app.selectbox(key="sentiment_session").value == "2026-12-18"
 
 
@@ -136,6 +136,6 @@ def test_apptest_options_tab_with_only_options_report(tmp_path, monkeypatch) -> 
     finally:
         get_settings.cache_clear()
     assert not app.exception
-    assert [t.label for t in app.tabs] == ["Options"]
+    assert [t.label for t in app.tabs] == ["期权"]
     assert app.selectbox(key="options_session").value == "2026-12-18"
     assert len(app.dataframe) == 1

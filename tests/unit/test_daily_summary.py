@@ -434,7 +434,7 @@ def test_app_renders_each_level(tmp_path, monkeypatch, level, element):
     journal(tmp_path)
     app = run_app(tmp_path, monkeypatch)
     assert not app.exception
-    assert app.tabs[0].label == "今日结论" and app.tabs[1].label == "Candidates overview"
+    assert app.tabs[0].label == "今日结论" and app.tabs[1].label == "候选概览"
     assert len(getattr(app.tabs[0], element)) >= 1
 
 
@@ -639,7 +639,7 @@ def test_app_keeps_other_tabs_when_summary_fails(tmp_path, monkeypatch):
     app = run_app(tmp_path, monkeypatch)
     assert not app.exception
     assert [e.value for e in app.tabs[0].error] == ["今日结论生成失败，状态未知：RuntimeError"]
-    assert app.tabs[1].header[0].value == "Candidates overview"
+    assert app.tabs[1].header[0].value == "候选概览"
 
 
 def test_app_warns_about_skipped_files_once(tmp_path, monkeypatch):

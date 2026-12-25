@@ -1,3 +1,4 @@
+# ruff: noqa: RUF001
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -48,12 +49,12 @@ def test_unicode_pagination_is_complete_and_headers_share_run_and_session():
 
 
 def test_no_candidates_and_blocked_are_distinct():
-    assert "暂无符合条件" in "\n".join(render_digest_notifications(fixture_digest()))
+    assert "不能判断" in "\n".join(render_digest_notifications(fixture_digest()))
     value = fixture_digest().model_copy(
         update={"status": "BLOCKED", "blocked_reasons": ("bad_price",)}
     )
     text = "\n".join(render_digest_notifications(value))
-    assert "暂停入场建议" in text and "bad_price" in text and "暂无符合条件" not in text
+    assert "暂停入场建议" in text and "bad_price" in text and "没有符合条件" not in text
 
 
 class Sender:
@@ -173,29 +174,34 @@ def test_rate_limit_blocks_other_bundles_until_retry_after(tmp_path):
     state.close()
 
 
-def test_market_and_all_sector_proxies_fit_first_page_with_readable_theme_names():
+def test_market_and_sector_rankings_fit_first_page_with_readable_theme_names():
     from quant_system.decision.digest import DigestSector
     from quant_system.universe.config import load_daily_digest_config
 
     config = load_daily_digest_config()
-    value = fixture_digest(180)
     sectors = [
-        DigestSector(symbol=p.symbol, name=p.name, group=p.group)
+        DigestSector(
+            symbol=p.symbol,
+            name=p.name,
+            group=p.group,
+            technical_score=DigestValue(status="AVAILABLE", value=50, reason=""),
+        )
         for p in config.proxies
         if p.group != "market"
     ]
     sectors.append(
         DigestSector(
-            symbol="theme:ai_chips", name="ai_chips", group="theme", proxy_kind="WATCHLIST"
+            symbol="theme:ai_chips",
+            name="ai_chips",
+            group="theme",
+            proxy_kind="WATCHLIST",
+            technical_score=DigestValue(status="AVAILABLE", value=99, reason=""),
         )
     )
-    value = value.model_copy(update={"sectors": tuple(sectors)})
-    pages = render_digest_notifications(value)
-    for proxy in config.proxies:
-        if proxy.group != "market":
-            assert proxy.symbol in pages[0]
-    assert "AI 芯片" in pages[0] and "ai_chips" not in pages[0]
-    assert "关注池代理" in pages[0]
+    value = fixture_digest(180).model_copy(update={"sectors": tuple(sectors)})
+    first = render_digest_notifications(value)[0]
+    assert "最强：" in first and "最弱：" in first
+    assert "AI 芯片 99" in first and "ai_chips" not in first
 
 
 def test_digest_gate_details_include_symbol_score_and_explicit_status():
@@ -233,3 +239,35 @@ def test_legacy_or_wrong_session_digest_cannot_be_announced_as_current():
         result = {"status": "COMPLETED", "digest": value.model_dump(mode="json")}
         text = "\n".join(notification_pages(result, "2026-11-02"))
         assert "暂停入场建议" in text and "FIX0000" not in text
+
+
+@pytest.mark.parametrize("kind", ["daily", "session"])
+def test_renderer_upgrade_does_not_conflict_with_or_resend_sent_bundle(tmp_path, monkeypatch, kind):
+    from test_scheduled_telegram import Notifier, settings
+
+    from quant_system.operations import scheduling, session_jobs
+
+    config = scheduling.DailySchedule(session_jobs=("premarket",))
+    result = {"status": "DEGRADED", "digest": fixture_digest(1).model_dump(mode="json")}
+    notifier = Notifier()
+    if kind == "daily":
+        module, name, now = scheduling, "notification_pages", datetime(2026, 11, 3, 22, tzinfo=UTC)
+        tick, options = scheduling.tick_daily, {"pipeline": lambda *a, **k: result}
+    else:
+        module, name = session_jobs, "session_notification_pages"
+        now = datetime(2026, 11, 4, 13, 30, tzinfo=UTC)
+        tick, options = session_jobs.tick_session_jobs, {"executor": lambda *a, **k: result}
+    options |= {"now_utc": now, "client": notifier}
+    tick(settings(tmp_path), config, **options)
+    sent = len(notifier.calls)
+    assert sent >= 1
+    monkeypatch.setattr(module, name, lambda *a, **k: ["new renderer"])
+    state = ScheduleState(tmp_path / "db/operations.sqlite")
+    state.enqueue_pages(
+        "later", state.db.execute("SELECT destination_hash FROM telegram_outbox").fetchone()[0],
+        ["later page"], now,
+    )  # fmt: skip
+    state.close()
+    again = tick(settings(tmp_path), config, **options)
+    assert again["status"] != "FAILED"
+    assert notifier.calls[sent:] == ["later page"]

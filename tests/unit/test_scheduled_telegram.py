@@ -151,7 +151,7 @@ def test_scheduler_runs_once_and_notifies_degraded_result_once(tmp_path):
     )
     assert first["status"] == second["status"] == "DONE"
     assert len(calls) == len(notifier.calls) == 1
-    assert calls[0]["manual_news"] and "DEGRADED" in notifier.calls[0]
+    assert calls[0]["manual_news"] and "先别下单" in notifier.calls[0]
     assert "待新闻审核" in notifier.calls[0]
     assert "fixture.md" not in notifier.calls[0]
 

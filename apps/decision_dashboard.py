@@ -10,6 +10,7 @@ Run from the project root:
 from __future__ import annotations
 
 import json
+import re
 import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -24,16 +25,61 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from quant_system.decision.daily_summary import load_daily_summary, read_journal  # noqa: E402
+from quant_system.decision.labels import COLUMNS, TEXT, label  # noqa: E402
 from quant_system.domain.clocks import NyseSessionClock  # noqa: E402
 from quant_system.settings import get_settings  # noqa: E402
 from quant_system.storage.duckdb import DuckDBAnalytics  # noqa: E402
 from quant_system.storage.parquet import ParquetRepository  # noqa: E402
 
+# Board names live here: the decision layer must not reference macro data (test_layer_boundaries).
+TEXT.update({
+    "indicator": "指标", "survey": "调查", "EXTREME": "极端",
+    "vix_term": "VIX 期限结构", "credit_ratio": "信用比率", "breadth": "市场广度",
+    "xly_xlp": "可选/必需消费比", "sphb_splv": "高贝塔/低波比", "soxx_spy": "半导体/大盘比",
+    "vvix": "VVIX（VIX 的波动率）", "skew": "偏斜指数",
+    "COT_ES_LEV_NET": "COT 标普杠杆基金净持仓", "COT_ES_AM_NET": "COT 标普资管净持仓",
+    "COT_ES_LEV_NET_PCT_OI": "COT 标普杠杆基金净持仓占比",
+    "COT_VIX_LEV_NET": "COT VIX 杠杆基金净持仓", "COT_VIX_AM_NET": "COT VIX 资管净持仓",
+    "COT_VIX_LEV_NET_PCT_OI": "COT VIX 杠杆基金净持仓占比",
+    "NAAIM_EXPOSURE": "NAAIM 仓位", "AAII_BULLISH": "AAII 看多", "AAII_NEUTRAL": "AAII 中性",
+    "AAII_BEARISH": "AAII 看空", "CNN_FEAR_GREED": "CNN 恐惧贪婪指数",
+})  # fmt: skip
+
+# Columns whose cells hold codes; symbols, names and titles are never translated (LOW is a ticker).
+CODE_COLUMNS = {
+    "universe_role", "market_regime", "news_risk", "recommended_action", "calibration_action",
+    "calibration_tier", "context_tier", "passed_tiers", "reasons", "sector_confirmation_reasons",
+    "relaxed_quality_reasons", "defensive_overlay_quality_reasons", "reversal_phase",
+    "reversal_reasons", "model_rank_status", "research_bucket", "research_reason",
+    "attention_status", "action", "tier", "product_type", "setup_type", "notes", "severity",
+    "sentiment_label", "event_type", "primary_reason", "原因", "rule", "kind", "name", "extreme",
+    "flags", "strategy",
+}  # fmt: skip
+
+
+def _table(data: Any, **kwargs: Any) -> None:
+    """Show a translated copy; callers keep filtering and counting on the raw values."""
+    frame = pd.DataFrame(data).copy()
+    for column in frame.columns:
+        if column in CODE_COLUMNS:
+            frame[column] = frame[column].map(label)
+    if "technical_score_components" in frame.columns:  # mixed list cells crash Arrow
+        frame["technical_score_components"] = frame["technical_score_components"].map(
+            str, na_action="ignore"
+        )
+    config = {column: COLUMNS.get(column, column) for column in frame.columns}
+    st.dataframe(frame, column_config=config, width="stretch", **kwargs)
+
+
+def _count_chart(values: pd.Series, x_label: str) -> None:
+    counts = values.value_counts().rename(index=lambda code: TEXT.get(code, code))
+    st.bar_chart(counts, x_label=x_label, y_label="数量")
+
 
 def main() -> None:
-    st.set_page_config(page_title="Qlib Quant Daily Workbench", layout="wide")
+    st.set_page_config(page_title="美股每日看板", layout="wide")
     _inject_style()
-    st.title("Qlib Quant Daily Workbench")
+    st.title("美股每日看板")
     settings = get_settings()
     data_root = settings.resolved_data_dir
     daily_root = data_root / "reports" / "daily"
@@ -41,17 +87,18 @@ def main() -> None:
     dates = _available_report_dates(daily_root)
     views = available_views(data_root)
     if not dates:
-        st.info("No daily reports found yet. Run `quant decision premarket` first.")
+        st.info("还没有日报。请先运行 `quant decision premarket`。")
         _render_live_journal(data_root)
-        renderers = {"Sentiment": _render_sentiment, "Options": _render_options}
-        names = [n for n in renderers if views[n.lower()]]
+        renderers = {"sentiment": _render_sentiment, "options": _render_options}
+        titles = {"sentiment": "市场情绪", "options": "期权"}
+        names = [n for n in renderers if views[n]]
         if names:
-            for name, tab in zip(names, st.tabs(names), strict=True):
+            for name, tab in zip(names, st.tabs([titles[n] for n in names]), strict=True):
                 with tab:
                     renderers[name](data_root)
         return
 
-    selected_date = st.sidebar.selectbox("Report date", dates, index=0)
+    selected_date = st.sidebar.selectbox("报告日期", dates, index=0)
     date_root = daily_root / selected_date
     index_report = _latest_json(date_root, "daily_index.json")
     premarket = _latest_json(date_root, "premarket.json")
@@ -76,16 +123,16 @@ def main() -> None:
     ) = st.tabs(
         [
             "今日结论",
-            "Candidates overview",
-            "Candidates",
-            "Research",
-            "News",
-            "2x Overlay",
-            "Portfolio",
-            "Reports",
-            "Data Health",
-            "Sentiment",
-            "Options",
+            "候选概览",
+            "候选股",
+            "研究名单",
+            "新闻",
+            "2x 杠杆",
+            "持仓",
+            "报告",
+            "数据检查",
+            "市场情绪",
+            "期权",
             "自选",
         ]
     )
@@ -228,36 +275,36 @@ def options_to_rows(report: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _render_options(data_root: Path) -> None:
-    st.header("Options")
+    st.header("期权")
     sessions = _options_sessions(data_root)
     if not sessions:
-        st.info("No options board yet. Run `quant options board` first.")
+        st.info("还没有期权看板。请先运行 `quant options board`。")
         return
-    selected = st.selectbox("Options session", sessions, index=0, key="options_session")
+    selected = st.selectbox("期权数据日", sessions, index=0, key="options_session")
     path = data_root / "reports" / "options" / selected / "options.json"
     report = json.loads(path.read_text(encoding="utf-8"))
     st.caption(
-        f"Cutoff {report.get('cutoff_utc')}; quote times unverified; "
-        "iv_rank and iv_percentile use own history only; display only, no rule reads this."
+        f"数据截止 {report.get('cutoff_utc')}；报价时间未核实；"
+        "IV Rank 和 IV 百分位只用自身历史；仅供显示，没有规则读取它。"
     )
     rows = options_to_rows(report)
     if rows:
-        st.dataframe(pd.DataFrame(rows), width="stretch")
+        _table(rows)
 
 
 def _render_sentiment(data_root: Path) -> None:
-    st.header("Sentiment")
+    st.header("市场情绪")
     sessions = _sentiment_sessions(data_root)
     if not sessions:
-        st.info("No sentiment board yet. Run `quant sentiment board` first.")
+        st.info("还没有市场情绪看板。请先运行 `quant sentiment board`。")
         return
-    selected = st.selectbox("Sentiment session", sessions, index=0, key="sentiment_session")
+    selected = st.selectbox("情绪数据日", sessions, index=0, key="sentiment_session")
     path = data_root / "reports" / "sentiment" / selected / "board.json"
     board = json.loads(path.read_text(encoding="utf-8"))
-    st.caption(f"Cutoff {board.get('cutoff_utc')}; display only, no rule reads this board.")
+    st.caption(f"数据截止 {board.get('cutoff_utc')}；仅供显示，没有规则读取这个看板。")
     rows = board_to_rows(board)
     if rows:
-        st.dataframe(pd.DataFrame(rows), width="stretch")
+        _table(rows)
 
 
 def _available_report_dates(daily_root: Path) -> list[str]:
@@ -295,7 +342,12 @@ def _inject_style() -> None:
             box-shadow: 0 12px 36px rgba(0,0,0,.22);
         }
         div[data-testid="stMetricLabel"] {color: #9fb4c9;}
-        div[data-testid="stMetricValue"] {color: #f5f7fb;}
+        div[data-testid="stMetricValue"] {color: #f5f7fb; font-size: 1.4rem;}
+        [data-testid="stMetricLabel"], [data-testid="stMetricLabel"] *,
+        [data-testid="stMetricValue"], [data-testid="stMetricValue"] * {
+            white-space: normal !important; overflow: visible !important;
+            text-overflow: clip !important; overflow-wrap: anywhere;
+        }
         .workbench-callout {
             border-left: 4px solid #4cc9f0;
             padding: .8rem 1rem;
@@ -312,11 +364,12 @@ def _inject_style() -> None:
 def _render_daily_summary(data_root: Path, selected_date: str) -> None:
     summary = load_daily_summary(data_root, selected_date, datetime.now(UTC))
     show = {"red": st.error, "yellow": st.warning, "green": st.success}[summary["level"]]
+    messages = [_translate_reasons(message, "原因：") for message in summary["messages"]]
     if summary["level"] == "yellow":
-        for message in summary["messages"]:
+        for message in messages:
             show(message)
     else:
-        show("  \n".join(summary["messages"]))
+        show("  \n".join(messages))
     st.caption(summary["note"])
     if summary["skipped"]:
         st.caption("跳过无法读取的文件：" + "、".join(summary["skipped"]))
@@ -328,7 +381,7 @@ def _render_daily_summary(data_root: Path, selected_date: str) -> None:
     if positions["message"]:
         st.info(positions["message"])
     if positions["rows"]:
-        st.dataframe(pd.DataFrame(positions["rows"]), hide_index=True, width="stretch")
+        _table(positions["rows"], hide_index=True)
     if risk := summary["risk"]:
         _render_summary_risk(risk)
 
@@ -336,20 +389,20 @@ def _render_daily_summary(data_root: Path, selected_date: str) -> None:
         st.subheader("现有提醒（不是买入许可）")
         st.write(
             f"- 规则通过的候选：{reminders['candidate_count']} 个，"
-            f"可执行 {reminders['execution_eligible_candidate_count']} 个（Candidates）\n"
-            f"- 研究名单：{reminders['research_candidate_count']} 个（Research）\n"
-            f"- 2x 关注：{reminders['leverage_attention_count']} 个（2x Overlay）"
+            f"新闻风控未拦截 {reminders['execution_eligible_candidate_count']} 个（候选股）\n"
+            f"- 研究名单：{reminders['research_candidate_count']} 个（研究名单）\n"
+            f"- 2x 关注：{reminders['leverage_attention_count']} 个（2x 杠杆）"
         )
         panic = reminders["panic"]
         if panic["status"] == "COMPLETED":
             st.write(
                 f"恐慌再入场：今日触发 {panic['triggered']} 个，在跟踪的回合 "
-                f"{panic['active_total']} 个（模拟状态，不是真实持仓；Reports）"
+                f"{panic['active_total']} 个（模拟状态，不是真实持仓；报告）"
             )
             if panic["blocked_note"]:
                 st.write(f"恐慌再入场：{panic['blocked_note']}")
         else:
-            st.write(f"恐慌再入场：{panic['status']}")
+            st.write(f"恐慌再入场：{label(panic['status'])}")
 
     st.subheader("数据状态")
     data = summary["data_status"]
@@ -357,16 +410,17 @@ def _render_daily_summary(data_root: Path, selected_date: str) -> None:
         st.write("未知")
         return
     st.write(
-        f"- 状态：{data['status']}\n"
+        f"- 状态：{label(data['status'])}\n"
         f"- 信号日：{data['signal_session']}\n"
         f"- 价格截止：{data['price_cutoff_utc']}\n"
         f"- 最早可下单日：{data['earliest_order_session']}\n"
         f"- 生成时间：{data['generated_at_utc']}\n"
         f"- run_id：{data['run_id']}\n"
-        f"- 市场状态：{data['market_regime']}（沿用现有 regime）"
+        f"- 市场状态：{label(data['market_regime'])}（沿用现有市场状态规则）"
     )
     for reason in data["degraded_reasons"]:
-        st.write(f"DEGRADED 原因：{reason}")
+        name, found, code = reason.partition("不可用：")
+        st.write(f"降级原因：{name}{found}{label(code)}")
 
 
 def _render_summary_risk(risk: dict[str, Any]) -> None:
@@ -376,22 +430,30 @@ def _render_summary_risk(risk: dict[str, Any]) -> None:
     if risk["status"] is None:
         st.write("没有风险底稿，风险未知。")
         return
-    st.write(f"日期：{risk['session']} · 状态：{risk['status']}")
+    st.write(f"日期：{risk['session']} · 状态：{label(risk['status'])}")
     if risk["stale"]:
         st.warning("旧底稿，仅供参考")
     if risk["status"] == "BLOCKED":
-        st.write("阻断原因：" + ("、".join(map(str, risk["blocked_reasons"])) or "未知"))
+        reasons = "、".join(str(label(reason)) for reason in risk["blocked_reasons"])
+        st.write("阻断原因：" + (reasons or "未知"))
         return
     if risk["violations"]:
         st.write("违规项")
-        st.dataframe(pd.DataFrame(risk["violations"]), hide_index=True, width="stretch")
+        _table(risk["violations"], hide_index=True)
     for note in risk["notes"]:
-        st.write(note)
+        st.write(_translate_reasons(note, "未检查（未设置限额）："))
     if rows := risk["stress_tests"]:
         st.write("压力测试")
-        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        _table(rows, hide_index=True)
     else:
         st.write("压力测试：未知" if rows is None else "无压力测试结果")
+
+
+def _translate_reasons(text: str, prefix: str) -> str:
+    """Translate the 、-separated codes daily_summary puts after `prefix`."""
+    if not text.startswith(prefix):
+        return text
+    return prefix + "、".join(str(label(code)) for code in text[len(prefix) :].split("、"))
 
 
 def _render_today(
@@ -400,66 +462,71 @@ def _render_today(
     positions: dict[str, Any] | None,
     leverage: dict[str, Any] | None,
 ) -> None:
-    st.header("Candidates overview")
+    st.header("候选概览")
     if index_report is not None:
         _render_daily_index_summary(index_report)
     if premarket is None:
-        st.warning("No premarket report for this date.")
+        st.warning("本日没有盘前报告。")
         return
     metadata = premarket["metadata"]
     counts = premarket["counts"]
     posture = premarket["portfolio_posture"]
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Signal Session", metadata["signal_session"])
-    col2.metric("Market Regime", posture["market_regime"])
-    col3.metric("Posture", posture["status"])
-    col4.metric("Candidates", counts["candidate_count"])
-    st.info(posture["message"])
+    col1.metric("信号日", metadata["signal_session"])
+    regime, stance = posture["market_regime"], posture["status"]
+    col2.metric("市场状态", TEXT.get(regime, regime))
+    col3.metric("组合姿态", TEXT.get(stance, stance))
+    col4.metric("候选股", counts["candidate_count"])
+    st.caption(
+        f"市场状态（{regime}）· 组合姿态（{stance}）。市场状态为红灯时，抄底策略不开新仓。"
+    )
+    st.info(label(posture["message"]))
     _render_model_rank_context(premarket)
     if leverage is not None:
         attention = leverage.get("metadata", {}).get("attention_counts", {})
         if attention:
             st.markdown(
-                '<div class="workbench-callout">2x overlay attention is available. '
-                "Open the 2x Overlay tab before considering tactical leverage.</div>",
+                '<div class="workbench-callout">有 2x 关注项。'
+                "考虑战术杠杆前请先看“2x 杠杆”标签。</div>",
                 unsafe_allow_html=True,
             )
-            st.json(attention)
+            with st.expander("2x 关注计数"):
+                st.json(attention)
     if positions is not None:
         position_counts = positions["counts"]
         col1, col2, col3 = st.columns(3)
-        col1.metric("Open Positions", position_counts["open_position_count"])
-        col2.metric("Action Required", position_counts["action_required_count"])
-        col3.metric("Hold", position_counts["hold_count"])
+        col1.metric("持仓数", position_counts["open_position_count"])
+        col2.metric("需要处理", position_counts["action_required_count"])
+        col3.metric("持有", position_counts["hold_count"])
 
 
 def _render_daily_index_summary(index_report: dict[str, Any]) -> None:
     summary = index_report.get("summary", {})
     metadata = index_report.get("metadata", {})
-    st.caption(f"Run ID: {metadata.get('run_id', '')}")
+    st.caption(f"run_id：{metadata.get('run_id', '')}")
     col1, col2, col3, col4, col5 = st.columns(5)
-    col1.metric("Main", summary.get("candidate_count", 0))
-    col2.metric("Research", summary.get("research_candidate_count", 0))
-    col3.metric("2x Attention", summary.get("leverage_attention_count", 0))
-    col4.metric("Positions", summary.get("open_position_count", 0))
-    col5.metric("Actions", summary.get("position_action_required_count", 0))
+    col1.metric("主策略候选", summary.get("candidate_count", 0))
+    col2.metric("研究名单", summary.get("research_candidate_count", 0))
+    col3.metric("2x 关注", summary.get("leverage_attention_count", 0))
+    col4.metric("持仓", summary.get("open_position_count", 0))
+    col5.metric("待处理", summary.get("position_action_required_count", 0))
     next_steps = index_report.get("next_steps", [])
     if next_steps:
-        st.subheader("Next steps")
+        st.subheader("下一步")
         for step in next_steps:
-            st.write(f"- {step}")
+            st.write(f"- {label(step)}")
 
 
 def _render_candidates(premarket: dict[str, Any] | None) -> None:
-    st.header("Candidates")
+    st.header("候选股")
     if premarket is None:
-        st.warning("No candidate report available.")
+        st.warning("没有候选报告。")
         return
     candidates = pd.DataFrame(premarket.get("candidates", []))
     calibration = pd.DataFrame(premarket.get("calibration_candidate_tiers", []))
     _render_model_rank_context(premarket)
     if not calibration.empty:
-        st.subheader("Calibration candidates")
+        st.subheader("分档校准名单")
         display_columns = [
             column
             for column in (
@@ -479,44 +546,45 @@ def _render_candidates(premarket: dict[str, Any] | None) -> None:
             )
             if column in calibration.columns
         ]
-        st.dataframe(calibration[display_columns], width="stretch")
+        _table(calibration[display_columns])
     if candidates.empty:
-        st.info("No rules-approved candidates in this report.")
+        st.info("本报告没有通过规则的候选。")
         return
-    st.subheader("Rules-approved candidates")
-    st.dataframe(candidates, width="stretch")
+    st.subheader("通过规则的候选")
+    _table(candidates)
     col1, col2 = st.columns(2)
     with col1:
-        st.subheader("By Universe Role")
-        st.bar_chart(candidates["universe_role"].value_counts())
+        st.subheader("按标的池角色")
+        _count_chart(candidates["universe_role"], "标的池角色")
     with col2:
-        st.subheader("By Recommended Action")
-        st.bar_chart(candidates["recommended_action"].value_counts())
+        st.subheader("按规则建议")
+        _count_chart(candidates["recommended_action"], "规则建议")
 
 
 def _render_research(
     research: dict[str, Any] | None,
     index_report: dict[str, Any] | None,
 ) -> None:
-    st.header("Research List")
+    st.header("研究名单")
     rows = []
     if research is not None:
         rows = research.get("research_candidates", [])
         counts = research.get("counts", {})
         col1, col2, col3, col4 = st.columns(4)
-        col1.metric("Research", counts.get("research_candidate_count", 0))
-        col2.metric("Actionable", counts.get("actionable_count", 0))
-        col3.metric("Watchlist", counts.get("research_watchlist_count", 0))
-        col4.metric("Blocked", counts.get("blocked_but_interesting_count", 0))
+        col1.metric("研究名单", counts.get("research_candidate_count", 0))
+        col2.metric("优先研究", counts.get("actionable_count", 0))
+        col3.metric("研究观察", counts.get("research_watchlist_count", 0))
+        col4.metric("受限关注", counts.get("blocked_but_interesting_count", 0))
+        st.caption("“优先研究”不是买入许可。")
     elif index_report is not None:
         rows = index_report.get("top_research", [])
-        st.info("No research.json found; showing daily_index top_research snapshot.")
+        st.info("没有 research.json；显示 daily_index 里的研究快照。")
     else:
-        st.warning("No research report found.")
+        st.warning("没有研究报告。")
         return
     frame = pd.DataFrame(rows)
     if frame.empty:
-        st.info("No research candidates.")
+        st.info("没有研究候选。")
         return
     display_columns = [
         column
@@ -534,26 +602,26 @@ def _render_research(
         )
         if column in frame.columns
     ]
-    st.dataframe(frame[display_columns], width="stretch")
+    _table(frame[display_columns])
     if "research_bucket" in frame.columns:
-        st.subheader("Research buckets")
-        st.bar_chart(frame["research_bucket"].value_counts())
+        st.subheader("研究分组")
+        _count_chart(frame["research_bucket"], "研究分组")
 
 
 def _render_leverage(
     leverage: dict[str, Any] | None,
     index_report: dict[str, Any] | None,
 ) -> None:
-    st.header("2x Overlay")
+    st.header("2x 杠杆")
     rows = []
     if leverage is not None:
         rows = leverage.get("assessments", [])
         metadata = leverage.get("metadata", {})
         col1, col2, col3 = st.columns(3)
-        col1.metric("Pairs", metadata.get("pair_count", 0))
-        col2.metric("Formal Review", metadata.get("review_candidate_count", 0))
+        col1.metric("标的对数", metadata.get("pair_count", 0))
+        col2.metric("正式复核", metadata.get("review_candidate_count", 0))
         col3.metric(
-            "Attention",
+            "关注",
             sum(
                 count
                 for status, count in metadata.get("attention_counts", {}).items()
@@ -561,26 +629,29 @@ def _render_leverage(
             ),
         )
         if metadata.get("attention_counts"):
-            st.json(metadata["attention_counts"])
+            with st.expander("关注状态计数"):
+                st.json(metadata["attention_counts"])
     elif index_report is not None:
         rows = index_report.get("leverage_attention", [])
-        st.info("No leverage_overlay_universe.json found; showing daily_index snapshot.")
+        st.info("没有 leverage_overlay_universe.json；显示 daily_index 快照。")
     else:
-        st.warning("No leverage overlay report found.")
+        st.warning("没有 2x 杠杆报告。")
         return
     frame = pd.DataFrame(rows)
     if frame.empty:
-        st.info("No leverage attention rows.")
+        st.info("没有 2x 关注项。")
         return
     if "attention_status" in frame.columns:
         selected = st.multiselect(
-            "Attention status",
+            "关注状态",
             sorted(frame["attention_status"].dropna().unique()),
             default=[
                 status
                 for status in sorted(frame["attention_status"].dropna().unique())
                 if status != "NO_LEVERAGE_ATTENTION"
             ],
+            format_func=label,
+            placeholder="请选择",
         )
         if selected:
             frame = frame.loc[frame["attention_status"].isin(selected)]
@@ -603,7 +674,7 @@ def _render_leverage(
         )
         if column in frame.columns
     ]
-    st.dataframe(frame[display_columns], width="stretch")
+    _table(frame[display_columns])
 
 
 def _render_news(
@@ -616,10 +687,10 @@ def _render_news(
     data_root: Path,
     selected_date: str,
 ) -> None:
-    st.header("News")
+    st.header("新闻")
     st.caption(
-        "Local point-in-time news and SEC events already stored in Parquet. "
-        "If this is empty, run `quant data update-news` first."
+        "本地 Parquet 里已有的按时点新闻和 SEC 事件。"
+        "如果为空，请先运行 `quant data update-news`。"
     )
     symbols = _symbols_for_news(
         index_report=index_report,
@@ -629,13 +700,15 @@ def _render_news(
         positions=positions,
     )
     if not symbols:
-        st.info("No report symbols available for news lookup.")
+        st.info("报告里没有可查新闻的代码。")
         return
     default_symbols = symbols[: min(20, len(symbols))]
-    selected_symbols = st.multiselect("Symbols", symbols, default=default_symbols)
-    lookback_hours = st.slider("Lookback hours", min_value=24, max_value=336, value=168, step=24)
+    selected_symbols = st.multiselect(
+        "代码", symbols, default=default_symbols, placeholder="请选择"
+    )
+    lookback_hours = st.slider("回看小时数", min_value=24, max_value=336, value=168, step=24)
     if not selected_symbols:
-        st.info("Select at least one symbol.")
+        st.info("请至少选一个代码。")
         return
     articles, events = _load_local_news(
         data_root=data_root,
@@ -644,26 +717,28 @@ def _render_news(
         lookback_hours=lookback_hours,
     )
     col1, col2, col3 = st.columns(3)
-    col1.metric("Symbols", len(selected_symbols))
-    col2.metric("Articles", len(articles))
-    col3.metric("SEC events", len(events))
+    col1.metric("代码数", len(selected_symbols))
+    col2.metric("新闻条数", len(articles))
+    col3.metric("SEC 事件", len(events))
 
     if articles.empty and events.empty:
         st.warning(
-            "No local news/events found for these symbols and cutoff. "
-            "Fetch news with `quant data update-news --symbols ...` or run the "
-            "daily workbench with `--news-risk` after configuring providers."
+            "这些代码在截止时间内没有本地新闻或事件。"
+            "请运行 `quant data update-news --symbols ...`，或在配置好数据源后"
+            "带 `--news-risk` 运行日报。"
         )
         return
 
     if not articles.empty:
-        st.subheader("Articles")
+        st.subheader("新闻报道")
         article_frame = _prepare_news_frame(articles)
         severities = sorted(article_frame["severity"].dropna().unique())
         selected_severities = st.multiselect(
-            "Article severity",
+            "新闻严重度",
             severities,
             default=severities,
+            format_func=label,
+            placeholder="请选择",
         )
         if selected_severities:
             article_frame = article_frame.loc[
@@ -684,10 +759,10 @@ def _render_news(
             )
             if column in article_frame.columns
         ]
-        st.dataframe(article_frame[display_columns], width="stretch")
+        _table(article_frame[display_columns])
 
     if not events.empty:
-        st.subheader("SEC / company events")
+        st.subheader("SEC / 公司事件")
         event_frame = _prepare_events_frame(events)
         display_columns = [
             column
@@ -701,60 +776,60 @@ def _render_news(
             )
             if column in event_frame.columns
         ]
-        st.dataframe(event_frame[display_columns], width="stretch")
+        _table(event_frame[display_columns])
 
 
 def _render_model_rank_context(premarket: dict[str, Any]) -> None:
     context = premarket.get("model_rank_context", {})
     if not context:
         return
-    with st.expander("Model rank context", expanded=False):
+    with st.expander("模型排序信息", expanded=False):
         col1, col2, col3, col4 = st.columns(4)
-        col1.metric("Status", context.get("status", "DISABLED"))
-        col2.metric("Training rows", context.get("training_rows", 0))
-        col3.metric("Minimum rows", context.get("minimum_train_rows", "n/a"))
-        col4.metric("Scored rows", context.get("scored_rows", 0))
-        st.caption(context.get("decision_scope", "RANK_CONTEXT_ONLY"))
+        status = context.get("status", "DISABLED")
+        col1.metric("模型状态", TEXT.get(status, status))
+        col2.metric("训练样本", context.get("training_rows", 0))
+        col3.metric("最少样本", context.get("minimum_train_rows", "无"))
+        col4.metric("已打分", context.get("scored_rows", 0))
+        st.caption(
+            f"模型状态（{status}）· {label(context.get('decision_scope', 'RANK_CONTEXT_ONLY'))}"
+        )
         st.json({key: value for key, value in context.items() if key not in {"feature_columns"}})
 
 
 def _render_portfolio(positions: dict[str, Any] | None, data_root: Path) -> None:
-    st.header("Portfolio")
+    st.header("持仓")
     if positions is None:
         st.info(
-            "No position-check report for this date. Run "
-            "`quant decision positions --date YYYY-MM-DD`."
+            "本日没有持仓检查报告。请运行 "
+            "`quant decision positions --date YYYY-MM-DD`。"
         )
         _render_live_journal(data_root)
         return
     rows = pd.DataFrame(positions.get("positions", []))
     if rows.empty:
-        st.success("No open positions are recorded.")
+        st.success("没有记录到持仓。")
         return
-    st.dataframe(rows, width="stretch")
+    _table(rows)
     required = rows.loc[rows["recommended_action"] != "HOLD"]
     if not required.empty:
-        st.warning("Some positions require manual review.")
-        st.dataframe(
-            required[["symbol", "recommended_action", "primary_reason"]],
-            width="stretch",
-        )
-    st.subheader("Unrealized PnL")
-    st.bar_chart(rows.set_index("symbol")["unrealized_pnl"])
+        st.warning("部分持仓需要人工复核。")
+        _table(required[["symbol", "recommended_action", "primary_reason"]])
+    st.subheader("未实现盈亏")
+    st.bar_chart(rows.set_index("symbol")["unrealized_pnl"], x_label="代码", y_label="未实现盈亏")
 
 
 def _render_reports(date_root: Path) -> None:
-    st.header("Reports")
+    st.header("报告")
     report_files = sorted(date_root.glob("*/*.md"), key=lambda p: p.stat().st_mtime)
     if not report_files:
-        st.info("No Markdown reports found.")
+        st.info("没有 Markdown 报告。")
         return
-    selected = st.selectbox("Markdown report", report_files, format_func=lambda p: p.name)
+    selected = st.selectbox("Markdown 报告", report_files, format_func=lambda p: p.name)
     st.markdown(selected.read_text(encoding="utf-8"))
     st.caption(str(selected))
     html_peer = selected.with_suffix(".html")
     if html_peer.exists():
-        st.caption(f"HTML artifact: {html_peer}")
+        st.caption(f"HTML 文件：{html_peer}")
 
 
 def _render_data_health(
@@ -762,17 +837,40 @@ def _render_data_health(
     positions: dict[str, Any] | None,
     data_root: Path,
 ) -> None:
-    st.header("Data Health")
+    st.header("数据检查")
     if premarket is not None:
-        st.json(premarket.get("metadata", {}))
+        _render_metadata("盘前报告信息", premarket.get("metadata", {}))
     if positions is not None:
-        st.json(positions.get("metadata", {}))
+        _render_metadata("持仓检查信息", positions.get("metadata", {}))
     quality_root = data_root / "reports" / "quality"
     quality_files = sorted(quality_root.glob("*.json"), key=lambda p: p.stat().st_mtime)
     if quality_files:
-        st.subheader("Latest Quality Report")
+        st.subheader("最新数据质量报告")
         st.caption(str(quality_files[-1]))
-        st.json(json.loads(quality_files[-1].read_text(encoding="utf-8")))
+        with st.expander("质量报告原始数据"):
+            st.json(json.loads(quality_files[-1].read_text(encoding="utf-8")))
+
+
+def _metadata_value(key: str, value: Any) -> str:
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    return str(value if key == "report_stem" else label(value))  # report_stem is a file name
+
+
+def _render_metadata(title: str, metadata: dict[str, Any]) -> None:
+    st.subheader(title)
+    nested = {k: v for k, v in metadata.items() if isinstance(v, dict | list)}
+    records = [
+        {"项目": COLUMNS.get(k, k), "值": _metadata_value(k, v)}
+        for k, v in metadata.items()
+        if k not in nested
+    ]
+    st.dataframe(pd.DataFrame(records), hide_index=True, width="stretch")
+    if nested:
+        with st.expander("原始数据"):
+            st.json(nested)
 
 
 WATCHLIST_COMMAND = "quant decision watchlist"
@@ -810,16 +908,25 @@ def _render_watchlist(
         st.warning("自选行情抓取异常, 数据可能不是最新")
     stale_leaders = metadata.get("leader_review_warnings")  # absent in older reports
     if stale_leaders:
-        st.warning("轮动龙头名单待复核: " + "; ".join(stale_leaders))
+        translated = (
+            re.sub(
+                r"^(.+) (\S+): review_date (\S+) is (\d+) days old$",
+                r"\1 \2：复核日期 \3，已过 \4 天",
+                warning,
+            )  # the one format of RotationLeaders.stale_reviews
+            for warning in stale_leaders
+        )
+        st.warning("轮动龙头名单待复核: " + "; ".join(translated))
     counts = report.get("counts", {})
     st.caption(
-        f"Run ID: {metadata.get('run_id', '')} · 生成 {metadata.get('generated_at_utc', '')} · "
+        f"run_id：{metadata.get('run_id', '')} · 生成 {metadata.get('generated_at_utc', '')} · "
         f"截至 {metadata.get('as_of_session', '')} · 上下文行情 "
-        f"{metadata.get('context_prices_status') or '未知'} · 自选行情 {fetch_status or '未知'}"
+        f"{label(metadata.get('context_prices_status') or '未知')} · "
+        f"自选行情 {label(fetch_status or '未知')}"
     )
     col1, col2, col3 = st.columns(3)
-    col1.metric("过期 stale", counts.get("stale", 0))
-    col2.metric("无数据 no_data", counts.get("no_data", 0))
+    col1.metric("过期", counts.get("stale", 0))
+    col2.metric("无数据", counts.get("no_data", 0))
     col3.metric("历史不足", counts.get("insufficient_history", 0))
     groups = report.get("groups", [])
     keys = [g["key"] for g in groups]
@@ -827,7 +934,7 @@ def _render_watchlist(
     if not keys:
         st.info("报告中没有分组。")
         return
-    key = st.selectbox("分组", keys, index=0, format_func=lambda k: names.get(k, k))
+    key = st.selectbox("分组", keys, index=0, format_func=lambda k: label(names.get(k, k)))
     note = next((g.get("note") for g in groups if g["key"] == key), "")
     if note:
         st.caption(note)
@@ -840,10 +947,10 @@ def _render_watchlist(
         placeholder="—",
         column_config={
             "走势": st.column_config.LineChartColumn("走势(60)"),
+            "1D": st.column_config.NumberColumn("1日", format="%.2f"),
+            "5D": st.column_config.NumberColumn("5日", format="%.2f"),
+            "20D": st.column_config.NumberColumn("20日", format="%.2f"),
             "收盘": st.column_config.NumberColumn(format="%.2f"),
-            "1D": st.column_config.NumberColumn(format="%.2f"),
-            "5D": st.column_config.NumberColumn(format="%.2f"),
-            "20D": st.column_config.NumberColumn(format="%.2f"),
             "距52周高%": st.column_config.NumberColumn(format="%.1f"),
         },
     )
@@ -888,10 +995,10 @@ def _render_live_journal(data_root: Path) -> None:
         return
     rows = pd.DataFrame(position.to_dict() for position in journal["positions"])
     if rows.empty:
-        st.info("No open manual positions in the SQLite journal.")
+        st.info("SQLite 交易日志里没有未平仓的手工持仓。")
     else:
-        st.subheader("Current SQLite Journal Positions")
-        st.dataframe(rows, width="stretch")
+        st.subheader("SQLite 交易日志当前持仓")
+        _table(rows)
 
 
 def _symbols_for_news(

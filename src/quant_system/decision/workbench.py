@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 from quant_system.decision.digest import (
     DailyDigest,
     build_daily_digest,
+    digest_positions,
     load_digest_states,
     resolve_digest_universe,
 )
@@ -247,6 +248,9 @@ def run_daily_workbench_workflow(
         if signal_session == NyseSessionClock().latest_completed_session(generated_at_utc)
         else "replay"
     )
+    # A replay reads today's journal, which says nothing about the replayed date.
+    if publication_mode == "live":
+        report["digest"]["positions"] = digest_positions(positions_report)
     report["digest"]["metadata"].update(
         canonical_generated_at_utc=generated_at_utc.isoformat(),
         canonical_run_id=str(run_id),
