@@ -9,14 +9,19 @@ import json
 import os
 import re
 import tempfile
+from collections import Counter
 from datetime import UTC, date, datetime
+from math import isfinite
 from pathlib import Path
 from urllib.parse import quote
 from uuid import UUID
 
+from quant_system.decision.daily_summary import _ACTION_LABELS
 from quant_system.decision.digest import DailyDigest
+from quant_system.decision.labels import RULE_FAILURES, label, panic_label
 from quant_system.domain.clocks import NyseSessionClock
 
+SCORE_NOTE = "技术分表示趋势修复程度，不是胜率或收益率；进场资格由原有策略与有效门禁决定。"
 ENTRY_LABELS = {
     "GATE_PASSED": "本次门禁通过",
     "PENDING_NEWS": "待新闻审核",
@@ -125,38 +130,219 @@ def _link(path, base_dir, label):
     return f"[{_cell(label)}]({quote(relative, safe='/.-_')})"
 
 
+def _regime_reason(inputs):
+    numbers = [inputs.get(k) for k in ("close", "ma200", "ma50_slope20", "ma50_slope20_floor")]
+    if not all(isinstance(n, int | float) and isfinite(n) for n in numbers):
+        return "原因数据缺失"
+    close, ma200, slope, floor = numbers
+    symbol = inputs.get("symbol", "基准")
+    if close <= ma200:
+        word = "低于" if close < ma200 else "不高于"
+        return (
+            f"{symbol} 收盘 {close:.2f}，{word} 200 日均线 {ma200:.2f}"
+            f"（差 {(ma200 - close) / ma200:.1%}）"
+        )
+    if slope < floor:
+        return (
+            f"{symbol} 收盘在 200 日均线上方，但 50 日均线 20 日斜率 "
+            f"{slope:.2%} 低于下限 {floor:.2%}"
+        )
+    return "原因数据缺失"
+
+
+def _can_buy(value, assessed):
+    if value.status in {"BLOCKED", "FAILED"}:
+        return "数据异常，暂停入场建议"
+    if value.entry_candidates:
+        return f"有 {len(value.entry_candidates)} 个通过本次门禁，按计划和有效期人工复核"
+    if value.pending_candidates:
+        return f"先别下单：{len(value.pending_candidates)} 个待确认"
+    # High news risk vetoes any stock; only real candidates say something about buying.
+    counts = Counter(s.entry_status for s in value.stocks if s.rule_checks.get("is_candidate"))
+    stopped = [
+        f"{counts[status]} 个{text}"
+        for status, text in (("VETOED", "被风险否决"), ("EXPIRED", "订单日已过期"))
+        if counts[status]
+    ]
+    if stopped:
+        return "、".join(stopped)
+    if not assessed:
+        return "不能判断：没有完成评估的股票"
+    if value.market.regime == "UNKNOWN":
+        return "不能判断：市场状态未知"
+    if value.market.regime == "RED":
+        return "不能。市场红灯：" + _regime_reason(value.market.regime_inputs)
+    return "没有符合条件的股票"
+
+
+def _position_lines(value):
+    checked = value.positions
+    if not checked:
+        return ["持仓：未检查"]
+    # A revision repeats the parent's check, so say when it was made.
+    stamp = (
+        ""
+        if value.metadata.get("publication_kind", "daily") == "daily"
+        else f"（{checked['checked_session'][5:]} 收盘检查）"
+    )
+    rows = checked["rows"]
+    if not rows:
+        return [f"持仓：交易日志里没有持仓（不等于券商账户为空）{stamp}"]
+    unknown = checked["market_regime"] not in {"GREEN", "YELLOW", "RED"}
+    note = "；市场状态未知，防御轮换未检查" if unknown else ""
+    attention = [r for r in rows if r["action"] != "HOLD" or r["hint"]]
+    if not attention:
+        return [f"持仓：{len(rows)} 个，没有触发离场规则{note}{stamp}"]
+    lines = [f"持仓：⚠️ {len(attention)} 个要看{note}：{stamp}"]
+    for r in attention:
+        reason = "" if r["reason"] == "exit_rules_not_triggered" else label(r["reason"])
+        parts = (_ACTION_LABELS.get(r["action"], r["action"]), reason, r["hint"])
+        lines.append(f"{r['symbol']} " + "｜".join(p for p in parts if p))
+    return lines
+
+
+def _news_unconnected(value, news):
+    symbols = news.get("symbols")
+    if value.metadata.get("news_mode") != "MANUAL_RESEARCH" or not symbols:
+        return False
+    for row in symbols.values():
+        channels = row.get("source_coverage", {}).get("channels")
+        if not channels or any(
+            c.get("observation") and c["observation"].get("reason") != "source_not_configured"
+            for c in channels.values()
+        ):
+            return False
+    return True
+
+
+def _data_line(value, unassessed):
+    health = value.data_health
+    problems, unconnected = [], []
+
+    news = health.get("news") or {}
+    if _news_unconnected(value, news):
+        unconnected.append("新闻")
+    elif news.get("status") in {None, "DISABLED"}:
+        problems.append("新闻未检查")
+    elif news["status"] != "SUCCESS":
+        problems.append(
+            f"新闻异常（{news.get('current_symbol_count', '?')}/"
+            f"{news.get('symbol_count', '?')} 为当前数据）"
+        )
+
+    context = health.get("market_context")
+    if not context:
+        problems.append("市场指标未检查")
+    else:
+        for key, name in (("vix", "VIX "), ("cnn_fear_greed", "CNN ")):
+            item = context.get(key) or {}
+            status = item.get("status")
+            if status == "AVAILABLE":
+                continue
+            if key == "cnn_fear_greed" and (status, item.get("reason")) == (
+                "UNAVAILABLE",
+                "no_observation_before_cutoff",
+            ):
+                unconnected.append("CNN")
+            else:
+                problems.append(name + {"STALE": "过期", None: "未检查"}.get(status, "缺失"))
+
+    technical = health.get("technical")
+    if not technical:
+        problems.append("技术分未检查")
+    else:
+        if technical.get("unavailable_market"):
+            problems.append("大盘技术分缺数")
+        if unassessed:
+            problems.append(f"{unassessed} 只股票无法评估")
+        for group, text in (("sector", "个板块缺数"), ("theme", "个主题缺数")):
+            missing = sum(
+                s.group == group and s.technical_score.status != "AVAILABLE" for s in value.sectors
+            )
+            if missing:
+                problems.append(f"{missing} {text}")
+
+    panic = health.get("panic_reentry") or {}
+    if panic.get("status") in {"BLOCKED", "UNAVAILABLE"}:
+        problems.append(f"恐慌小节 {panic_label(panic['status'])}")
+    if problems:
+        text = "、".join(problems)
+    elif value.status != "DEGRADED":
+        text = "正常"
+    else:
+        # A source that was never connected also degrades the report.
+        text = "今天没有新问题" if unconnected else "降级，原因不明"
+    line = "数据：" + text
+    return line + (f"｜长期未接入：{'、'.join(unconnected)}" if unconnected else "")
+
+
+def _ranking_lines(sectors, group, prefix):
+    scored = sorted(
+        (
+            s
+            for s in sectors
+            if s.group == group
+            and s.name != "exclude_or_review"
+            and s.technical_score.value is not None
+        ),
+        key=lambda s: (-s.technical_score.value, s.symbol),
+    )
+    if not scored:
+        return [f"{prefix}最强：暂无可用分数"]
+
+    def row(s):
+        symbol = f" {s.symbol}" if s.proxy_kind == "ETF" else ""
+        return f"{sector_name(s)}{symbol} {_score(s.technical_score)}"
+
+    if len(scored) < 6:
+        return [f"{prefix}最强：" + "、".join(map(row, scored))]
+    return [
+        f"{prefix}最强：" + "、".join(map(row, scored[:3])),
+        f"{prefix}最弱：" + "、".join(map(row, scored[::-1][:3])),
+    ]
+
+
+def stock_reason(stock):
+    if stock.status == "ASSESSED" and stock.entry_status == "NOT_CANDIDATE":
+        failed = [k for k, ok in stock.rule_checks.items() if not ok and k != "is_candidate"]
+        if failed:
+            return "、".join(RULE_FAILURES.get(k, k) for k in failed)
+    return label(stock.reason)
+
+
 def render_digest_summary(digest):
-    """Local preview text; delivery/pagination remains Phase C."""
+    """The opening of the reading entries and of Telegram: can I buy, positions, data."""
     value = DailyDigest.model_validate(digest) if isinstance(digest, dict) else digest
     m = value.metadata
+    states = Counter(
+        "UNAVAILABLE" if s.entry_status == "UNAVAILABLE" and s.status == "ASSESSED" else s.status
+        for s in value.stocks
+    )
     lines = [
         f"美股日报｜信号日 {m['signal_session']}"
-        f" → 计划进场日 {m.get('earliest_order_session', '—')}"
+        f" → 计划进场日 {m.get('earliest_order_session', '—')}",
+        "",
+        "能不能买：" + _can_buy(value, states["ASSESSED"]),
+        *_position_lines(value),
     ]
     if value.status in {"BLOCKED", "FAILED"}:
-        return "\n".join([*lines, "数据异常，暂停入场建议", *value.blocked_reasons])
+        first, *rest = value.blocked_reasons or ("原因未记录",)
+        return "\n".join([*lines, f"数据：{first}", *rest])
+    cnn = value.market.cnn_fear_greed
     lines += [
+        _data_line(value, states["UNAVAILABLE"]),
         "",
         "🌐 大盘",
-        f"CNN 恐惧与贪婪：{_points(value.market.cnn_fear_greed)}",
-        f"VIX：{_score(value.market.vix)}",
-        f"系统技术分：{_points(value.market.technical_score)}｜市场状态：{value.market.regime}",
+        f"系统技术分：{_points(value.market.technical_score)}"
+        f"｜市场状态：{label(value.market.regime)}",
+        f"VIX：{_score(value.market.vix)}｜CNN 恐惧与贪婪："
+        + ("未接入" if cnn.reason == "no_observation_before_cutoff" else _points(cnn)),
         "",
-        "🏭 板块技术分",
+        "🏭 板块（技术分，满分 100）",
+        *_ranking_lines(value.sectors, "sector", ""),
     ]
-    lines += [
-        f"{sector_name(s)} {s.symbol}：{_points(s.technical_score)}"
-        for s in value.sectors
-        if s.group == "sector"
-    ]
-    themes = [s for s in value.sectors if s.group == "theme"]
-    if themes:
-        lines.append("关注主题：")
-        lines += [
-            f"{sector_name(s)} {s.symbol if s.proxy_kind == 'ETF' else '（关注池代理）'}："
-            f"{_points(s.technical_score)}"
-            for s in themes
-        ]
+    if any(s.group == "theme" for s in value.sectors):
+        lines += _ranking_lines(value.sectors, "theme", "主题")
     lines += ["", "🎯 关注股入场筛选", f"本次门禁通过：{len(value.entry_candidates)}"]
     lines += [
         f"{r.symbol} {_points(r.technical_score)}｜有效至 {r.gate.get('valid_until_utc', '—')}"
@@ -168,14 +354,79 @@ def render_digest_summary(digest):
         f"{ENTRY_LABELS.get(r.entry_status, r.entry_status)}"
         for r in value.pending_candidates
     ]
-    if not value.entry_candidates and not value.pending_candidates:
-        lines.append("暂无符合条件的入场候选")
+    reasons = Counter()
+    for stock in value.stocks:
+        if stock.status == "ASSESSED" and stock.entry_status == "NOT_CANDIDATE":
+            reasons.update(stock_reason(stock).split("、"))
+    if reasons:
+        lines.append(
+            "没通过的原因："
+            + "、".join(f"{text} {count}" for text, count in reasons.most_common())
+            + "（一只可有多个原因）"
+        )
     lines.append(
-        f"覆盖：关注 {len(value.coverage)} 个；"
-        f"完成评估 {sum(s.status == 'ASSESSED' for s in value.stocks)} 个；"
-        f"待核验 {sum(r.status == 'PENDING_VERIFICATION' for r in value.coverage)} 个"
+        f"覆盖：关注 {len(value.stocks)} = 完成评估 {states['ASSESSED']}"
+        f" + 无法评估 {states['UNAVAILABLE']} + 待核验 {states['PENDING_VERIFICATION']}"
+        f" + 不在有效名单 {states['INACTIVE']}"
     )
     return "\n".join(lines)
+
+
+PLAN_COLUMNS = (
+    ("limit_price", "限价"),
+    ("max_gap_up_price", "跳空上限价"),
+    ("gap_down_cancel_below", "低开取消价"),
+    ("stop_price", "止损价"),
+    ("target_price", "目标价"),
+)
+
+
+def render_digest_short(digest, *, base_dir, previous_success=None):
+    """The fixed reading entries; the run's digest.md keeps the full evidence."""
+    value = DailyDigest.model_validate(digest) if isinstance(digest, dict) else digest
+    meta = value.metadata
+    lines = [
+        f"# 美股日报 · {meta['signal_session']}",
+        "",
+        f"报告时间：{_cell(meta.get('generated_at_utc'))}；"
+        f"评估时点：{_cell(meta.get('evaluated_at_utc'))}。",
+        "",
+        "```text",
+        render_digest_summary(value),
+        "```",
+        "",
+        SCORE_NOTE,
+        "",
+    ]
+    if previous_success and value.status in {"BLOCKED", "FAILED"}:
+        lines += [
+            "最近成功报告（旧结果，不是本次建议）："
+            + _link(previous_success["markdown"], base_dir, previous_success["signal_session"]),
+            "",
+        ]
+    planned = (*value.entry_candidates, *value.pending_candidates)
+    if planned:
+        heads = ["代码", "状态", *(name for _, name in PLAN_COLUMNS), "有效至"]
+        lines += [
+            "## 候选与待确认计划（不是成交记录）",
+            "",
+            "| " + " | ".join(heads) + " |",
+            "|" + "---|" * len(heads),
+        ]
+        for stock in planned:
+            cells = [
+                stock.symbol,
+                ENTRY_LABELS.get(stock.entry_status, stock.entry_status),
+                *(stock.plan.get(key) for key, _ in PLAN_COLUMNS),
+                stock.gate.get("valid_until_utc"),
+            ]
+            lines.append("| " + " | ".join(map(_cell, cells)) + " |")
+        lines.append("")
+    if value.status not in {"BLOCKED", "FAILED"}:
+        lines += _panic_lines(value.panic_reentry)
+    if full := value.artifacts.get("digest_markdown"):
+        lines.append(_link(full, base_dir, "全文与核对明细"))
+    return "\n".join(lines) + "\n"
 
 
 def _details(details):
@@ -230,7 +481,7 @@ def render_digest_markdown(digest, *, base_dir, previous_success=None):
         render_digest_summary(value),
         "```",
         "",
-        "技术分表示趋势修复程度，不是胜率或收益率；进场资格由原有策略与有效门禁决定。",
+        SCORE_NOTE,
         "",
         "## 大盘指标与来源",
         "",
@@ -297,7 +548,7 @@ def render_digest_markdown(digest, *, base_dir, previous_success=None):
             f"| {_cell(stock.symbol)} | {_cell(stock.company_name)} | "
             f"{_score(stock.technical_score)} | {raw} | "
             f"{_cell(ENTRY_LABELS.get(stock.entry_status, stock.entry_status))} | "
-            f"{_cell(stock.reason)} |"
+            f"{_cell(stock_reason(stock))} |"
         )
     for stock in value.stocks:
         lines += [
@@ -413,7 +664,7 @@ def _panic_lines(panic):
         "",
         "**模拟状态，非真实持仓，不作为下单依据。**与 buy-the-dip 候选分开。",
         "",
-        f"状态：{_cell(panic.get('status'))}；截至：{_cell(panic.get('as_of'))}。",
+        f"状态：{_cell(panic_label(panic.get('status')))}；截至：{_cell(panic.get('as_of'))}。",
         "",
     ]
     gaps = panic.get("blocked_critical_sessions") or []
@@ -430,21 +681,25 @@ def _panic_lines(panic):
         lines += [f"历史关键价缺口（不阻断）：{len(gaps)} 个，最近 {_cell(gaps[-1])}", ""]
     if not panic.get("earnings_data_available"):
         lines += [
-            "**earnings_data_available: false**：个股没有财报门（needs_earnings_date，不可执行）。",
+            "**个股没有财报日期数据，不可执行。**",
             "",
         ]
     states = "、".join(
-        f"{etf}={v['state']}" for etf, v in panic.get("signal_etf_states", {}).items()
+        f"{etf}={panic_label(v['state'])}" for etf, v in panic.get("signal_etf_states", {}).items()
     )
-    lines += [f"大盘 regime：{_cell(panic.get('market_regime'))}；信号 ETF：{_cell(states)}", ""]
+    regime = _cell(label(panic.get("market_regime") or "UNKNOWN"))
+    lines += [f"大盘状态：{regime}；信号 ETF：{_cell(states)}", ""]
     for row in panic.get("active", []):
         for ep in row.get("episodes", []):
-            lines.append(
+            events = (ep["trigger"], ep["decision"], ep["exit_signal"])
+            parts = [
                 f"- {_cell(row['symbol'])}（信号 {_cell(row['signal_etf'])}，路由 "
-                f"{_cell(row.get('route_mode'))}）：回合 {_cell(ep['alert_date'])} "
-                f"{_cell(ep['state'])}，批次 {_cell(ep['batches'])}，"
-                f"{_cell(ep['trigger'])} {_cell(ep['decision'])} {_cell(ep['exit_signal'])}"
-            )
+                f"{_cell(panic_label(row.get('route_mode')))}）：回合 {_cell(ep['alert_date'])} "
+                f"{_cell(panic_label(ep['state']))}",
+                f"批次 {_cell(ep['batches'])}" if ep["batches"] else "",
+                " ".join(_cell(panic_label(code)) for code in events if code),
+            ]
+            lines.append("，".join(part for part in parts if part))
     if not panic.get("active"):
         lines.append("今日没有存活回合或触发。")
     return [*lines, ""]
@@ -554,7 +809,7 @@ def publish_digest(digest, *, report_root, mode):
                     ):
                         _atomic(
                             root / f"{stem}.md",
-                            render_digest_markdown(
+                            render_digest_short(
                                 prior, base_dir=root, previous_success=previous.get("last_success")
                             ),
                         )
@@ -572,7 +827,7 @@ def publish_digest(digest, *, report_root, mode):
                 _atomic(manifest_path, json.dumps(manifest, indent=2))
                 _atomic(
                     root / f"{stem}.md",
-                    render_digest_markdown(digest, base_dir=root, previous_success=success),
+                    render_digest_short(digest, base_dir=root, previous_success=success),
                 )
     return paths
 
@@ -713,6 +968,7 @@ def refresh_digest_after_event(*, report_root, premarket_path, event, kind):
         "stocks": [s.model_dump(mode="json") for s in stocks],
         "event": event,
         "blocked": blocked,
+        "render": 2,  # pre-upgrade files of the same event are immutable, so take a new run id
     }
     new_run = uuid5(
         UUID(meta["canonical_run_id"]), json.dumps(payload, sort_keys=True, default=str)

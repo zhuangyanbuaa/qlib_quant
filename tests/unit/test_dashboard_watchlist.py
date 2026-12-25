@@ -1,3 +1,4 @@
+# ruff: noqa: RUF001
 import json
 from pathlib import Path
 
@@ -5,6 +6,7 @@ import pytest
 from apps.decision_dashboard import _prepare_watchlist_frame, _watchlist_run_mismatch
 from streamlit.testing.v1 import AppTest
 
+from quant_system.decision.labels import label
 from quant_system.settings import get_settings
 
 
@@ -113,7 +115,7 @@ def test_watchlist_tab_renders(tmp_path, monkeypatch):
     app = run_app(tmp_path, monkeypatch, with_report=True)
     assert [t.label for t in app.tabs][-1] == "自选" and len(app.tabs) == 12
     assert not app.exception
-    assert any("Run ID: r1" in c.value for c in app.caption)
+    assert any("run_id：r1" in c.value for c in app.caption)
     table = next(df for df in app.dataframe if df.value.shape[0] == 4)
     assert table.proto.placeholder == "—"
 
@@ -132,7 +134,7 @@ def test_watchlist_fetch_status_is_shown(tmp_path, monkeypatch, status, warned):
     extra = {} if status is None else {"watchlist_prices_status": status}  # None: old report
     app = run_app(tmp_path, monkeypatch, with_report=True, **extra)
     assert not app.exception
-    assert any(f"自选行情 {status or '未知'}" in c.value for c in app.caption)
+    assert any(f"自选行情 {label(status or '未知')}" in c.value for c in app.caption)
     assert any("自选行情抓取异常" in w.value for w in app.warning) is warned
 
 
@@ -147,3 +149,9 @@ def test_watchlist_leader_review_warning(tmp_path, monkeypatch, warnings):
 def test_watchlist_tab_without_report_shows_command(tmp_path, monkeypatch):
     app = run_app(tmp_path, monkeypatch, with_report=False)
     assert any("quant decision watchlist" in i.value for i in app.info)
+
+
+def test_stale_review_warning_is_translated(tmp_path, monkeypatch):
+    warning = "technology LOW: review_date 2026-01-02 is 354 days old"
+    app = run_app(tmp_path, monkeypatch, with_report=True, leader_review_warnings=[warning])
+    assert any("technology LOW：复核日期 2026-01-02，已过 354 天" in w.value for w in app.warning)

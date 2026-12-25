@@ -9,6 +9,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import Field, model_validator
 
+from quant_system.decision.daily_summary import _hint
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.domain.models import StrictModel
 from quant_system.universe.config import (
@@ -79,6 +80,7 @@ class DigestMarket(StrictModel):
     vix: DigestValue = Field(default_factory=DigestValue)
     technical_score: DigestValue = Field(default_factory=DigestValue)
     regime: str = "UNKNOWN"
+    regime_inputs: dict[str, Any] = Field(default_factory=dict)
     benchmark_scores: dict[str, DigestValue] = Field(default_factory=dict)
     benchmark_details: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
@@ -96,6 +98,7 @@ class DailyDigest(StrictModel):
     data_health: dict[str, Any] = Field(default_factory=dict)
     research: dict[str, Any] = Field(default_factory=dict)
     panic_reentry: dict[str, Any] = Field(default_factory=dict)  # simulated, separate section
+    positions: dict[str, Any] = Field(default_factory=dict)  # {} means not checked
     artifacts: dict[str, str] = Field(default_factory=dict)
     status: str = "DEGRADED"
     blocked_reasons: tuple[str, ...] = ()
@@ -297,6 +300,37 @@ def _score_details(state):
     }
 
 
+def digest_positions(report):
+    """Whitelisted position check: the digest never carries shares, cost, prices or PnL."""
+    if not report:
+        return {}
+    return {
+        "checked_session": report["metadata"]["as_of"],
+        "counts": {
+            key: report["counts"][key]
+            for key in ("open_position_count", "action_required_count", "hold_count")
+        },
+        "market_regime": report["metadata"]["market_regime"],
+        "rows": [
+            {
+                "symbol": row["symbol"],
+                "action": row["recommended_action"],
+                "reason": row["primary_reason"],
+                "hint": _short_hint(row),
+            }
+            for row in report["positions"]
+        ],
+    }
+
+
+def _short_hint(row):
+    """The dashboard's hint with only the first three unchecked sessions."""
+    unchecked = row.get("unchecked_sessions") or []
+    if len(unchecked) <= 3:
+        return _hint(row)
+    return f"{_hint(row | {'unchecked_sessions': unchecked[:3]})} 等 {len(unchecked)} 天"
+
+
 def classify_digest_entry(candidate, assessment, *, premarket, now, gate_reports=()):
     from quant_system.decision.gates import current_gate_decision
 
@@ -458,6 +492,7 @@ def build_daily_digest(*, config, scope, metadata, premarket, states, now, gate_
             benchmark_scores=benchmarks,
             benchmark_details={s: _score_details(states.get(s, {})) for s in benchmarks},
             regime=premarket.get("portfolio_posture", {}).get("market_regime", "UNKNOWN"),
+            regime_inputs=premarket.get("regime_inputs", {}),
         ),
         coverage=scope.coverage,
         stocks=tuple(stocks),

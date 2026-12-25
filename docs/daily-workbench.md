@@ -116,6 +116,9 @@ Or call the canonical CLI directly:
 quant decision daily-workbench --date 2026-08-07 --no-news-risk
 ```
 
+`data/reports/daily/latest.md` and `<date>.md` are the short digest (can I buy, positions,
+data, rankings, candidates); the full evidence stays in `<date>/<run_id>/digest.md`.
+
 The runner uses one shared `run_id` and writes all core reports into one
 directory:
 
@@ -148,7 +151,7 @@ python scripts/run_daily_workbench.py --date 2026-08-07
 ```
 
 News is provider-rate-limited and budgeted by `configs/sources/news.yaml`. If no
-news has been fetched, the dashboard's `News` tab will show an empty local-news
+news has been fetched, the dashboard's `新闻 (News)` tab will show an empty local-news
 state rather than inventing summaries.
 
 ## Occasional 2x leveraged ETF overlay strategy
@@ -308,12 +311,12 @@ tabs are:
 - `今日结论` (first tab): whether the data can be trusted, which positions need
   attention, and existing reminders. Read-only; it creates no signal and shows
   unknown as unknown.
-- `Candidates overview`: daily index summary and next steps.
-- `Candidates`: premarket and calibration candidates.
-- `Research`: manual research list and buckets.
-- `News`: local point-in-time news articles and SEC/company events for report
+- `候选概览 (Candidates overview)`: daily index summary and next steps.
+- `候选股 (Candidates)`: premarket and calibration candidates.
+- `研究名单 (Research)`: manual research list and buckets.
+- `新闻 (News)`: local point-in-time news articles and SEC/company events for report
   symbols.
-- `2x Overlay`: concrete 2x products plus generic risk-on leverage watch rows.
-- `Portfolio`: manual position checks.
-- `Reports`: Markdown artifacts.
-- `Data Health`: report metadata and quality artifacts.
+- `2x 杠杆 (2x Overlay)`: concrete 2x products plus generic risk-on leverage watch rows.
+- `持仓 (Portfolio)`: manual position checks.
+- `报告 (Reports)`: Markdown artifacts.
+- `数据检查 (Data Health)`: report metadata and quality artifacts.

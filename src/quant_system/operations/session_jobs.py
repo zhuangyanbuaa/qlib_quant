@@ -354,7 +354,12 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                         state.finish(key, "DONE" if completed else "FAILED", output)
                         job = state.job(key, window["signal_session"].isoformat(), now)
                     output = json.loads(job["result_json"])
-                    if output and not kind.startswith("snapshot_"):
+                    delivery_key = f"{key}|{destination}|{job['attempts']}"
+                    if (
+                        output
+                        and not kind.startswith("snapshot_")
+                        and not state.has_bundle(delivery_key)
+                    ):
                         pages = session_notification_pages(
                             output, window, max_units=_page_budget(config)
                         )
@@ -367,7 +372,7 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                             if until and expires is not None:
                                 expires = min(expires, datetime.fromisoformat(until))
                         state.enqueue_pages(
-                            f"{key}|{destination}|{job['attempts']}",
+                            delivery_key,
                             destination,
                             redact_pages(pages, settings),
                             now,

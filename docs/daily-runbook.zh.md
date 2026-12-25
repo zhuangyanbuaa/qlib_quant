@@ -524,14 +524,14 @@ streamlit run apps/decision_dashboard.py
 dashboard 会展示：
 
 - `今日结论`（第一个标签）：数据能否信任、持仓有无要处理的、现有提醒（只读，不产生新信号）；
-- `Candidates overview`：当天 `daily_index` 摘要和下一步；
-- `Candidates`：盘前候选和 calibration candidates；
-- `Research`：更宽的人工研究列表；
-- `News`：本地 Parquet 里已经存在的 point-in-time 新闻和 SEC/company events；
-- `2x Overlay`：具体 2x 产品和 generic risk-on leverage watch；
-- `Portfolio`：人工持仓检查；
-- `Reports`：当天生成的 Markdown 报告；
-- `Data Health`：报告元数据和数据质量上下文。
+- `候选概览`：当天 `daily_index` 摘要和下一步；
+- `候选股`：盘前候选和 calibration candidates；
+- `研究名单`：更宽的人工研究列表；
+- `新闻`：本地 Parquet 里已经存在的 point-in-time 新闻和 SEC/company events；
+- `2x 杠杆`：具体 2x 产品和 generic risk-on leverage watch；
+- `持仓`：人工持仓检查；
+- `报告`：当天生成的 Markdown 报告；
+- `数据检查`：报告元数据和数据质量上下文。
 
 停止 dashboard：
 
@@ -715,7 +715,7 @@ python scripts/run_daily_workbench.py --no-news-risk
 PYTHONPATH=src .venv/bin/python -m quant_system --help
 ```
 
-### dashboard 的 News tab 是空的
+### dashboard 的“新闻”标签是空的
 
 这通常说明当天报告涉及的 symbol 在当前 cutoff 前没有本地 news/events。
 
@@ -814,12 +814,16 @@ Phase A 已接入完整关注池、结构化 digest 和市场指标的存储/查
 
 固定阅读目录为 `data/reports/daily/`（相对于配置的 data_dir）：
 
-- `latest.md`：最新 live 阅读版；阻断时显示暂停建议和最近成功报告链接。
-- `YYYY-MM-DD.md`：以信号交易日命名的当日阅读版，保留之前各日期。
+- `latest.md`：最新 live 短版；阻断时显示暂停建议和最近成功报告链接。
+- `YYYY-MM-DD.md`：以信号交易日命名的当日短版，保留之前各日期。
 - `YYYY-MM-DD/<run_id>/digest.md` 与 `digest.json`：该次运行的完整证据，后续不覆盖。
 
-Markdown 包含市场三项、全部板块/主题、全量关注股的评分贡献和未入选原因、规则检查、
-新闻与模型状态、计划价格、门禁时效、数据来源及完整 LLM prompt。
+短版只有标题、时间、摘要、候选/待确认计划表、恐慌小节和全文链接。摘要依次回答：
+能不能买（红灯写明原因）、持仓（来自交易日志的离场检查，不含股数和价格；没有持仓不等于
+券商账户为空；replay 不填，显示未检查；未核对交易日只列前 3 个）、数据（当天的问题与长期
+未接入分开列；降级只因长期未接入时写“今天没有新问题”，只有未降级且三块齐全无问题才写“正常”），然后是大盘、板块/主题最强最弱各
+3 个、候选、未通过原因和关注覆盖。全文 `digest.md` 包含全部板块/主题、全量关注股的评分
+贡献和未入选原因、规则检查、新闻与模型状态、计划价格、门禁时效、数据来源及完整 LLM prompt。
 同日盘前计划、研究回填、T+30/T+60 门禁会生成新版本并更新阅读入口；历史 replay
 只保存 run 级文件。旧计划的迟到更新不会覆盖较新的计划；有效门禁按报告评估时点
 判断，并明确有效期限，不表示已下单或成交，阅读静态文件时仍须核对日期和有效期。
@@ -829,8 +833,7 @@ Markdown 包含市场三项、全部板块/主题、全量关注股的评分贡�
 后导入的一批不会清空先前批次。旧 v1 研究包仍可导入。人工研究可以提示风险或否决，
 不能把新闻覆盖认证为 LOW，也不能放行门禁。
 
-Telegram 已接入同一 digest：大盘三项、11 个行业 ETF、主题代理与入场筛选结果，
-正常推送不再重复目录和 prompt 路径。收盘、盘前刷新及门禁通知使用对应版本，
+Telegram 推送与短版开头是同一份摘要，不含目录和 prompt 路径。收盘、盘前刷新及门禁通知使用对应版本，
 门禁更新另列股票、技术分与检查状态。研究分数不等于交易许可。
 
 长名单按完整股票行分页，默认每页至多 3800 个 UTF-16 单位，含信号日、短 run ID

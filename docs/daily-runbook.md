@@ -136,14 +136,14 @@ streamlit run apps/decision_dashboard.py
 What it shows:
 
 - `今日结论` (first tab): data blocks, positions needing attention, and existing reminders (read-only, no new signals);
-- `Candidates overview`: `daily_index` summary and next manual steps;
-- `Candidates`: premarket and calibration candidates;
-- `Research`: wider manual research list;
-- `News`: local point-in-time news already stored in Parquet;
-- `2x Overlay`: concrete 2x products plus generic risk-on leverage watch rows;
-- `Portfolio`: manual position checks;
-- `Reports`: generated Markdown artifacts;
-- `Data Health`: report metadata and quality context.
+- `候选概览 (Candidates overview)`: `daily_index` summary and next manual steps;
+- `候选股 (Candidates)`: premarket and calibration candidates;
+- `研究名单 (Research)`: wider manual research list;
+- `新闻 (News)`: local point-in-time news already stored in Parquet;
+- `2x 杠杆 (2x Overlay)`: concrete 2x products plus generic risk-on leverage watch rows;
+- `持仓 (Portfolio)`: manual position checks;
+- `报告 (Reports)`: generated Markdown artifacts;
+- `数据检查 (Data Health)`: report metadata and quality context.
 
 Stop it with `Ctrl-C` in the terminal where Streamlit is running.
 
@@ -303,7 +303,7 @@ python scripts/run_daily_workbench.py --no-news-risk
 PYTHONPATH=src .venv/bin/python -m quant_system --help
 ```
 
-### Empty dashboard News tab
+### Empty dashboard 新闻 (News) tab
 
 This means no local news/events were found for the report symbols and cutoff.
 Run `quant data update-news --symbols ...` first, then rerun the workbench with

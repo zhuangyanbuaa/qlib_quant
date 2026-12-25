@@ -539,6 +539,18 @@ Imports merge latest reviews per symbol, preserve negative evidence, and do not 
 provider coverage. v1 packages/results remain accepted with their actual prompt version
 retained in source metadata. Combined report aggregation is `per-symbol-reviewed-v2`.
 
+### Digest opening and reading entries (2026-12-25)
+
+`digest.json` adds two display-only fields; older files load with `{}`. `positions` is
+`{checked_session, counts, market_regime, rows[{symbol, action, reason, hint}]}` — never
+shares, cost, prices or PnL; `{}` means not checked (blocked, replayed-without-check or old
+report), and revisions repeat the parent's check. Only live publications fill it, and `hint`
+lists at most the first three unchecked sessions. The data line says 正常 only when the report
+is not DEGRADED; a report degraded only by never-connected sources says 今天没有新问题.
+`market.regime_inputs` (also in premarket
+JSON) is `{symbol, close, ma200, ma50_slope20, ma50_slope20_floor}`, NaN stored as null.
+`<signal_session>.md` and `latest.md` are the short form; `digest.md` keeps the full evidence.
+
 ### Phase C notification and delivery contract
 
 `operations/digest_notifications.py` renders the same schema-2 digest as Markdown.
@@ -555,7 +567,9 @@ can show the same stock checks without mistaking preopen KEEP for entry permissi
 
 `telegram_outbox` has additive `bundle_key`, `part_index`, `total_parts`, and `expires_at`
 columns. Existing rows migrate as single-part bundles. All pages enqueue transactionally;
-changing text/count/destination under an existing key is rejected. A legacy single-message
+changing text/count/destination under an existing key is rejected. Schedulers check the
+outbox first and do not re-render a bundle that is already queued, so renderer upgrades
+never conflict with or resend it. A legacy single-message
 key suppresses new multipart copies of the same notification. Pages are sent in insertion
 order, at most five attempts per delivery invocation. A non-SENT page blocks subsequent
 pages in its bundle. Interrupted SENDING becomes UNKNOWN and is not automatically resent.

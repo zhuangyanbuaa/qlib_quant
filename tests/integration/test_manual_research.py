@@ -412,3 +412,18 @@ def test_cli_import_and_combine_manual_research_and_error_status(research_contex
         assert rejected.exit_code == 2 and json.loads(rejected.stdout)["status"] == "REJECTED"
     finally:
         get_settings.cache_clear()
+
+
+def test_replay_never_reports_todays_journal_as_the_replayed_positions(tmp_path):
+    settings, kwargs = context(tmp_path)
+    report = run_daily_pipeline(
+        settings,
+        mode="replay",
+        manual_news=True,
+        price_service=Service(),
+        news_service=Service(crash=True),
+        **kwargs,
+    )
+    daily = json.loads(Path(report["report_path"]).read_text())
+    assert daily["components"]["positions"]["status"] != "SKIPPED"
+    assert daily["digest"]["positions"] == {}
