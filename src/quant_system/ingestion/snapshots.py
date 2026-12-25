@@ -30,6 +30,7 @@ def create_price_snapshot(
     symbols: tuple[str, ...],
     *,
     start: date,
+    end: date | None = None,
     now_utc: datetime | None = None,
     run_id: UUID | None = None,
 ) -> tuple[Path, dict[str, object]]:
@@ -40,9 +41,15 @@ def create_price_snapshot(
     requested = tuple(sorted({s.strip().upper() for s in symbols if s.strip()}))
     if not requested:
         raise ValueError("at least one symbol is required")
-    end = service.clock.latest_completed_session(started_at)
+    latest = service.clock.latest_completed_session(started_at)
+    if end is None:
+        end = latest
+    elif end > latest:
+        raise ValueError("end is later than the latest completed session")
+    elif not service.clock.calendar.is_session(pd.Timestamp(end)):
+        raise ValueError(f"end is not an NYSE session: {end.isoformat()}")
     if start > end:
-        raise ValueError("start is later than the latest completed session")
+        raise ValueError("start is later than end")
     batches = service._build_batches(requested, {}, dict.fromkeys(requested, start))
     results, failed = service._fetch_batches(batches, end)
     warnings: dict[str, str] = {}

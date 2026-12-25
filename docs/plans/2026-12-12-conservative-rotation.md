@@ -1,10 +1,12 @@
 # Conservative right-side system: trend first, exits first, then sectors and stocks
 
-Status: draft v3.1 (2026-12-19). This version folds in the v3 cross-review (Sonnet, effort high,
+Status: v3.1 (2026-12-19), **approved by the user 2026-12-25** with D1-D4 as written. This version folds in the v3 cross-review (Sonnet, effort high,
 2026-12-12; 30 findings), the display and options decisions of 2026-12-12, and a code-vs-plan
 check of 2026-12-19, and the v3.1 cross-review (gpt-6.1-sol, 2026-12-19, two rounds; 9 + 3
-findings, all absorbed). Finding numbers `[#n]` refer to the v3 review. As of 2026-12-24 the R0,
-R1.1 / R1.2 and B1 / B3 / B5 code is merged; **no research run or checkpoint has been done**.
+findings, all absorbed). Finding numbers `[#n]` refer to the v3 review. The R0,
+R1.1 / R1.2 and B1 / B3 / B5 code is merged. **Checkpoint R0 is done; Checkpoint R1 failed
+(2026-12-25), so Track A is stopped.** The standalone gate check also failed
+([amendment](2026-12-25-gate-check.md)).
 Predecessor: `2026-12-03-right-side-structure.md`
 (trend_pullback FAIL, levels FAIL, panic re-entry reference-only).
 
@@ -37,7 +39,7 @@ Predecessor: `2026-12-03-right-side-structure.md`
 - Sentiment: price-derived indicators may enter rules after testing; survey indicators are display
   only.
 
-## Defaults chosen in v3.1 (user may override before R1)
+## Defaults chosen in v3.1 (approved 2026-12-25)
 
 - D1 Sector ETF set (12) = the routing map `configs/strategy/sector_signal_map.yaml`: SOXX, XLK,
   VOX, XLY, XLP, XLV, XLF, XLI, XLE, XLU, XLB, VNQ. Reason: XLC (2018-06) and XLRE (2015-10) do not
@@ -117,15 +119,14 @@ results are pasted back into this plan.
 
 ## Phase R0 — Foundations (no research results)
 
-Status 2026-12-24: R0.1-R0.6, R1.1 / R1.2 and B1 / B3 / B5 code and unit tests are merged from
-`copilot/rotation-r0`. Checkpoint R0 (data gate, seam check, backfill), the R1 research run and
-Checkpoint R1 are still open.
+Status 2026-12-25: R0.1-R0.6, R1.1 / R1.2 and B1 / B3 / B5 code and unit tests are merged from
+`copilot/rotation-r0`. Checkpoint R0 is done (result below).
 
 R0.1 Layer boundaries (done). `tests/unit/test_layer_boundaries.py` uses a per-layer ban map:
 `strategy` and `features` must not import `decision`; `ingestion` may not import `strategy` /
 `decision`.
 
-R0.2 Data (symbols done; backfill open). Fetched through the existing Yahoo path (no new provider):
+R0.2 Data (done 2026-12-25). Fetched through the existing Yahoo path (no new provider):
 `SOXL`, `SOXS`, `^VIX3M`, `HYG`, `IEF`, `SOXX`, `VOX`, `VNQ` (D1). They are `group: market` or
 theme `proxies` in `configs/reports/daily_digest.yaml`, **not** `default_symbols` in
 `configs/sources/prices.yaml`. `rotation_leaders.yaml` members are Futu watchlist rows and are
@@ -205,10 +206,26 @@ R0.6 Universe files (done).
 **Checkpoint R0:** snapshot ID, data gate table (first date, zero-OHLC share, split check per new
 symbol), G2 kept or dropped, seam sensitivity result.
 
+**Checkpoint R0 result (2026-12-25; data ready for R1, live input path blocked):**
+([execution plan](2026-12-25-r0-data-checkpoint.md); full report in `data/reports/data_gate/<id>/`)
+- Snapshot `5ec6e4a2-881a-48d9-a28a-39d4bfe95b8f`: 73 symbols, 2009-01-02..2026-12-23, 328,136 rows, adapter-6.
+  It ends one session early because Yahoo returned zero open/high/low for ^VIX on 2026-12-24.
+- Data gate: no missing session and no bad bar in any symbol. New symbols: HYG, IEF, ^VIX3M, SOXX,
+  VOX, VNQ start 2009-01-02; SOXL, SOXS start 2010-03-11 (inception). Zero-OHLC share 0.
+- Splits: SOXL 2 and SOXS 10 recorded, all continuous (|1-day return| < 50%). SOXS 2011-02-24 and
+  2013-08-20 come from Yahoo only, not checked against an issuer notice.
+- **G2 is kept** (^VIX3M starts before 2010-03-01).
+- Dev availability of ranks, rank change, breadth, G1 and G2: 100% of sessions. Before adapter-6 it
+  was 34% for ranks: float rounding (~1e-16) made the adapter drop valid bars.
+- Seam: 2,208 sessions differ in some rule input, 112 of them by value (52 in 2021, 60 in 2026, 36
+  of the last 60 sessions), the rest because old raw bars are missing (2009-2019). Largest
+  `return126` gap 1.8 pp (XLP, 2026-12-23). **R4 gate and rotation code stays blocked until an
+  amendment defines the live input path.** R1 / R2 research reads the snapshot and is unaffected.
+
 ## Phase R1 — Exit rules (highest value, independent of entry edge)
 
-Status 2026-12-24: R1.1 and R1.2 code is merged. The research run, R1.3, Checkpoint R1 and R1.4
-are not done.
+Status 2026-12-25: R1.1 and R1.2 done, Checkpoint R1 **FAIL** (result below). R1.3 and R1.4 are not
+started.
 
 R1.1 `strategy/exits.py`, pure functions, close-based, `atr20`. Candidates (4 + 2 controls):
 - `chandelier_3`, `chandelier_4`: exit when close < highest close since entry − k × current atr20.
@@ -254,6 +271,31 @@ R1.3 MU 2026 illustration (see discipline). Printed after the selection is recor
 **Checkpoint R1:** table + chosen rule. If none pass: stop Track A, positions keep today's exits,
 report; Track B may continue. [#24]
 
+**Checkpoint R1 result (2026-12-25): FAIL, no rule passes. Track A stops.**
+Snapshot `5ec6e4a2-881a-48d9-a28a-39d4bfe95b8f`, unchanged criteria and parameters, first and only run; report in
+`data/reports/exit_study/<id>/`. An independent re-implementation (no project imports) gives the
+same table.
+
+| Population | Rule | max DD ratio (≤ 0.75) | CAGR shortfall pp (≤ 2.0) | MAR | E1 + hold_252 MAR | Episodes |
+|---|---|---|---|---|---|---|
+| ETFs 14/14 | chandelier_3 | 0.672 | 9.88 | 0.157 | 0.358 | robust |
+| | chandelier_4 | 0.679 | 9.07 | 0.212 | 0.358 | robust |
+| | ma50_break | 0.755 | 12.02 | 0.097 | 0.358 | not robust |
+| | profit_lock | 0.763 | 9.65 | 0.150 | 0.358 | not robust |
+| Basket B 25/25 | chandelier_3 | 0.663 | 5.90 | 0.064 | 0.192 | robust |
+| | chandelier_4 | 0.627 | 6.67 | 0.096 | 0.192 | robust |
+| | ma50_break | 0.631 | 6.96 | 0.057 | 0.192 | robust |
+| | profit_lock | 0.678 | 5.01 | 0.073 | 0.192 | robust |
+
+- Most rules cut drawdown by about a third but cost 5-12 pp of return a year; every rule has a lower
+  MAR than simply holding 252 sessions. No rule is near the return or MAR criterion.
+- The `hold_5` control (the horizon of today's time exit) is the worst: median CAGR below 0 in both
+  populations. This is with E1 entries, so it does not judge buy_the_dip itself.
+- Limits: 2010-2020 was mostly a rising market, cash earns 0%, the system waits for E1 to re-enter,
+  and the baskets were picked with hindsight.
+- Consequences: R1.3, R1.4, R2, R2b, R3 and R4 are not started. The trailing exit for `unknown` /
+  `manual` / `mixed` positions is not enabled. No parameter is retuned on this sample.
+
 R1.4 (after R1 passes) `decision/positions.py`:
 - `strategy == buy_the_dip` positions keep today's exits unchanged (low / high touch, 5-session
   time exit). Every other position (`unknown`, `manual`, `mixed`, new strategies) gets the chosen
@@ -276,6 +318,9 @@ R1.4 (after R1 passes) `decision/positions.py`:
   position unchanged, `mixed` position gets the trail.
 
 ## Phase R2 — Trend gates + sector ETF rotation
+
+**Gate check result (2026-12-25, user-approved amendment after R1): FAIL** for `index_timing` (SPY,
+QQQ) and `soxx_timing`; see [2026-12-25-gate-check](2026-12-25-gate-check.md).
 
 R2.1 `strategy/trend_gate.py`. Raw conditions:
 - **Market gate (SPY):** UP raw = close > MA200 and `ma200_slope20` > 0 and breadth ≥ 50%.
@@ -360,7 +405,7 @@ monthly rebalance, only while the market gate is UP with inputs available) is ev
 the same criteria 1-5. It replaces ranks in R3 / R4 only if it passes; otherwise the ranked system
 is kept, labelled "ranks add no measured value".
 
-Fallback details (**pending user approval with v3.1**):
+Fallback details (approved by the user 2026-12-25):
 - Rebalance date = the last session of each month; judged on its close, filled at the next open.
 - ETF exit, sell at the next open: at a rebalance the ETF no longer meets the conditions; or on
   **any session's close** the market gate has left UP (checked daily, not only at month end). Once out, it is bought again only at the next rebalance date, even if the
@@ -549,7 +594,7 @@ re-entry rules, rebound-catching rules in a DOWN state, new data providers outsi
 
 ## Implementation order (development machine, code + unit tests only)
 
-1. R0 code: done. Open: Checkpoint R0 on the data device.
+1. R0: done, including Checkpoint R0 (2026-12-25).
 2. R1 code (`trend_entry.py`, `exits.py`, `exit_study.py`, CLI, tests): merged. Open: the research
    run on the data device and Checkpoint R1.
 3. R2, R2b, R3 code only after the previous checkpoint is reported. R1.4 only after Checkpoint R1.
@@ -558,10 +603,9 @@ re-entry rules, rebound-catching rules in a DOWN state, new data providers outsi
 
 ## User actions needed
 
-- Approve v3.1 after its cross-review; confirm or override D1-D4. Also **pending approval with
-  v3.1**: the fallback details under R2.3, and how the conclusion page renders `unknown` /
-  `manual` / `mixed` positions (trailing exit per R1.4).
-- On the data device: backfill (R0.2), build the snapshot, report the data gate table.
+- ~~Approve v3.1 with D1-D4, the fallback details under R2.3, and the trailing exit for `unknown` /
+  `manual` / `mixed` positions.~~ Approved 2026-12-25.
+- ~~On the data device: backfill (R0.2), build the snapshot, report the data gate table.~~ Done 2026-12-25.
 - `.env`: `QUANT_FRED_API_KEY` (B1), `QUANT_SEC_USER_AGENT` (earnings dates).
 - ~~Fill `rotation_leaders.yaml` (8 semis, 3 per other sector).~~ Done 2026-12-23
   (`configs/universe/rotation_leaders.yaml`, review_date 2026-12-22).
@@ -599,7 +643,7 @@ per tab).
   `generated_at_utc`, `gate_variant`, input stale status per symbol, gate states with days in
   state, `actions[]`, `alerts[]`.
 - Each action: `action`, `symbol`, `strategy` (per R1.4 only `buy_the_dip` keeps the old exits; `unknown`, `manual` and `mixed`
-  render as trailing-exit positions, e.g. "来源未知（移动止损）"; **pending user approval with v3.1**),
+  render as trailing-exit positions, e.g. "来源未知（移动止损）"; approved by the user 2026-12-25),
   `reason_code` + params (enum, e.g. `TRAIL_BREAK`, `ROTATION_ENTRY`; page renders text from the
   code), `signal_session`, `earliest_order_session`, `earliest_order_time_utc` (existing names,
   premarket.py:211-235, from `NyseSessionClock.session_open_utc`), `execution_gate`

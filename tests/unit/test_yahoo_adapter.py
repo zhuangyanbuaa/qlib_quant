@@ -1,8 +1,11 @@
-from datetime import date
+from dataclasses import asdict
+from datetime import UTC, date, datetime
+from uuid import uuid4
 
 import pandas as pd
 import pytest
 
+from quant_system.domain.models import DailyPrice
 from quant_system.ingestion.yahoo import YahooFinancePriceAdapter
 
 
@@ -92,7 +95,7 @@ def test_adapter_rejects_tiny_ohlc_violations_before_domain_validation(column, v
 def test_adapter_version_records_normalization_revision(monkeypatch) -> None:
     monkeypatch.setattr("quant_system.ingestion.yahoo.version", lambda _package: "1.2.3")
 
-    assert YahooFinancePriceAdapter().version == "yfinance-1.2.3/adapter-5"
+    assert YahooFinancePriceAdapter().version == "yfinance-1.2.3/adapter-6"
 
 
 def test_padded_symbol_is_empty_and_action_only_is_separate():
@@ -158,3 +161,45 @@ def test_index_non_nyse_session_does_not_abort_other_symbols():
         (symbol, day) for symbol in ("^VIX", "XLK") for day in (date(2026, 4, 2), date(2026, 4, 6))
     }
     assert "dropped_non_nyse_session_rows:1" in result.warnings["^VIX"]
+
+
+def fetch_one_bar(open_, high, low, close):
+    frame = make_download_frame().iloc[:1].copy()
+    for column, value in (("Open", open_), ("High", high), ("Low", low), ("Close", close)):
+        frame.loc[:, ("AAPL", column)] = value
+    result = YahooFinancePriceAdapter(download=lambda *_args, **_kwargs: frame).fetch_daily(
+        ("AAPL", "MSFT"), start=date(2026, 6, 26), end_exclusive=date(2026, 6, 30)
+    )
+    return [bar for bar in result.bars if bar.symbol == "AAPL"]
+
+
+@pytest.mark.parametrize(
+    "open_,high,low,close",
+    [
+        # One ulp short, the size seen after auto_adjust.
+        (100.0, 102.34567890123455, 99.0, 102.34567890123456),
+        (100.0, 103.0, 99.123456789012359, 99.123456789012345),
+        # SOXS back-adjusted prices: absolute error grows with the price.
+        (300_000.0, 345_678.90123456, 299_000.0, 345_678.90123462),
+        (345_678.90123456, 350_000.0, 345_678.90123462, 346_000.0),
+    ],
+)
+def test_adapter_keeps_bars_with_rounding_error(open_, high, low, close) -> None:
+    assert high < max(open_, close) or low > min(open_, close)  # the fixture is really off
+    (bar,) = fetch_one_bar(open_, high, low, close)
+    assert bar.high == max(high, open_, close) and bar.low == min(low, open_, close)
+    assert (bar.open, bar.close) == (open_, close)
+    stamp = datetime(2026, 6, 26, 21, tzinfo=UTC)
+    DailyPrice(
+        **{k: v for k, v in asdict(bar).items() if k not in ("quality_flags", "session_date")},
+        session_date_ny=bar.session_date,
+        source="t", source_version="1",
+        timestamp_utc=stamp, fetched_at_utc=stamp, available_at_utc=stamp,
+        ingestion_run_id=uuid4(),
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("field", ["high", "low"])
+def test_adapter_rejects_violation_just_above_tolerance(field) -> None:
+    high, low = (102.0 * (1 - 3e-12), 99.0) if field == "high" else (103.0, 100.0 * (1 + 3e-12))
+    assert fetch_one_bar(100.0, high, low, 102.0) == []
