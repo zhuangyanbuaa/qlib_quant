@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -25,6 +25,7 @@ SRC_ROOT = PROJECT_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from quant_system.board.market_snapshot import SNAPSHOT_SYMBOLS, market_snapshot  # noqa: E402
 from quant_system.decision.daily_summary import load_daily_summary, read_journal  # noqa: E402
 from quant_system.decision.labels import COLUMNS, TEXT, label  # noqa: E402
 from quant_system.domain.clocks import NyseSessionClock  # noqa: E402
@@ -375,6 +376,11 @@ def _render_daily_summary(data_root: Path, selected_date: str) -> None:
     if summary["skipped"]:
         st.caption("跳过无法读取的文件：" + "、".join(summary["skipped"]))
 
+    try:
+        _render_market_snapshot(data_root, selected_date)
+    except Exception as error:  # positions below must still render
+        st.warning(f"重要指标读取失败，状态未知：{type(error).__name__}")
+
     positions = summary["positions"]
     st.subheader("持仓")
     if check := positions["check"]:
@@ -422,6 +428,55 @@ def _render_daily_summary(data_root: Path, selected_date: str) -> None:
     for reason in data["degraded_reasons"]:
         name, found, code = reason.partition("不可用：")
         st.write(f"降级原因：{name}{found}{label(code)}")
+
+
+@st.cache_data(ttl=300, show_spinner="正在读取日线数据…")  # reading all price files takes seconds
+def _load_market_snapshot(data_root: Path, selected_date: str) -> list[dict[str, Any]]:
+    session = date.fromisoformat(selected_date)
+    start = session - timedelta(days=14)
+    sessions = NyseSessionClock().calendar.sessions_in_range(start, session).tz_localize(None)
+    # Private database, as in _load_local_news.
+    with TemporaryDirectory() as scratch, DuckDBAnalytics(
+        Path(scratch) / "prices.duckdb", ParquetRepository(data_root).daily_prices_root
+    ) as analytics:
+        analytics.refresh_views()
+        prices = analytics.query_price_history(
+            SNAPSHOT_SYMBOLS,
+            start_date=start,
+            end_date=session,
+            cutoff_utc=_news_cutoff(selected_date),
+        )
+    return market_snapshot(prices, sessions)
+
+
+def _render_market_snapshot(data_root: Path, selected_date: str) -> None:
+    st.subheader("重要指标（收盘）")
+    rows = _load_market_snapshot(data_root, selected_date)
+    st.caption(f"{selected_date} 收盘，与前一交易日相比；仅供查看，不影响买入规则")
+    formats = {
+        "percent": ("{:,.2f}", "{:+.2f}%"),
+        "points": ("{:.2f}", "{:+.2f} 点"),
+        "ratio": ("{:.3f}", "{:+.3f}"),
+        "rate": ("{:.3f}", "{:+.3f}"),
+    }
+    for group in (rows[:4], rows[4:]):
+        for row, column in zip(group, st.columns(4), strict=False):
+            value, change = formats[row["unit"]]
+            column.metric(
+                row["name"],
+                "暂无数据" if row["value"] is None else value.format(row["value"]),
+                None if row["change"] is None else change.format(row["change"]),
+                delta_color="off",  # red means up in Futu but down here, so use neither
+            )
+            if row["stale"]:
+                column.caption(f"旧值，数据日 {row['as_of']}")
+            elif row["price_break"]:
+                column.caption("疑似拆股造成的价格断层，不算涨跌")
+            elif row["value"] is not None and row["change"] is None:
+                column.caption("缺前一日数据，不算涨跌")
+    vix = next(row for row in rows if row["symbol"] == "^VIX" and row["divisor"] is None)
+    if vix["value"] is not None and vix["value"] > 30:
+        st.warning(f"VIX 高于 30，开始关注（{vix['as_of']} 收盘）；仅提醒，不是买入信号")
 
 
 def _render_summary_risk(risk: dict[str, Any]) -> None:

@@ -20,7 +20,7 @@ from quant_system.decision.journal import _parse_utc, reconstruct_open_positions
 from quant_system.domain.clocks import NyseSessionClock
 
 NOTE = (
-    "只汇总已有报告，不构成买卖建议。R1 移动出场规则和大盘开关检验未通过，未启用；"
+    "汇总已有报告和本地日线指标，不构成买卖建议。R1 移动出场规则和大盘开关检验未通过，未启用；"
     "现行止损、目标和到期检查照常。"
 )
 UNKNOWN = "未知"
