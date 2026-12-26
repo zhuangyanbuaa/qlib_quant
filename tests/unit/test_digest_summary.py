@@ -332,3 +332,25 @@ def test_panic_section_is_chinese_with_codes_and_no_trailing_separators():
     rows = [line for line in lines if line.startswith("- AAA")]
     assert rows[0].endswith("回合 2026-06-20 模拟持有（holding）")
     assert rows[1].endswith("模拟持有（holding），批次 1，止损（stop）")
+
+
+@pytest.mark.parametrize(
+    ("status", "value", "shown"),
+    [
+        ("AVAILABLE", 30.01, True),
+        ("AVAILABLE", 30, False),
+        ("AVAILABLE", 14.8, False),
+        ("STALE", 35, True),
+        ("UNAVAILABLE", None, False),
+    ],
+)
+def test_vix_above_30_adds_a_reminder_that_does_not_change_the_answer(status, value, shown):
+    vix = DigestValue(status=status, value=value, reason="" if value else "missing")
+    text = summary(market=DigestMarket(vix=vix))
+    assert ("VIX 高于 30，开始关注" in text) is shown
+    assert ("旧值，先核对" in text) is (status == "STALE")
+    assert buy_line(market=DigestMarket(vix=vix)) == buy_line(market=DigestMarket())
+    blocked = summary(
+        market=DigestMarket(vix=vix), status="BLOCKED", blocked_reasons=("bad_price",)
+    )
+    assert ("VIX 高于 30，开始关注" in blocked) is shown

@@ -310,6 +310,14 @@ def stock_reason(stock):
     return label(stock.reason)
 
 
+def _vix_alert(vix):
+    """Display only: no gate or strategy reads this."""
+    if vix.value is None or vix.value <= 30:
+        return []
+    stale = "（旧值，先核对最新数据）" if vix.status == "STALE" else ""
+    return [f"⚠️ VIX 高于 30，开始关注{stale}；仅提醒，不是买入信号"]
+
+
 def render_digest_summary(digest):
     """The opening of the reading entries and of Telegram: can I buy, positions, data."""
     value = DailyDigest.model_validate(digest) if isinstance(digest, dict) else digest
@@ -327,7 +335,7 @@ def render_digest_summary(digest):
     ]
     if value.status in {"BLOCKED", "FAILED"}:
         first, *rest = value.blocked_reasons or ("原因未记录",)
-        return "\n".join([*lines, f"数据：{first}", *rest])
+        return "\n".join([*lines, f"数据：{first}", *rest, *_vix_alert(value.market.vix)])
     cnn = value.market.cnn_fear_greed
     lines += [
         _data_line(value, states["UNAVAILABLE"]),
@@ -337,6 +345,7 @@ def render_digest_summary(digest):
         f"｜市场状态：{label(value.market.regime)}",
         f"VIX：{_score(value.market.vix)}｜CNN 恐惧与贪婪："
         + ("未接入" if cnn.reason == "no_observation_before_cutoff" else _points(cnn)),
+        *_vix_alert(value.market.vix),
         "",
         "🏭 板块（技术分，满分 100）",
         *_ranking_lines(value.sectors, "sector", ""),
@@ -968,7 +977,7 @@ def refresh_digest_after_event(*, report_root, premarket_path, event, kind):
         "stocks": [s.model_dump(mode="json") for s in stocks],
         "event": event,
         "blocked": blocked,
-        "render": 2,  # pre-upgrade files of the same event are immutable, so take a new run id
+        "render": 3,  # pre-upgrade files of the same event are immutable, so take a new run id
     }
     new_run = uuid5(
         UUID(meta["canonical_run_id"]), json.dumps(payload, sort_keys=True, default=str)
