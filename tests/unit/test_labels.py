@@ -64,7 +64,7 @@ def test_every_configured_2x_note_is_translated():
 # Proper names kept on purpose (plan rule 7), plus column-name-like tokens.
 ALLOWED = set(
     "VIX SEC CNN MA IV Rank UTC ID ETF ATR RSI AI BTC COT NAAIM AAII Parquet SQLite HTML Markdown "  # noqa: SIM905
-    "Codex LightGBM run_id VVIX NVDA AAA json md x bp R premarket".split()
+    "SPY QQQ SOXX HYG IEF Codex LightGBM run_id VVIX NVDA AAA json md x bp R premarket".split()
 )
 
 
