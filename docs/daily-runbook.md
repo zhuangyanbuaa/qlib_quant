@@ -135,7 +135,7 @@ streamlit run apps/decision_dashboard.py
 
 What it shows:
 
-- `今日结论` (first tab): data blocks, positions needing attention, and existing reminders (read-only, no new signals), plus closing market indicators from local daily bars;
+- `今日结论` (first tab): data blocks, positions needing attention, and existing reminders (read-only, no new signals), plus closing market indicators from local daily bars, a rebound watch card after a large drop and that day's brief news (display only);
 - `候选概览 (Candidates overview)`: `daily_index` summary and next manual steps;
 - `候选股 (Candidates)`: premarket and calibration candidates;
 - `研究名单 (Research)`: wider manual research list;

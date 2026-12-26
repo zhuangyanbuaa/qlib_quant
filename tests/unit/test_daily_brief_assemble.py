@@ -1,5 +1,7 @@
+# ruff: noqa: RUF001
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -32,8 +34,9 @@ def setup(tmp_path, preds=PREDS, md=MD, session="2026-11-20", run_id="r1"):
     briefs = tmp_path / "briefs"
     parts = briefs / ".tmp" / "2026-11-20"
     parts.mkdir(parents=True)
-    for n in ("s1", "s3", "s4", "s5"):
-        (parts / f"{n}.md").write_text(f"## {n}\n")
+    s3 = "\n".join(["## 3. 新闻", *(f"{prefix}未查到" for prefix in assemble.S3_LINES)])
+    for n, text in (("s1", "## 1."), ("s3", s3), ("s4", "## 4."), ("s5", "## 5.")):
+        (parts / f"{n}.md").write_text(text + "\n", encoding="utf-8")
     (parts / "preds.json").write_text(json.dumps(preds))
     return json_path, briefs
 
@@ -41,7 +44,9 @@ def setup(tmp_path, preds=PREDS, md=MD, session="2026-11-20", run_id="r1"):
 def test_normal_path_is_idempotent(tmp_path):
     json_path, briefs = setup(tmp_path)
     brief, violations, appended = assemble.assemble(json_path, briefs)
-    assert brief.read_text().count(MD) == 1
+    text = brief.read_text()
+    assert text.count(MD) == 1
+    assert re.search(r"^生成时间（UTC）：\S+\+00:00\n\n## 3\. 新闻$", text, re.MULTILINE)
     assert (violations, appended) == (1, 3)
     rows = [json.loads(x) for x in (briefs / "predictions.jsonl").read_text().splitlines()]
     assert len(rows) == 3 and set(rows[0]) == {
@@ -121,3 +126,33 @@ def test_parts_removed_so_rerun_needs_new_parts(tmp_path):
     assert not (briefs / ".tmp" / "2026-11-20").exists()
     with pytest.raises(SystemExit):
         assemble.assemble(json_path, briefs)
+
+
+@pytest.mark.parametrize(
+    ("name", "old", "new"),
+    [
+        ("s3.md", "- **大盘为什么涨跌**：", "- **大盘为什么涨跌**:"),
+        ("s3.md", "- **未来几天的大事**：", "- 大事："),
+        ("s3.md", "## 3.", "## 3、"),
+        ("s4.md", "## 4.", "## 情景"),
+    ],
+)
+def test_news_format_the_dashboard_cannot_read_is_rejected(tmp_path, name, old, new):
+    json_path, briefs = setup(tmp_path)
+    part = briefs / ".tmp" / "2026-11-20" / name
+    part.write_text(part.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        assemble.assemble(json_path, briefs)
+    assert not (briefs / "2026-11-20.md").exists()
+
+
+def test_dashboard_reads_an_assembled_brief(tmp_path):
+    from quant_system.board.brief_news import brief_news
+
+    json_path, _ = setup(tmp_path)
+    (tmp_path / "reports").mkdir()
+    briefs = (tmp_path / "briefs").rename(tmp_path / "reports" / "briefs")
+    assemble.assemble(json_path, briefs)
+    news = brief_news(tmp_path, "2026-11-20")
+    assert news["error"] is None and news["generated_at"]
+    assert news["why"] == "- **大盘为什么涨跌**：未查到"
