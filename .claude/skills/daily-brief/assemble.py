@@ -9,6 +9,8 @@ from pathlib import Path
 
 BRIEFS = Path("data/reports/briefs")
 PARTS = ("s1.md", "s3.md", "s4.md", "s5.md", "preds.json")
+# The dashboard finds the news by these exact line starts.
+S3_LINES = ("- **大盘为什么涨跌**：", "- **持仓相关新闻**：", "- **未来几天的大事**：")  # noqa: RUF001
 
 
 def fail(message: str, code: int = 2) -> None:
@@ -52,6 +54,13 @@ def assemble(json_path: Path, briefs: Path = BRIEFS) -> tuple[Path, int, int]:
         fail(f"missing parts in {parts_dir}: {', '.join(missing)}")
     preds = validate_preds(parts_dir / "preds.json")
     s1, s3, s4, s5 = ((parts_dir / name).read_text(encoding="utf-8") for name in PARTS[:4])
+    lines = s3.strip().splitlines()
+    if not lines or not lines[0].startswith("## 3."):
+        fail("s3.md must start with '## 3.'")
+    if absent := [p for p in S3_LINES if not any(line.startswith(p) for line in lines)]:
+        fail(f"s3.md needs one line starting with each of: {absent}")
+    if not s4.lstrip().startswith("## 4."):
+        fail("s4.md must start with '## 4.'")
     log = briefs / "predictions.jsonl"
     seen = set()
     if log.is_file():
@@ -62,8 +71,10 @@ def assemble(json_path: Path, briefs: Path = BRIEFS) -> tuple[Path, int, int]:
                 fail(f"predictions.jsonl corrupted at line {number}")
 
     brief_path = briefs / f"{session}.md"
+    now = datetime.now(UTC).isoformat()
+    generated = f"生成时间（UTC）：{now}\n\n"  # noqa: RUF001 - the dashboard reads this line
     brief_path.write_text(
-        s1 + "\n## 2. 持仓风险底稿\n\n" + worksheet + "\n" + s3 + "\n" + s4 + "\n" + s5,
+        f"{s1}\n## 2. 持仓风险底稿\n\n{worksheet}\n{generated}{s3}\n{s4}\n{s5}",
         encoding="utf-8",
     )
     if not verify(brief_path.read_text(encoding="utf-8"), worksheet):
@@ -73,7 +84,6 @@ def assemble(json_path: Path, briefs: Path = BRIEFS) -> tuple[Path, int, int]:
     if session in seen:
         print(f"predictions skipped: session {session} already has predictions")
     else:
-        now = datetime.now(UTC).isoformat()
         rows = [
             {
                 "session": session,

@@ -25,7 +25,9 @@ SRC_ROOT = PROJECT_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from quant_system.board.brief_news import brief_news, safe_markdown  # noqa: E402
 from quant_system.board.market_snapshot import SNAPSHOT_SYMBOLS, market_snapshot  # noqa: E402
+from quant_system.board.rebound import rebound_card  # noqa: E402
 from quant_system.decision.daily_summary import load_daily_summary, read_journal  # noqa: E402
 from quant_system.decision.labels import COLUMNS, TEXT, label  # noqa: E402
 from quant_system.domain.clocks import NyseSessionClock  # noqa: E402
@@ -380,6 +382,11 @@ def _render_daily_summary(data_root: Path, selected_date: str) -> None:
         _render_market_snapshot(data_root, selected_date)
     except Exception as error:  # positions below must still render
         st.warning(f"重要指标读取失败，状态未知：{type(error).__name__}")
+    try:
+        _render_rebound_card(data_root, selected_date)
+    except Exception as error:
+        st.warning(f"反弹观察读取失败，状态未知：{type(error).__name__}")
+    _render_brief_news(data_root, selected_date)
 
     positions = summary["positions"]
     st.subheader("持仓")
@@ -431,9 +438,11 @@ def _render_daily_summary(data_root: Path, selected_date: str) -> None:
 
 
 @st.cache_data(ttl=300, show_spinner="正在读取日线数据…")  # reading all price files takes seconds
-def _load_market_snapshot(data_root: Path, selected_date: str) -> list[dict[str, Any]]:
+def _load_board_prices(
+    data_root: Path, selected_date: str
+) -> tuple[pd.DataFrame, pd.DatetimeIndex]:
     session = date.fromisoformat(selected_date)
-    start = session - timedelta(days=14)
+    start = session - timedelta(days=560)  # the rebound card looks back over 252-session highs
     sessions = NyseSessionClock().calendar.sessions_in_range(start, session).tz_localize(None)
     # Private database, as in _load_local_news.
     with TemporaryDirectory() as scratch, DuckDBAnalytics(
@@ -446,12 +455,15 @@ def _load_market_snapshot(data_root: Path, selected_date: str) -> list[dict[str,
             end_date=session,
             cutoff_utc=_news_cutoff(selected_date),
         )
-    return market_snapshot(prices, sessions)
+    return prices, sessions
 
 
 def _render_market_snapshot(data_root: Path, selected_date: str) -> None:
     st.subheader("重要指标（收盘）")
-    rows = _load_market_snapshot(data_root, selected_date)
+    prices, sessions = _load_board_prices(data_root, selected_date)
+    # Two weeks only: an older last bar reads as missing, not as a stale value.
+    recent = sessions[sessions >= pd.Timestamp(selected_date) - timedelta(days=14)]
+    rows = market_snapshot(prices, recent)
     st.caption(f"{selected_date} 收盘，与前一交易日相比；仅供查看，不影响买入规则")
     formats = {
         "percent": ("{:,.2f}", "{:+.2f}%"),
@@ -477,6 +489,55 @@ def _render_market_snapshot(data_root: Path, selected_date: str) -> None:
     vix = next(row for row in rows if row["symbol"] == "^VIX" and row["divisor"] is None)
     if vix["value"] is not None and vix["value"] > 30:
         st.warning(f"VIX 高于 30，开始关注（{vix['as_of']} 收盘）；仅提醒，不是买入信号")
+
+
+def _render_rebound_card(data_root: Path, selected_date: str) -> None:
+    card = rebound_card(*_load_board_prices(data_root, selected_date))
+    if card is None:
+        return
+
+    def percent(value: float | None, form: str = "{:.0%}") -> str:
+        return "未知" if value is None else form.format(value)
+
+    def yes_no(value: bool | None) -> str:
+        return "未知" if value is None else "是" if value else "否"
+
+    st.subheader("反弹观察卡")
+    st.markdown(
+        f"- 状态：**{card['status']}**\n"
+        f"- 低点：{card['low_date']}，QQQ 收盘 {card['low_close']:.2f}\n"
+        f"- 触发日：{card['trigger_date']}\n"
+        f"- 低点至今：{card['days']} 个交易日\n"
+        f"- 收回跌幅：{percent(card['recovered'])}\n"
+        f"- QQQ 站上 20 / 50 / 200 日均线："
+        f"{' / '.join(yes_no(card[f'above_{n}']) for n in (20, 50, 200))}\n"
+        f"- VIX 比高点：{percent(card['vix_off_peak'], '{:+.0%}')}\n"
+        f"- SOXX 离自己 252 日最高收盘：{percent(card['soxx_off_high'])}\n"
+        f"- SOXX 站上 50 日均线：{yes_no(card['soxx_above_50'])}"
+    )
+    news = brief_news(data_root, card["low_date"])
+    st.markdown("**低点当日的新闻**")
+    if news["why"] is None:
+        st.write(news["error"] or "当天的简报没有单列这一条")
+    else:
+        st.markdown(safe_markdown(news["why"]))
+        st.caption(_news_time(news["generated_at"]))
+    st.caption("这些观察项未经检验或未通过检验，不是买入信号")
+
+
+def _news_time(generated_at: str | None) -> str:
+    # Backticked so a hand-edited time line cannot turn into markup.
+    return f"生成时间（UTC）：`{generated_at}`" if generated_at else "生成时间未知"
+
+
+def _render_brief_news(data_root: Path, selected_date: str) -> None:
+    st.subheader("当天新闻")
+    news = brief_news(data_root, selected_date)
+    if news["error"]:
+        st.write(news["error"])
+        return
+    st.caption(_news_time(news["generated_at"]))
+    st.markdown(safe_markdown(news["section"]))
 
 
 def _render_summary_risk(risk: dict[str, Any]) -> None:

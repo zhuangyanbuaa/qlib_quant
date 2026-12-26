@@ -105,7 +105,7 @@ def test_positions_still_render_when_the_indicators_fail(tmp_path):
         "from pathlib import Path\n"
         "from unittest.mock import patch\n"
         "from apps import decision_dashboard as d\n"
-        "with patch.object(d, '_load_market_snapshot', side_effect=OSError):\n"
+        "with patch.object(d, '_load_board_prices', side_effect=OSError):\n"
         f"    d._render_daily_summary(Path({str(tmp_path)!r}), '2026-12-24')\n",
         default_timeout=30,
     ).run()
