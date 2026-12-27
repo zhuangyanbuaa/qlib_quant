@@ -340,23 +340,30 @@ def _render_positions_markdown(report: dict[str, Any], rows: list[dict[str, Any]
 
     lines.extend(
         [
-            "| Symbol | Qty | Entry | Close | PnL % | Stop | Target | Held | Action | Reason |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---|---|",
+            "| Symbol | Qty | Entry | Close | PnL % | Stop line | To stop % | Target | Held | Max "
+            "| Rule | Action | Reason |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|",
         ]
     )
     for row in rows:
         unchecked = ", ".join(row.get("unchecked_sessions") or [])
+        stop = _money(row.get("stop_line"))
+        if underlying := row.get("stop_symbol"):
+            stop = f"{underlying} {stop}"
         lines.append(
-            "| {symbol} | {quantity} | {entry} | {close} | {pnl} | {stop} | "
-            "{target} | {held} | {action} | {reason} |".format(
+            "| {symbol} | {quantity} | {entry} | {close} | {pnl} | {stop} | {distance} | "
+            "{target} | {held} | {max_held} | {rule} | {action} | {reason} |".format(
                 symbol=row["symbol"],
                 quantity=row["quantity"],
                 entry=_money(row.get("average_entry_price")),
                 close=_money(row.get("current_close")),
                 pnl=_number(row.get("unrealized_return_pct")),
-                stop=_money(row.get("stop_price")),
+                stop=stop,
+                distance=_number(row.get("stop_distance_pct")),
                 target=_money(row.get("target_price")),
                 held=row["sessions_held"],
+                max_held=row.get("max_sessions") or "",
+                rule=row.get("exit_rule", ""),
                 action=row["recommended_action"],
                 reason=row["primary_reason"]
                 + (f" (unchecked: {unchecked})" if unchecked else ""),

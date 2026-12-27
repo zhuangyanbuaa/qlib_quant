@@ -28,9 +28,11 @@ class OpenPosition:
     first_recorded_at_utc: datetime | None = None
     last_recorded_at_utc: datetime | None = None
     strategy: str | None = None
+    stops: tuple[tuple[datetime, float], ...] = ()  # (fill time, stop) of each BUY with one
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
+        del payload["stops"]
         payload["entry_time_utc"] = self.entry_time_utc.isoformat()
         payload["last_fill_time_utc"] = self.last_fill_time_utc.isoformat()
         recorded = self.first_recorded_at_utc
@@ -64,6 +66,7 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
                 "stop_price": None,
                 "target_price": None,
                 "strategy": None,
+                "stops": (),
                 "first_recorded_at_utc": None,
                 "last_recorded_at_utc": None,
             },
@@ -81,6 +84,7 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
                     stop_price=None,
                     target_price=None,
                     strategy=strategy,
+                    stops=(),
                     first_recorded_at_utc=None,
                     last_recorded_at_utc=None,
                 )
@@ -95,6 +99,8 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
             state["signal_id"] = state["signal_id"] or row.get("signal_id")
             state["stop_price"] = row.get("stop_price") or state["stop_price"]
             state["target_price"] = row.get("target_price") or state["target_price"]
+            if row.get("stop_price"):
+                state["stops"] += ((fill_time, float(row["stop_price"])),)
         elif side == "SELL":
             if quantity > state["quantity"]:
                 raise ValueError(f"SELL quantity exceeds open position for {symbol}")
@@ -129,6 +135,7 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
                 first_recorded_at_utc=state["first_recorded_at_utc"],
                 last_recorded_at_utc=state["last_recorded_at_utc"],
                 strategy=state["strategy"],
+                stops=state["stops"],
             )
         )
     return positions

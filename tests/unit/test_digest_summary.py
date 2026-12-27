@@ -58,7 +58,8 @@ def summary(**updates):
 
 
 def buy_line(**updates):
-    return next(line for line in summary(**updates).splitlines() if line.startswith("能不能买"))
+    lines = summary(**updates).splitlines()
+    return next(line for line in lines if line.startswith("buy_the_dip 能不能买"))
 
 
 def market(regime="RED", **inputs):
@@ -80,7 +81,7 @@ def test_can_i_buy_takes_the_first_matching_answer():
     stopped = buy_line(
         stocks=(stock(entry="VETOED", **real), stock("B", "EXPIRED", **real)), market=market()
     )
-    assert stopped == "能不能买：1 个被风险否决、1 个订单日已过期"
+    assert stopped == "buy_the_dip 能不能买：1 个被风险否决、1 个订单日已过期"
     # High news risk on a non-candidate must not hide why the market blocks buying.
     vetoed = stock(entry="VETOED", rule_checks={"is_candidate": False})
     assert "不能。市场红灯：QQQ" in buy_line(stocks=(vetoed,), market=market())

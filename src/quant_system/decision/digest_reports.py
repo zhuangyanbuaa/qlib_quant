@@ -18,7 +18,17 @@ from uuid import UUID
 
 from quant_system.decision.daily_summary import _ACTION_LABELS
 from quant_system.decision.digest import DailyDigest
-from quant_system.decision.labels import RULE_FAILURES, label, panic_label
+from quant_system.decision.labels import (
+    RULE_FAILURES,
+    TRIGGER_NOTE,
+    TRIGGERS,
+    dropped_text,
+    label,
+    no_result_texts,
+    panic_label,
+    strength_text,
+    trend_problem,
+)
 from quant_system.domain.clocks import NyseSessionClock
 
 SCORE_NOTE = "技术分表示趋势修复程度，不是胜率或收益率；进场资格由原有策略与有效门禁决定。"
@@ -318,8 +328,54 @@ def _vix_alert(vix):
     return [f"⚠️ VIX 高于 30，开始关注{stale}；仅提醒，不是买入信号"]
 
 
+def entry_text(row, *, expired=False):
+    if expired:
+        state = "已过期"
+    elif row["status"] == "ACTIONABLE":
+        state = "可买（未检查仓位）"
+    else:
+        state = f"不可买：{label(row['reason'])}"
+    stop = "未知" if row["S"] is None else f"{row['S']:.2f}"
+    return (
+        f"{row['symbol']} {TRIGGERS.get(row['trigger'], row['trigger'])}｜{state}"
+        f"｜收盘 {row['signal_close']:.2f}｜S {stop}｜放弃线 {row['abandon_above']:.2f}"
+    )
+
+
+def _trend_lines(value):
+    """Today's trend_pullback entries, then the research list by sector."""
+    trend, meta = value.trend_scan, value.metadata
+    # A revision repeats the parent's scan, so say when it was made.
+    stamp = (
+        ""
+        if meta.get("publication_kind", "daily") == "daily"
+        else f"（{meta['signal_session'][5:]} 收盘检查）"
+    )
+    lines = [f"🎯 今天的买点（trend_pullback）{stamp}"]
+    dropped = dropped_text(trend, limit=10)
+    if problem := trend_problem(trend):
+        return [*lines, problem, *([dropped] if dropped else [])]
+    order = date.fromisoformat(meta["earliest_order_session"])
+    expired = _instant(meta["evaluated_at_utc"]) >= NyseSessionClock().session_close_utc(order)
+    no_entry, no_research = no_result_texts(trend)
+    lines += [
+        f"{entry_text(row, expired=expired)}｜{strength_text(row)}" for row in trend["entries"]
+    ] or [no_entry]
+    if index := trend["index"]["entries"]:
+        texts = "；".join(entry_text(row, expired=expired) for row in index)
+        lines.append(f"QQQ/SOXX 触发（{trend['index']['note']}）：{texts}")
+    if dropped:
+        lines.append(dropped)
+    lines += [TRIGGER_NOTE.replace("`", ""), "", "🔎 研究名单（过了全部过滤，不是买点）"]
+    lines += [
+        f"{strength_text(group)}：{' '.join(group['symbols'])}" for group in trend["research"]
+    ] or [no_research]
+    return [*lines, "板块后的数字：板块 ETF 近 60 日相对 SPY 的强弱（百分点）"]
+
+
 def render_digest_summary(digest):
-    """The opening of the reading entries and of Telegram: can I buy, positions, data."""
+    """The opening of the reading entries and of Telegram: holdings, entries, research, market,
+    then buy_the_dip."""
     value = DailyDigest.model_validate(digest) if isinstance(digest, dict) else digest
     m = value.metadata
     states = Counter(
@@ -330,17 +386,20 @@ def render_digest_summary(digest):
         f"美股日报｜信号日 {m['signal_session']}"
         f" → 计划进场日 {m.get('earliest_order_session', '—')}",
         "",
-        "能不能买：" + _can_buy(value, states["ASSESSED"]),
         *_position_lines(value),
     ]
+    can_buy = "buy_the_dip 能不能买：" + _can_buy(value, states["ASSESSED"])
     if value.status in {"BLOCKED", "FAILED"}:
         first, *rest = value.blocked_reasons or ("原因未记录",)
-        return "\n".join([*lines, f"数据：{first}", *rest, *_vix_alert(value.market.vix)])
+        lines += [can_buy, f"数据：{first}", *rest, *_vix_alert(value.market.vix)]
+        return "\n".join(lines)
     cnn = value.market.cnn_fear_greed
     lines += [
-        _data_line(value, states["UNAVAILABLE"]),
+        "",
+        *_trend_lines(value),
         "",
         "🌐 大盘",
+        _data_line(value, states["UNAVAILABLE"]),
         f"系统技术分：{_points(value.market.technical_score)}"
         f"｜市场状态：{label(value.market.regime)}",
         f"VIX：{_score(value.market.vix)}｜CNN 恐惧与贪婪："
@@ -352,7 +411,8 @@ def render_digest_summary(digest):
     ]
     if any(s.group == "theme" for s in value.sectors):
         lines += _ranking_lines(value.sectors, "theme", "主题")
-    lines += ["", "🎯 关注股入场筛选", f"本次门禁通过：{len(value.entry_candidates)}"]
+    lines += ["", can_buy, "buy_the_dip 关注股入场筛选"]
+    lines += [f"本次门禁通过：{len(value.entry_candidates)}"]
     lines += [
         f"{r.symbol} {_points(r.technical_score)}｜有效至 {r.gate.get('valid_until_utc', '—')}"
         for r in value.entry_candidates

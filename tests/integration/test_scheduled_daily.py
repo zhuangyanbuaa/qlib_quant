@@ -60,9 +60,9 @@ def test_scheduled_manual_pipeline_and_notification_smoke(tmp_path):
     assert result["status"] == repeated["status"] == "DONE"
     assert result["notifications"][0]["status"] == "SENT"
     assert len(prices.calls) == len(calls) == 1 and not news.calls
-    # One call for the context proxies, one for the separate watchlist stage.
-    assert len(kwargs["context_price_service"].calls) == 2
-    assert "能不能买：" in calls[0] and "持仓：交易日志里没有持仓" in calls[0]
+    # One call each for the context proxies, the watchlist stage and the holding-prices stage.
+    assert len(kwargs["context_price_service"].calls) == 3
+    assert "buy_the_dip 能不能买：" in calls[0] and "持仓：交易日志里没有持仓" in calls[0]
     assert "本机" not in calls[0] and "prompt" not in calls[0]
     assert "CNN 恐惧与贪婪：42.5/100" in calls[0] and "VIX：18.3" in calls[0]
     digest = reports[0]["digest"]

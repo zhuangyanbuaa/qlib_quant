@@ -7,6 +7,7 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
+from quant_system.settings import PROJECT_ROOT
 from quant_system.storage.events import LEAD
 
 
@@ -103,6 +104,7 @@ class TrendPullbackConfig(BaseModel):
     commission_bps: float = Field(ge=0)
     trail_atr: float = Field(gt=0)
     max_hold: int = Field(ge=1)
+    trail_ratchet: bool = False  # the trailing stop only moves up
 
 
 def load_trend_pullback_config(path: Path) -> TrendPullbackConfig:
@@ -114,6 +116,12 @@ def load_trend_pullback_config(path: Path) -> TrendPullbackConfig:
     if config.pb_min > config.pb_max:
         raise ValueError("pb_min must not exceed pb_max")
     return config
+
+
+def load_ratchet_trend_pullback_config() -> TrendPullbackConfig:
+    """The entry/exit assistant's rules: shared by scan, position checks and their backtest."""
+    config = load_trend_pullback_config(PROJECT_ROOT / "configs/strategy/trend_pullback.yaml")
+    return config.model_copy(update={"trail_ratchet": True})
 
 
 class PanicReentryConfig(BaseModel):

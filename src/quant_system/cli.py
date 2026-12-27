@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Annotated
@@ -57,6 +58,11 @@ from quant_system.decision.portfolio_risk import (
 )
 from quant_system.decision.positions import run_position_check_workflow
 from quant_system.decision.premarket import run_premarket_workflow
+from quant_system.decision.pretrade import (
+    load_pretrade_config,
+    render_pretrade,
+    run_pretrade_check,
+)
 from quant_system.decision.research import run_research_list_workflow
 from quant_system.decision.rotation import run_rotation_diagnostics_workflow
 from quant_system.decision.watchlist import run_watchlist_workflow
@@ -122,12 +128,18 @@ from quant_system.sentiment.coverage import load_coverage
 from quant_system.sentiment.risk import assess_news_risk
 from quant_system.settings import PROJECT_ROOT, get_settings
 from quant_system.storage.duckdb import DuckDBAnalytics
-from quant_system.storage.events import cik_map, load_earnings_events, session_position
+from quant_system.storage.events import (
+    cik_map,
+    load_earnings_events,
+    load_manual_earnings,
+    session_position,
+)
 from quant_system.storage.parquet import ParquetRepository
 from quant_system.storage.sqlite import OperationsRegistry, backup_journal, normalize_strategy
 from quant_system.strategy.config import (
     load_buy_the_dip_config,
     load_panic_reentry_config,
+    load_ratchet_trend_pullback_config,
     load_trend_pullback_config,
 )
 from quant_system.strategy.leverage_overlay import (
@@ -195,6 +207,8 @@ portfolio_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(portfolio_app, name="portfolio")
+trade_app = typer.Typer(help="Pre-trade checks; never places orders.", no_args_is_help=True)
+app.add_typer(trade_app, name="trade")
 automation_app = typer.Typer(help="Exchange-calendar scheduling and Telegram notifications.")
 app.add_typer(automation_app, name="automation")
 events_app = typer.Typer(help="Display-only event calendar (B1).", no_args_is_help=True)
@@ -2107,6 +2121,13 @@ def backtest_signals(
     exits: Annotated[str, typer.Option("--exits", help="common or native.")] = "common",
     start: Annotated[datetime | None, typer.Option("--start")] = None,
     end: Annotated[datetime | None, typer.Option("--end")] = None,
+    assistant_rules: Annotated[
+        bool,
+        typer.Option(
+            "--assistant-rules",
+            help="Trail only moves up, open trades block no signal; forces native exits.",
+        ),
+    ] = False,
 ) -> None:
     """Compare single-entry signal outcomes of trend_pullback and buy_the_dip (Phase 3.8)."""
     basket = basket.upper()
@@ -2116,6 +2137,10 @@ def backtest_signals(
         raise typer.BadParameter(f"--strategy must be one of {STRATEGIES}")
     if exits not in ("common", "native"):
         raise typer.BadParameter("--exits must be common or native")
+    if assistant_rules:
+        if strategy != "trend_pullback":
+            raise typer.BadParameter("--assistant-rules supports trend_pullback only")
+        exits = "native"
     if strategy == "buy_the_dip" and exits != "common":
         raise typer.BadParameter("buy_the_dip supports --exits common only")
     data_dir = get_settings().resolved_data_dir
@@ -2150,9 +2175,12 @@ def backtest_signals(
         basket=basket,
         snapshot_run_id=snapshot,
         features=features,
-        cfg=load_trend_pullback_config(
+        cfg=load_ratchet_trend_pullback_config()
+        if assistant_rules
+        else load_trend_pullback_config(
             PROJECT_ROOT / "configs" / "strategy" / "trend_pullback.yaml"
         ),
+        suppress_open=not assistant_rules,
         core=core,
         sector_map=sector_map,
         data_dir=data_dir,
@@ -3852,6 +3880,107 @@ def portfolio_risk() -> None:
     typer.echo(str(markdown_path))
     if report["status"] == "BLOCKED":
         raise typer.Exit(code=2)
+
+
+@trade_app.callback()
+def trade() -> None:
+    """Keep `check` a subcommand while it is the only one."""
+
+
+@trade_app.command("check")
+def trade_check(
+    symbol: Annotated[str, typer.Option("--symbol", help="要买的产品代码")],
+    price: Annotated[
+        float | None, typer.Option("--price", min=0.01, help="要买的产品价格；默认用收盘价")  # noqa: RUF001
+    ] = None,
+    skip: Annotated[str | None, typer.Option("--skip", help="放弃这个买点并记录原因")] = None,
+) -> None:
+    """Check the rules before buying; exit 2 when a rule is broken or unknown."""
+    if price is not None and not math.isfinite(price):
+        raise typer.BadParameter("price must be finite", param_hint="--price")
+    if skip is not None and not skip.strip():
+        raise typer.BadParameter("reason must not be empty", param_hint="--skip")
+    settings = get_settings()
+    data_root = settings.resolved_data_dir
+    operations = data_root / "db" / "operations.sqlite"
+    try:
+        limits = load_risk_limits(PROJECT_ROOT / "configs" / "portfolio" / "risk_limits.yaml")
+        config = load_pretrade_config(PROJECT_ROOT / "configs" / "portfolio" / "pretrade.yaml")
+    except (ValueError, OSError, yaml.YAMLError) as error:
+        first_line = (str(error).splitlines() or [type(error).__name__])[0]
+        typer.echo(f"invalid portfolio config: {first_line}", err=True)
+        raise typer.Exit(code=1) from None
+    result = run_pretrade_check(
+        repository=ParquetRepository(data_root),
+        database_path=data_root / "db" / "analytics.duckdb",
+        operations_database_path=operations,
+        symbol=symbol,
+        price=price,
+        limits=limits,
+        config=config,
+        leverage_universe=load_leverage_overlay_universe_config(
+            PROJECT_ROOT / "configs" / "universe" / "leverage_overlay_universe.yaml"
+        ),
+        strategy_config=load_buy_the_dip_config(
+            PROJECT_ROOT / "configs" / "strategy" / "buy_the_dip.yaml"
+        ),
+        universe_paths=load_daily_digest_config().universe_paths,
+        portfolio_cash=settings.portfolio_cash,
+        portfolio_cash_as_of=settings.portfolio_cash_as_of,
+    )
+    earnings = _next_earnings(
+        ParquetRepository(data_root),
+        data_root / "db" / "analytics.duckdb",
+        result["underlying"],
+        datetime.now(UTC),
+    )
+    typer.echo(render_pretrade(result, earnings))
+    if skip is None:
+        if not result["passed"]:
+            raise typer.Exit(code=2)
+        return
+    if not result["triggered"]:
+        typer.echo(f"{result['symbol']} 在 {result['session']} 没有买点，不记录", err=True)  # noqa: RUF001
+        raise typer.Exit(code=2)
+    now = datetime.now(UTC)
+    with OperationsRegistry(operations) as store:
+        store.record_manual_decision(
+            symbol=result["symbol"],
+            decision_session=result["session"],
+            action="SKIP",
+            reason=skip.strip(),
+            signal_id=result["signal_id"],
+            created_at_utc=now,
+        )
+    try:
+        backup_journal(operations, data_root / "backups", now=now)
+    except Exception as error:  # the decision is already recorded
+        typer.echo(f"warning: journal backup failed: {error}", err=True)
+    typer.echo(f"已记录放弃：{result['symbol']}（{result['session']}）")  # noqa: RUF001
+
+
+def _next_earnings(
+    repository: ParquetRepository, database_path: Path, symbol: str, now: datetime
+) -> date | None:
+    """Next known report date, display only: whatever cannot be read stays unknown."""
+    today = now.date()
+    days: list[date] = []
+    try:
+        days += [
+            m.reaction_day
+            for m in load_manual_earnings(repository, symbol)
+            if m.available_at_utc <= now and m.reaction_day >= today
+        ]
+        with DuckDBAnalytics(database_path, repository.daily_prices_root) as analytics:
+            analytics.refresh_macro_views()
+            frame = analytics.query_earnings_calendar_upcoming(cutoff_utc=now, symbols=(symbol,))
+        for value in frame["report_date"]:
+            report = value.date() if hasattr(value, "date") else value
+            if report >= today:
+                days.append(report)
+    except Exception:
+        pass
+    return min(days, default=None)
 
 
 def _parse_symbols(value: str) -> tuple[str, ...]:

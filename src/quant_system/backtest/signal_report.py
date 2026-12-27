@@ -70,10 +70,11 @@ def trend_pullback_events(
     end: date,
     sector_map: SectorSignalMapConfig,
     core: BacktestCoreConfig,
+    suppress_open: bool = True,
 ) -> pd.DataFrame:
     result = run(
         features, cfg, start=start, end=end, exits=exits, symbols=symbols,
-        sector_map=sector_map, core=core,
+        sector_map=sector_map, core=core, suppress_open=suppress_open,
     )  # fmt: skip
     return result.events
 
@@ -250,6 +251,7 @@ def run_signal_comparison(
     run_id: str | None = None,
     consistency_samples: int = CONSISTENCY_SAMPLES,
     progress: Callable[[str], None] = lambda message: None,
+    suppress_open: bool = True,
 ) -> tuple[dict, Path]:
     if strategy not in STRATEGIES:
         raise ValueError(f"unknown strategy: {strategy}")
@@ -264,7 +266,7 @@ def run_signal_comparison(
     if strategy == "trend_pullback":
         events = trend_pullback_events(
             features, cfg, symbols=symbols, exits=exits, start=start, end=end,
-            sector_map=sector_map, core=core,
+            sector_map=sector_map, core=core, suppress_open=suppress_open,
         )  # fmt: skip
         trigger_days = tuple(pd.to_datetime(events["signal_session"]).dt.date.unique())
         days = sample_sessions(
@@ -276,7 +278,7 @@ def run_signal_comparison(
             "sampled_sessions": [d.isoformat() for d in days],
             "inconsistent_share": replay_consistency(
                 features, cfg, days, exits=exits, symbols=symbols,
-                sector_map=sector_map, core=core,
+                sector_map=sector_map, core=core, suppress_open=suppress_open,
             ) if days else None,
         }  # fmt: skip
     else:
@@ -292,6 +294,9 @@ def run_signal_comparison(
         "end": end.isoformat(),
         "symbols": list(symbols),
         "execution": execution_params(cfg, exits, common),
+        # only for non-default rules, so default reports keep their shape
+        **({"trail_ratchet": True} if cfg.trail_ratchet else {}),
+        **({} if suppress_open else {"suppress_open": False}),
         "replay_consistency": consistency,
         **summarize(events, sector_of, start, end),
     }

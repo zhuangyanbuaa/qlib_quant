@@ -168,11 +168,13 @@ def replay_symbol(
     cfg: TrendPullbackConfig,
     start_i: int,
     execute: Execute,
+    suppress_open: bool = True,
 ) -> list[dict]:
     """Replay rows start_i.. from an empty state; return one event per trigger.
 
     `execute(i, S)` simulates the trade for an accepted trigger and returns an object with
     `free_from` (first row whose close may start a new setup) and `status`.
+    With `suppress_open` false a simulated trade never blocks later setups.
     """
     events: list[dict] = []
     setup: _Setup | None = None
@@ -244,7 +246,8 @@ def replay_symbol(
                     trade = event["_trade"] = execute(t, S)
                     # a trigger that never fills is reported as such, not as accepted
                     event["decision"] = trade.status if trade.status in SKIPPED else "accepted"
-                    free_from = trade.free_from
+                    if suppress_open:
+                        free_from = trade.free_from
                 events.append(event)
         if setup is None and t >= free_from and a.pl_conf[t] and a.ok[t]:
             d = a.pl_idx[t]

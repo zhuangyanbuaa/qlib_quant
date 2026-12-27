@@ -20,8 +20,9 @@ from quant_system.decision.journal import _parse_utc, reconstruct_open_positions
 from quant_system.domain.clocks import NyseSessionClock
 
 NOTE = (
-    "汇总已有报告和本地日线指标，不构成买卖建议。R1 移动出场规则和大盘开关检验未通过，未启用；"
-    "现行止损、目标和到期检查照常。"
+    "汇总已有报告和本地日线指标，不构成买卖建议。持仓按用户 2026-12-27 的选择使用只上移的移动止损线"
+    "（杠杆产品和 `buy_the_dip` 持仓按各自规则）；R1 移动出场规则和大盘开关检验没有通过；"
+    "买点规则与随机日期相比没有显示出可靠优势。"
 )
 UNKNOWN = "未知"
 _ACTION_LABELS = {
@@ -29,10 +30,17 @@ _ACTION_LABELS = {
     "EXIT_STOP": "止损离场",
     "EXIT_TARGET": "目标离场",
     "EXIT_TIME": "到期离场",
+    "EXIT_TRAIL": "移动止盈离场",
     "DEFENSIVE_ROTATION": "防御轮换",
     "REVIEW_MISSING_PLAN": "人工复核",
 }
 _UNVERIFIED = "stop_touched_on_entry_day_unverified"
+_EXIT_RULES = {
+    "trail": "移动止盈",
+    "leveraged": "杠杆产品",
+    "buy_the_dip": "抄底规则",
+    "cash": "现金类",
+}
 
 
 def load_daily_summary(data_root: Path, session: str, now_utc: datetime) -> dict[str, Any]:
@@ -120,6 +128,10 @@ def build_summary(
         if holding and not red
         else None,
         "reminders": None if red or main is None else _reminders_block(main),
+        "trend": None
+        if red or main is None
+        else _dict(_dict(main.get("digest")).get("trend_scan")),
+        "trend_stale": session != latest_session,
         "data_status": None if main is None else _data_status_block(main),
     }
 
@@ -227,9 +239,11 @@ def _checked_row(row: dict[str, Any]) -> dict[str, Any]:
     reason = str(row.get("primary_reason") or "")
     split = reason.startswith("split_since_recorded:")
     # The report fills the price with the cost here, so neither price nor PnL is real.
-    no_price = split or reason == "missing_price_bar"
+    no_price = split or reason == "missing_price_bar" or bool(row.get("price_missing"))
     action = row.get("recommended_action")
     stop = _number(row.get("stop_price"))
+    if underlying := row.get("stop_symbol"):
+        stop = f"{underlying} {_number(row.get('stop_line'))}"
     return {
         "代码": row["symbol"],
         "股数": row.get("quantity"),
@@ -240,6 +254,9 @@ def _checked_row(row: dict[str, Any]) -> dict[str, Any]:
         "处理": f"{_ACTION_LABELS.get(action, UNKNOWN)}（{action}）",
         "原因": reason,
         "待核对": _hint(row),
+        "规则": _EXIT_RULES.get(row.get("exit_rule"), UNKNOWN),
+        "距止损 %": _number(row.get("stop_distance_pct")),
+        "已持有/最长": f"{row.get('sessions_held', UNKNOWN)}/{row.get('max_sessions') or UNKNOWN}",
     }
 
 
@@ -247,6 +264,8 @@ def _hint(row: dict[str, Any]) -> str:
     hints = []
     if row.get("primary_reason") == _UNVERIFIED:
         hints.append("入场日触及止损，未核实")
+    if notes := row.get("notes"):
+        hints.append(str(notes))
     if unchecked := row.get("unchecked_sessions"):
         hints.append("未核对交易日：" + "、".join(map(str, unchecked)))
     return "；".join(hints)

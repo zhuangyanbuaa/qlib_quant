@@ -42,10 +42,12 @@ COLUMNS = {
     "as_of": "截至", "entry_time_utc": "入场时间 (UTC)", "last_fill_time_utc": "最后成交时间 (UTC)",
     "first_recorded_at_utc": "首次录入时间 (UTC)", "last_recorded_at_utc": "最后录入时间 (UTC)",
     "cost_basis": "持仓成本", "buy_commission": "买入佣金",
-    "realized_sell_commission": "已实现卖出佣金", "strategy": "策略",
+    "realized_sell_commission": "已实现卖出佣金", "strategy": "策略", "stops": "录入止损",
     "quantity": "股数", "average_entry_price": "平均成本", "current_close": "收盘价",
     "market_value": "市值", "sessions_held": "持有交易日", "estimated_exit_price": "预估卖价",
     "unrealized_pnl": "未实现盈亏", "unrealized_return_pct": "浮动盈亏 %", "primary_reason": "原因",
+    "exit_rule": "出场规则", "stop_line": "当前止损线", "stop_distance_pct": "距止损线 %",
+    "max_sessions": "最长持有天数", "stop_symbol": "止损看的代码", "price_missing": "缺价格",
     "rule": "规则", "subject": "对象", "limit": "限额（小数）", "actual": "实际（小数）",
     "shock": "冲击（小数）", "loss_by_underlying": "按正股的亏损", "total_loss": "总亏损",
     "total_loss_pct_of_equity": "总亏损占权益（小数）",
@@ -164,6 +166,11 @@ TEXT = {
     "benchmark_regime_red": "基准红灯", "missing_stop_or_target": "缺止损或目标",
     "missing_price_bar": "缺价格数据", "split_since_recorded": "记录后发生拆股",
     "stop_touched_on_entry_day_unverified": "入场日触及止损（未核实）", "missed_stop": "漏掉的止损",
+    "stop_broken": "收盘跌破止损", "trail_broken": "收盘跌破移动止损线",
+    "max_sessions_reached": "持有期已满", "missing_stop": "缺录入止损",
+    "missing_signal_stop": "缺信号止损记录", "missing_underlying_bar": "缺标的价格数据",
+    "cash_no_exit_check": "现金类，不检查出场",
+    "trail": "移动止盈", "leveraged": "杠杆产品", "cash": "现金类",
     "failure_fraction_exceeded": "抓取失败比例超限", "critical_price_not_current": "关键价格不是最新",
     "critical_price_unreliable": "关键价格不可靠", "position_price_unreliable": "持仓价格不可靠",
     "split_basis_mismatch": "拆股口径不一致", "portfolio_cash_not_configured": "未配置现金",
@@ -311,6 +318,56 @@ RULE_FAILURES = {
     "feature_ready": "指标数据不足",
     "price_quality": "价格质量不合格",
 }
+
+
+# Entry scan (trend_pullback) codes.
+TEXT.update({
+    "filtered:price_quality": "价格质量不合格", "filtered:critical": "关键价格不可用",
+    "filtered:signal_etf_missing": "板块 ETF 缺当日数据", "filtered:liquidity": "成交额不够",
+    "filtered:ma200": "不在 200 日均线上方", "filtered:ma50_slope": "50 日均线走弱",
+    "filtered:relative_strength": "相对板块偏弱", "filtered:regime_red": "大盘红灯",
+    "regime_red": "大盘红灯", "chased": "追高", "corporate_action": "公司行动回避",
+    "no_stop": "算不出止损", "gap_skip": "跳空过高，不买", "stop_void": "开盘不高于止损，作废",
+    "entry_invalid": "入场价格无效", "not_latest_completed_session": "不是最近一个交易日的信号",
+    "price_unavailable": "价格缺失",
+    "no_stock_checked": "扫描名单里的股票全部缺数据", "critical_price_unavailable": "关键价格缺失或不可靠",
+})  # fmt: skip
+TRIGGERS = {"breakout": "突破", "higher_low": "更高低点"}
+TRIGGER_NOTE = "触发不等于建议买入；买之前先跑 `quant trade check --symbol X`。"
+
+
+def trend_problem(trend: dict) -> str | None:
+    """Why entries cannot be judged; None when the scan completed."""
+    if not trend:
+        return "买点扫描：本次没有结果，不能判断"
+    if trend["status"] == "COMPLETED":
+        return None
+    reasons = "、".join(str(label(r)) for r in trend.get("blocked_reasons") or ["原因未记录"])
+    return f"买点扫描不可用，不能判断：{reasons}"
+
+
+def dropped_text(trend: dict, limit: int | None = None) -> str | None:
+    """Stocks the scan could not check; None when nothing was dropped."""
+    symbols = [row["symbol"] for row in trend.get("dropped") or []]
+    if not symbols:
+        return None
+    text = f"{len(symbols)} 只缺数据，没有检查：" + "、".join(symbols[:limit])
+    return text + (f" 等 {len(symbols)} 只" if limit and len(symbols) > limit else "")
+
+
+def no_result_texts(trend: dict) -> tuple[str, str]:
+    """Empty entry and research lines; "none today" only when every stock was checked."""
+    if trend.get("dropped"):
+        return "已检查的股票里没有买点", "已检查的股票里没有通过全部过滤的"
+    return "今天没有买点", "今天没有股票通过全部过滤"
+
+
+def strength_text(row: dict) -> str:
+    """Sector name, ETF and 60-session strength against SPY in percentage points."""
+    if row["sector_etf"] is None:
+        return row["sector_name"]
+    strength = "未知" if row["strength"] is None else f"{row['strength']:+.1f}"
+    return f"{row['sector_name']} {row['sector_etf']} {strength}"
 
 
 # Panic section codes, kept apart from TEXT: words like "stop" or "trend" mean other things there.
