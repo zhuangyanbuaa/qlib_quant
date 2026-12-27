@@ -6,7 +6,7 @@ import pytest
 from quant_system.storage.sqlite import OperationsRegistry, backup_journal
 
 NOW = datetime(2026, 7, 27, 21, tzinfo=UTC)
-TABLES = ("fills_manual", "paper_fills", "manual_decisions", "signal_log")
+TABLES = ("fills_manual", "paper_fills", "manual_decisions", "signal_log", "tier_forward")
 
 
 def rows(path):
@@ -25,6 +25,11 @@ def journal(tmp_path):
             signal_session=NOW.date(), available_at_utc=NOW, rule_version="t",
             data_cutoff_utc=NOW,
         )  # fmt: skip
+        store.append_tier_forward([{
+            "series_id": "s", "session": "2026-07-27", "variant": "high", "nav": 1.0,
+            "invested": 0.0, "names": 0, "data_cutoff_utc": "c", "created_at_utc": "t",
+            "revision": None,
+        }])  # fmt: skip
     return database
 
 
@@ -71,7 +76,9 @@ def schema(path):
         return {name for (name,) in db.execute(query)}
 
 
-SIGNAL_OBJECTS = {"signal_log", "signal_log_no_update", "signal_log_no_delete"}
+APPEND_ONLY = ("signal_log", "tier_forward")
+TRIGGERS = {f"{table}_no_{op}" for table in APPEND_ONLY for op in ("update", "delete")}
+SIGNAL_OBJECTS = {*APPEND_ONLY, *TRIGGERS}
 
 
 def test_opening_the_journal_creates_signal_log_and_its_triggers(tmp_path):
@@ -81,7 +88,7 @@ def test_opening_the_journal_creates_signal_log_and_its_triggers(tmp_path):
     assert schema(database) >= SIGNAL_OBJECTS
 
     target = backup_journal(journal(tmp_path / "source"), tmp_path / "backups", now=NOW)
-    assert not {"signal_log_no_update", "signal_log_no_delete"} & schema(target)
+    assert not TRIGGERS & schema(target)
     with OperationsRegistry(target) as store:  # a backup copied into place
         store.initialize_journal()
     assert schema(target) >= SIGNAL_OBJECTS
@@ -102,4 +109,16 @@ def test_documented_restore_brings_back_signal_log_rows(tmp_path):
                 f"INSERT OR IGNORE INTO main.{table} ({columns}) SELECT {columns} FROM b.{table}"
             )
     assert rows(database) == rows(backup)
-    assert len(rows(database)["signal_log"]) == 1
+    assert all(len(rows(database)[table]) == 1 for table in APPEND_ONLY)
+    with sqlite3.connect(database) as db:
+        for table in APPEND_ONLY:
+            with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+                db.execute(f"DELETE FROM {table}")
+
+
+def test_a_database_without_tier_forward_still_backs_up(tmp_path):
+    database = journal(tmp_path)
+    with sqlite3.connect(database) as db:
+        db.execute("DROP TABLE tier_forward")
+    target = backup_journal(database, tmp_path / "backups", now=NOW)
+    assert "signal_log" in schema(target) and "tier_forward" not in schema(target)

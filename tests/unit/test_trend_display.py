@@ -12,7 +12,7 @@ from test_digest_summary import HOLD, market, report, stock
 
 from quant_system.decision import trend_scan
 from quant_system.decision.digest import DailyDigest, digest_positions, digest_trend
-from quant_system.decision.digest_reports import index_lines, render_digest_summary
+from quant_system.decision.digest_reports import entry_text, index_lines, render_digest_summary
 from quant_system.operations.digest_notifications import render_digest_notifications, utf16_units
 
 
@@ -263,3 +263,32 @@ def test_revision_is_stamped_and_expires_after_the_order_session(tmp_path) -> No
     value.metadata["evaluated_at_utc"] = "2026-07-01T20:00:00+00:00"
     body = render_digest_summary(value)
     assert "AAA 突破｜已过期" in body and "可买" not in body
+
+
+def test_tier_shows_both_rows_of_a_symbol_with_gates_and_no_account_figures(tmp_path, monkeypatch):
+    from quant_system.domain.clocks import NyseSessionClock
+
+    rows = [entry(status="BLOCKED", reason="regime_red"), entry()]
+    plain = digest_trend(section(tmp_path, *rows))
+    assert "active_tier" not in plain and all("gate" not in r for r in plain["entries"])
+    assert entry_text(plain["entries"][0]).startswith("AAA 突破｜可买（未检查仓位）｜收盘")
+    assert "档位" not in text(plain) and "买点：" not in text(plain)
+
+    path = Path(section(tmp_path, *rows)["artifact"])
+    scan = json.loads(path.read_text()) | {"active_tier": "high"}
+    scan["entries"][0]["gate"], scan["entries"][1]["gate"] = "strict", "loose"
+    path.write_text(json.dumps(scan))
+    trend = digest_trend({"status": "COMPLETED", "as_of": DATE, "artifact": str(path)})
+    body = text(trend, positions=digest_positions(report(HOLD)))
+    assert "AAA 突破｜买点：放宽，未见改善｜可买" in body
+    assert "AAA 突破｜买点：现行｜不可买：大盘红灯" in body
+    assert body.count("档位：高") == 1 and "底仓" not in body and "个股合计" not in body
+
+    monkeypatch.setattr(
+        NyseSessionClock, "latest_completed_session", lambda *a: date.fromisoformat(DATE)
+    )
+    index(tmp_path, at=CHECKED_AT, digest={"trend_scan": trend})
+    app = page(tmp_path)
+    shown = "\n".join(m.value for m in app.markdown)
+    assert "买点：放宽，未见改善" in shown and "买点：现行" in shown
+    assert [c.value for c in app.caption].count("档位：高") == 1

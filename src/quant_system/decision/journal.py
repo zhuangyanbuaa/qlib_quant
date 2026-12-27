@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+CORE_SYMBOLS = ("SPY", "QQQ")
+
 
 @dataclass(frozen=True)
 class OpenPosition:
@@ -29,10 +31,11 @@ class OpenPosition:
     last_recorded_at_utc: datetime | None = None
     strategy: str | None = None
     stops: tuple[tuple[datetime, float], ...] = ()  # (fill time, stop) of each BUY with one
+    signal_ids: tuple[str | None, ...] = ()  # of every BUY of this holding, None included
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
-        del payload["stops"]
+        del payload["stops"], payload["signal_ids"]
         payload["entry_time_utc"] = self.entry_time_utc.isoformat()
         payload["last_fill_time_utc"] = self.last_fill_time_utc.isoformat()
         recorded = self.first_recorded_at_utc
@@ -67,6 +70,7 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
                 "target_price": None,
                 "strategy": None,
                 "stops": (),
+                "signal_ids": (),
                 "first_recorded_at_utc": None,
                 "last_recorded_at_utc": None,
             },
@@ -85,6 +89,7 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
                     target_price=None,
                     strategy=strategy,
                     stops=(),
+                    signal_ids=(),
                     first_recorded_at_utc=None,
                     last_recorded_at_utc=None,
                 )
@@ -97,6 +102,7 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
             state["cost_basis"] += quantity * price
             state["buy_commission"] += commission
             state["signal_id"] = state["signal_id"] or row.get("signal_id")
+            state["signal_ids"] += (row.get("signal_id"),)
             state["stop_price"] = row.get("stop_price") or state["stop_price"]
             state["target_price"] = row.get("target_price") or state["target_price"]
             if row.get("stop_price"):
@@ -136,9 +142,15 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
                 last_recorded_at_utc=state["last_recorded_at_utc"],
                 strategy=state["strategy"],
                 stops=state["stops"],
+                signal_ids=state["signal_ids"],
             )
         )
     return positions
+
+
+def is_core(position: OpenPosition) -> bool:
+    """An index base holding of the risk tiers; a later buy with another label ends that."""
+    return position.strategy == "core" and position.symbol in CORE_SYMBOLS
 
 
 def recorded_date_ny(position: OpenPosition) -> date:

@@ -98,6 +98,17 @@ def cash_check(position: OpenPosition, *, close: float | None) -> dict[str, Any]
     )
 
 
+def core_check(position: OpenPosition, *, close: float | None) -> dict[str, Any]:
+    """Index base holdings have no exit rule; only a missing price needs a look."""
+    missing = close is None
+    return _result(
+        "core",
+        "REVIEW_MISSING_PLAN" if missing else "HOLD",
+        "missing_price_bar" if missing else "core_no_exit_check",
+        close=close,
+    )
+
+
 def trail_check(
     position: OpenPosition, bars: Bars | None, *, as_of: date, cfg: TrendPullbackConfig
 ) -> dict[str, Any]:

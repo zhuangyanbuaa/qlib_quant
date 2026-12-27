@@ -342,8 +342,15 @@ def digest_trend(section):
 
     def rows(entries):
         entries = sorted(entries, key=lambda r: (r["status"] != "ACTIONABLE", r["symbol"]))
-        return [{key: row.get(key) for key in _TREND_ROW} for row in entries]
+        # "gate" exists only with an active risk tier
+        return [
+            {key: row.get(key) for key in _TREND_ROW}
+            | ({"gate": row["gate"]} if "gate" in row else {})
+            for row in entries
+        ]
 
+    if "active_tier" in scan:
+        base["active_tier"] = scan["active_tier"]
     return base | {
         "blocked_reasons": scan["blocked_reasons"],
         "dropped": [

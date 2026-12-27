@@ -19,8 +19,10 @@ from uuid import UUID
 from quant_system.decision.daily_summary import _ACTION_LABELS
 from quant_system.decision.digest import DailyDigest
 from quant_system.decision.labels import (
+    GATE_NAMES,
     INDEX_PRODUCTS,
     RULE_FAILURES,
+    TIER_NAMES,
     TRIGGER_NOTE,
     TRIGGERS,
     dropped_text,
@@ -337,8 +339,10 @@ def entry_text(row, *, expired=False):
     else:
         state = f"不可买：{label(row['reason'])}"
     stop = "未知" if row["S"] is None else f"{row['S']:.2f}"
+    gate = row.get("gate")
+    gate = f"｜买点：{GATE_NAMES.get(gate, gate)}" if gate else ""
     return (
-        f"{row['symbol']} {TRIGGERS.get(row['trigger'], row['trigger'])}｜{state}"
+        f"{row['symbol']} {TRIGGERS.get(row['trigger'], row['trigger'])}{gate}｜{state}"
         f"｜收盘 {row['signal_close']:.2f}｜S {stop}｜放弃线 {row['abandon_above']:.2f}"
         + (f"｜两倍产品 {'/'.join(row['products'])}" if row.get("products") else "")
     )
@@ -365,6 +369,8 @@ def _trend_lines(value):
         if meta.get("publication_kind", "daily") == "daily"
         else f"（{meta['signal_session'][5:]} 收盘检查）"
     )
+    if tier := trend.get("active_tier"):
+        stamp += f"｜档位：{TIER_NAMES.get(tier, tier)}"
     lines = [f"🎯 今天的买点（trend_pullback）{stamp}"]
     dropped = dropped_text(trend, limit=10)
     if problem := trend_problem(trend):

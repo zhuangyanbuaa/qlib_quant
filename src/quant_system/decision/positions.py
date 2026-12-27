@@ -17,6 +17,7 @@ from quant_system.backtest.workflow import load_feature_history, load_price_snap
 from quant_system.decision.holding_exits import (
     CASH_SYMBOLS,
     cash_check,
+    core_check,
     leveraged_check,
     load_session_bars,
     sessions_since_entry,
@@ -24,6 +25,7 @@ from quant_system.decision.holding_exits import (
 )
 from quant_system.decision.journal import (
     OpenPosition,
+    is_core,
     reconstruct_open_positions,
     recorded_date_ny,
     split_since_recorded,
@@ -132,7 +134,9 @@ def run_position_check_workflow(
     }
     rows = []
     for position in positions:
-        if position.symbol in CASH_SYMBOLS or position.symbol in mapping:
+        if is_core(position):
+            route = "core"
+        elif position.symbol in CASH_SYMBOLS or position.symbol in mapping:
             route = "cash" if position.symbol in CASH_SYMBOLS else "leveraged"
         else:
             route = "buy_the_dip" if position.strategy == "buy_the_dip" else "trail"
@@ -143,6 +147,8 @@ def run_position_check_workflow(
             close = today["close"] if today else None
             if route == "cash":
                 check = cash_check(position, close=close)
+            elif route == "core":
+                check = core_check(position, close=close)
             elif route == "trail":
                 sessions = sessions_since_entry(position, as_of)
                 history, mixed = load_session_bars(

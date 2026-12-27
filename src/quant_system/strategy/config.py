@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from quant_system.settings import PROJECT_ROOT
 from quant_system.storage.events import LEAD
@@ -105,6 +106,7 @@ class TrendPullbackConfig(BaseModel):
     trail_atr: float = Field(gt=0)
     max_hold: int = Field(ge=1)
     trail_ratchet: bool = False  # the trailing stop only moves up
+    allow_red: bool = False  # lifts only the red/unknown market-regime block
 
 
 def load_trend_pullback_config(path: Path) -> TrendPullbackConfig:
@@ -122,6 +124,71 @@ def load_ratchet_trend_pullback_config() -> TrendPullbackConfig:
     """The entry/exit assistant's rules: shared by scan, position checks and their backtest."""
     config = load_trend_pullback_config(PROJECT_ROOT / "configs/strategy/trend_pullback.yaml")
     return config.model_copy(update={"trail_ratchet": True})
+
+
+def load_loose_trend_pullback_config() -> TrendPullbackConfig:
+    """The high tier's extra entries; same exits as the assistant's rules."""
+    config = load_trend_pullback_config(PROJECT_ROOT / "configs/strategy/trend_pullback_loose.yaml")
+    return config.model_copy(update={"trail_ratchet": True})
+
+
+class TierBase(BaseModel):
+    """Index weights held when there is no entry; the rest is cash."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    SPY: float = Field(default=0, ge=0, le=1)
+    QQQ: float = Field(default=0, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def within_account(self) -> TierBase:
+        if self.SPY + self.QQQ > 1:
+            raise ValueError("base weights must not sum above 1")
+        return self
+
+
+class RiskTier(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    base: TierBase
+    stock_cap: float = Field(gt=0, le=1)
+    max_names: int = Field(ge=1)
+    strict_risk_per_trade: float = Field(gt=0, le=0.02)  # a share: 0.005 is 0.5%
+    loose_risk_per_trade: float | None = Field(default=None, gt=0, le=0.02)
+    loose_total_cap: float | None = Field(default=None, gt=0, le=1)
+
+    @model_validator(mode="after")
+    def loose_pair(self) -> RiskTier:
+        if (self.loose_risk_per_trade is None) != (self.loose_total_cap is None):
+            raise ValueError("loose_risk_per_trade and loose_total_cap go together")
+        if self.loose_total_cap is not None and self.loose_total_cap > self.stock_cap:
+            raise ValueError("loose_total_cap must not exceed stock_cap")
+        return self
+
+
+class TierSet(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    low: RiskTier
+    mid: RiskTier
+    high: RiskTier
+
+    @model_validator(mode="after")
+    def loose_only_in_high(self) -> TierSet:
+        if self.low.loose_total_cap is not None or self.mid.loose_total_cap is not None:
+            raise ValueError("loose entries are allowed in the high tier only")
+        return self
+
+
+class RiskTiersConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    active_tier: Literal["low", "mid", "high"] | None = None  # None: tiers disabled
+    tiers: TierSet
+
+
+def load_risk_tiers(path: Path = PROJECT_ROOT / "configs/portfolio/risk_tiers.yaml"):
+    return RiskTiersConfig.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
 
 
 class PanicReentryConfig(BaseModel):

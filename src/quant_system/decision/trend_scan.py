@@ -22,7 +22,13 @@ from quant_system.quality.prices import PriceDataBlocked, critical_symbols
 from quant_system.settings import PROJECT_ROOT
 from quant_system.storage.sqlite import OperationsRegistry
 from quant_system.strategy import daily_loop
-from quant_system.strategy.config import TrendPullbackConfig, load_ratchet_trend_pullback_config
+from quant_system.strategy.config import (
+    RiskTiersConfig,
+    TrendPullbackConfig,
+    load_loose_trend_pullback_config,
+    load_ratchet_trend_pullback_config,
+    load_risk_tiers,
+)
 from quant_system.strategy.leverage_overlay import load_leverage_overlay_universe_config
 from quant_system.strategy.trend_pullback import etf_symbols, filter_masks
 from quant_system.universe.config import (
@@ -44,7 +50,9 @@ log = logging.getLogger(__name__)
 
 def rule_version(cfg: TrendPullbackConfig | None = None) -> str:
     cfg = cfg or load_ratchet_trend_pullback_config()
-    return hashlib.sha256(cfg.model_dump_json().encode()).hexdigest()
+    # the default is left out so signal records written before allow_red keep their version
+    payload = cfg.model_dump_json(exclude=None if cfg.allow_red else {"allow_red"})
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def default_symbols(themes: dict, mapping: dict) -> tuple[str, ...]:
@@ -67,8 +75,14 @@ def run_trend_scan(
     universe_paths,
     symbols: tuple[str, ...] | None = None,
     now_utc: datetime | None = None,
+    tiers: RiskTiersConfig | None = None,
 ) -> dict[str, Any]:
-    """Scan the session `as_of`; `symbols` narrows the universe without changing any row."""
+    """Scan the session `as_of`; `symbols` narrows the universe without changing any row.
+
+    With an active risk tier every entry row says which `gate` accepted or blocked it.
+    """
+    tiers = tiers or load_risk_tiers()
+    tier = getattr(tiers.tiers, tiers.active_tier) if tiers.active_tier else None
     cfg = load_ratchet_trend_pullback_config()
     sector_map = load_sector_signal_map()
     core = load_backtest_core_config(sector_map=sector_map)
@@ -106,6 +120,8 @@ def run_trend_scan(
         "index": {"note": INDEX_NOTE, "entries": []},
         "dropped": {},
     }
+    if tier:
+        scan["active_tier"] = tiers.active_tier
     try:
         features = load_feature_history(
             repository=repository,
@@ -146,10 +162,25 @@ def run_trend_scan(
         return scan
     keep = {*live, *(signal_etf[s] for s in live), *critical}
     frame = daily_loop.prepare_frame(features[features["symbol"].isin(keep)], cfg)
-    result = daily_loop.run(
-        frame, cfg, start=as_of, end=as_of, replay_start=replay_start, symbols=tuple(live),
-        sector_map=sector_map, core=core, themes=themes, suppress_open=False,
-    )  # fmt: skip
+    replay = {
+        "start": as_of, "end": as_of, "replay_start": replay_start, "suppress_open": False,
+        "sector_map": sector_map, "core": core, "themes": themes,
+    }  # fmt: skip
+    result = daily_loop.run(frame, cfg, symbols=tuple(live), **replay)
+    events = [(event, "strict", cfg) for event in result.events.to_dict("records")]
+    loose_cfg = load_loose_trend_pullback_config()
+    # single stocks only; the index rows are ETFs too
+    etfs = etf_symbols(sector_map, loose_cfg) | set(INDEX_SYMBOLS)
+    loose_symbols = tuple(s for s in live if s not in etfs)
+    # daily_loop.run reads an empty symbol list as "all"
+    if tier and tier.loose_total_cap is not None and loose_symbols:
+        strict = {e["symbol"] for e, *_ in events if e["decision"] == "accepted"}
+        loose = daily_loop.run(frame, loose_cfg, symbols=loose_symbols, **replay).events
+        events += [
+            (event, "loose", loose_cfg)
+            for event in loose.to_dict("records")
+            if event["decision"] == "accepted" and event["symbol"] not in strict
+        ]
     latest = as_of == _clock.latest_completed_session(now_utc or datetime.now(UTC))
     # sector strength is display only: added after the rules have decided
     returns = features.loc[
@@ -159,11 +190,17 @@ def run_trend_scan(
     sectors = {
         s: _sector_fields(signal_etf[s], sector_map.default, returns, names) for s in live
     }
-    for event in result.events.to_dict("records"):
-        row = _entry(event, cfg, latest=latest)
+    for event, gate, gate_cfg in events:
+        row = _entry(event, gate_cfg, latest=latest)
         row |= sectors[row["symbol"]]
+        if tier:
+            row |= {"gate": gate, "rule_version": rule_version(gate_cfg)}
         if row["symbol"] not in INDEX_SYMBOLS:
-            row["products"] = [p for p, (on, _) in mapping.items() if on == row["symbol"]]
+            # a loose entry never suggests a leveraged product
+            row["products"] = (
+                [] if gate == "loose"
+                else [p for p, (on, _) in mapping.items() if on == row["symbol"]]
+            )  # fmt: skip
         target = scan["index"] if row["symbol"] in INDEX_SYMBOLS else scan
         target["entries"].append(row)
     ok = filter_masks(frame, cfg, sector_map=sector_map, core=core, themes=themes)[1]
@@ -239,8 +276,9 @@ def log_trend_signals(scan: dict[str, Any], *, operations_database_path: Path) -
                 available_at_utc=cutoff,
                 data_cutoff_utc=cutoff,
                 earliest_order_session=date.fromisoformat(scan["earliest_order_session"]),
-                rule_version=scan["rule_version"],
-                payload={name: row[name] for name in _PAYLOAD},
+                rule_version=row.get("rule_version", scan["rule_version"]),
+                payload={name: row[name] for name in _PAYLOAD}
+                | ({"gate": row["gate"]} if "gate" in row else {}),
             )
 
 
