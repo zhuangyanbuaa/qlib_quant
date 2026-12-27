@@ -32,6 +32,7 @@ from quant_system.decision.panic_scan import (
 from quant_system.decision.positions import run_position_check_workflow
 from quant_system.decision.premarket import run_premarket_workflow
 from quant_system.decision.research import run_research_list_workflow
+from quant_system.decision.tier_forward import record_tier_forward
 from quant_system.decision.trend_scan import (
     log_trend_signals,
     run_trend_scan,
@@ -199,6 +200,20 @@ def run_daily_workbench_workflow(
         now_utc=generated_at_utc,
         live=publication_mode == "live",
     )
+    # after the signal log: today's logged entries are part of the record
+    if (
+        publication_mode == "live"
+        and signal_session == NyseSessionClock().latest_completed_session(generated_at_utc)
+    ):
+        forward = record_tier_forward(
+            repository=repository,
+            database_path=database_path,
+            operations_database_path=operations_database_path,
+            session=signal_session,
+            universe_paths=universe_paths,
+        )
+        if forward is not None:  # no active tier: the report is unchanged
+            report["tier_forward"] = forward
     if model_activation is not None:
         report["model_activation"] = model_activation
     if manual_news:

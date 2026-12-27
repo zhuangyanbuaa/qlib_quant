@@ -245,7 +245,7 @@ no command to close it yet.
 ### Journal backups
 
 Each daily run and `journal add-fill` copies `fills_manual`, `paper_fills`,
-`manual_decisions` and `signal_log` to `<data dir>/backups/journal-<UTC date>.sqlite`. A same-day
+`manual_decisions`, `signal_log` and `tier_forward` to `<data dir>/backups/journal-<UTC date>.sqlite`. A same-day
 backup is never overwritten by one with fewer rows. Backups sit on the same disk
 as the source, so they do not survive disk failure. Stop scheduled jobs before
 restoring.

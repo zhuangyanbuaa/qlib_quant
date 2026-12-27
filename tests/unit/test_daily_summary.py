@@ -648,3 +648,40 @@ def test_app_warns_about_skipped_files_once(tmp_path, monkeypatch):
     app = run_app(tmp_path, monkeypatch)
     hits = [w.value for w in app.warning if "premarket.json" in w.value]
     assert hits == [f"跳过无法读取的报告文件：{DATE}/zz/premarket.json"]
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["holdings", "all_cash"])
+def test_risk_tier_block_reaches_the_page_only_when_saved(tmp_path, monkeypatch, held):
+    money = {"used": 100.0, "used_pct": 0.1, "cap_pct": 0.3, "over": False}
+    tier = {
+        "active_tier": "high",
+        "base": [],
+        "stocks": money,
+        "names": {"used": 1, "max": 8, "over": False},
+    }
+    if held:
+        healthy(tmp_path)
+    else:
+        index(tmp_path)
+        positions(tmp_path)
+        journal(tmp_path)
+    old = {"session": DATE, "status": "SUCCESS", "data_cutoff_utc": CHECKED_AT, "violations": []}
+    put(tmp_path, "r", "portfolio_risk.json", old)
+    plain = load(tmp_path)["risk"]
+    assert "tier" not in plain if held else plain is None
+    put(tmp_path, "r", "portfolio_risk.json", old | {"tier": tier})
+    assert load(tmp_path)["risk"]["tier"] == tier
+    monkeypatch.setattr(
+        NyseSessionClock, "latest_completed_session", lambda *a: date_type.fromisoformat(DATE)
+    )
+    app = AppTest.from_string(
+        "from pathlib import Path\n"
+        "from apps.decision_dashboard import _render_daily_summary\n"
+        f"_render_daily_summary(Path({str(tmp_path)!r}), {DATE!r})\n",
+        default_timeout=30,
+    ).run()
+    assert not app.exception
+    assert any("个股合计：100.00（10.00%） / 上限 30%" in m.value for m in app.markdown)
+    put(tmp_path, "r", "portfolio_risk.json", old | {"status": "BLOCKED", "tier": tier})
+    blocked = load(tmp_path)["risk"]
+    assert "tier" not in blocked if held else blocked is None

@@ -145,6 +145,14 @@ def test_cash_etf_has_no_exit_check_and_buy_the_dip_keeps_its_rule(tmp_path) -> 
     assert rows["NVDA"]["exit_rule"] == "buy_the_dip" and rows["NVDA"]["max_sessions"] == 5
 
 
+def test_core_tagged_index_has_no_exit_rule_and_untagged_keeps_the_trail(tmp_path) -> None:
+    repo = bars(tmp_path, {("QQQ", 9): low_close(50.0), ("SPY", 9): low_close(50.0)})
+    rows = check(tmp_path, repo, [buy("QQQ", stop=None, strategy="core"), buy("SPY", stop=None)])
+    assert verdict(rows["QQQ"]) == ("HOLD", "core_no_exit_check")
+    assert rows["QQQ"]["exit_rule"] == "core" and rows["QQQ"]["stop_line"] is None
+    assert verdict(rows["SPY"]) == ("REVIEW_MISSING_PLAN", "missing_stop")
+
+
 @pytest.mark.parametrize("strategy", ["manual", "buy_the_dip"])
 def test_leveraged_product_uses_the_underlying_whatever_the_label(tmp_path, strategy) -> None:
     log_id = signal(tmp_path)

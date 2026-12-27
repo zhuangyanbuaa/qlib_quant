@@ -4,13 +4,29 @@
 import shlex
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import pytest
-from test_portfolio_risk import CLOCK, SESSION, STRATEGY, UNIVERSE, bar, journal, run, seed
+from test_portfolio_risk import (
+    CLOCK,
+    HIGH,
+    LOW,
+    MID,
+    NONE,
+    SESSION,
+    STRATEGY,
+    TIERS,
+    UNIVERSE,
+    bar,
+    journal,
+    run,
+    seed,
+)
 from typer.testing import CliRunner
 
 from quant_system.cli import app
-from quant_system.decision import pretrade, trend_scan
+from quant_system.decision import portfolio_risk, pretrade, trend_scan
+from quant_system.decision.journal import reconstruct_open_positions
 from quant_system.decision.portfolio_risk import leverage_map, load_risk_limits
 from quant_system.settings import get_settings
 from quant_system.storage.events import ManualEarnings
@@ -163,7 +179,7 @@ def log_signal(ops, symbol, stop, session=SESSION):
 
 
 def check(tmp_path, symbol="AAA", *, repo=None, fills=(), cash=100_000.0, price=None,
-          now=NOW, limits=LIMITS, config=CONFIG):  # fmt: skip
+          now=NOW, limits=LIMITS, config=CONFIG, tiers=None):  # fmt: skip
     repo = repo or seed(tmp_path, symbols=SYMBOLS)
     ops = tmp_path / "ops.sqlite"
     if fills:
@@ -173,6 +189,7 @@ def check(tmp_path, symbol="AAA", *, repo=None, fills=(), cash=100_000.0, price=
         operations_database_path=ops, symbol=symbol, price=price, limits=limits, config=config,
         leverage_universe=UNIVERSE, strategy_config=STRATEGY, universe_paths=(),
         portfolio_cash=cash, portfolio_cash_as_of=SESSION if cash is not None else None, now=now,
+        tiers=tiers,
     )  # fmt: skip
 
 
@@ -435,3 +452,328 @@ def test_unchecked_signal_is_not_reported_as_no_entry(tmp_path, monkeypatch) -> 
     assert dict(result["checks"])["今天有可买的买点"] == [
         f"无法判断 AAA 在 {result['session']} 有没有买点"
     ]
+
+
+# --- risk tiers ---
+
+def held_row(symbol, value, *, core=False, loose=False, close=100.0):
+    return holding(symbol, value) | {"core": core, "loose": loose, "close": close}
+
+
+def tsize(tier, *, rows=(), cash=100_000.0, risk=5.0, loose=False, symbol="AAA", under=None,
+          multiplier=1.0, limits=LIMITS):  # fmt: skip
+    new = {"symbol": symbol, "underlying": under or symbol, "multiplier": multiplier}
+    if loose:
+        new["loose"] = True
+    return pretrade.max_shares(
+        price=100.0, per_share_risk=risk, new=new, rows=list(rows), cash=cash, limits=limits,
+        config=CONFIG, caps=CAPS, tier=getattr(TIERS.tiers, tier),
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize(("tier", "cap", "names"), [("low", 25, 3), ("mid", 50, 6),
+                                                     ("high", 30, 8)])  # fmt: skip
+def test_tier_stock_cap_and_names(tier, cap, names) -> None:
+    rows = [held_row("BBB", (cap - 5) * 1_000.0)]
+    wide = LIMITS.model_copy(
+        update={"max_single_position_pct": 1.0, "max_underlying_exposure_pct": 1.0}
+    )
+    # 50% cash is no longer required; the sleeve cap replaces it
+    assert tsize(tier, rows=rows, cash=(105 - cap) * 1_000.0, risk=1.0, limits=wide) == (
+        50, "个股合计上限",
+    )  # fmt: skip
+    full = [held_row(f"S{i}", 100.0) for i in range(names)]
+    assert tsize(tier, rows=full, cash=100_000.0 - 100 * names) == (0, "个股持股数")
+    assert tsize(tier, rows=full[1:], cash=100_100.0 - 100 * names)[0] > 0
+    over = [held_row(s, 10_000.0) for s in ("BBB", "CCC", "DDD", "EEE", "FFF")]
+    over.append(held_row("GGG", 1_000.0))
+    assert tsize(tier, rows=over, cash=49_000.0)[1].startswith("现在已超限")
+
+
+def test_tier_risk_per_trade_loose_total_and_loose_breach() -> None:
+    assert tsize("high", risk=10.0) == (50, "单笔风险")  # 0.5%
+    assert tsize("high", risk=10.0, loose=True) == (25, "单笔风险")  # 0.25%
+    used = [held_row("BBB", 9_000.0, loose=True)]
+    assert tsize("high", rows=used, cash=91_000.0, risk=1.0, loose=True) == (
+        10, "放宽买点合计上限",
+    )  # fmt: skip
+    over = [held_row("BBB", 11_000.0, loose=True)]
+    assert tsize("high", rows=over, cash=89_000.0, loose=True)[1] == (
+        "现在已超限：放宽买点合计上限"
+    )
+    assert tsize("high", rows=over, cash=89_000.0) == (100, "单笔风险")
+    assert tsize("mid", rows=over, cash=89_000.0) == (100, "单笔风险")  # no loose total there
+
+
+def test_core_is_unlimited_and_leaves_underlying_room() -> None:
+    core = [held_row("QQQ", 100_000.0, core=True)]
+    assert not pretrade.breaches(core, 0.0, LIMITS, CONFIG, CAPS, TIERS.tiers.high)
+    assert tsize("high", rows=core, cash=0.0, symbol="TQQQ", under="QQQ", multiplier=3.0,
+                 risk=0.1) == (35, "该产品上限")  # fmt: skip
+    # money is cash, cash ETFs and core: even a 100% sleeve cap never asks for more
+    rows = [held_row("QQQ", 3_000.0, core=True), held_row("SGOV", 2_000.0),
+            held_row("BBB", 95_000.0)]  # fmt: skip
+    wide = LIMITS.model_copy(
+        update={"max_single_position_pct": 1.0, "max_underlying_exposure_pct": 1.0}
+    )
+    tier = TIERS.tiers.high.model_copy(
+        update={"stock_cap": 1.0, "strict_risk_per_trade": 0.02}
+    )
+    new = {"symbol": "AAA", "underlying": "AAA", "multiplier": 1.0}
+    assert pretrade.max_shares(
+        price=100.0, per_share_risk=0.1, new=new, rows=rows, cash=0.0,
+        limits=wide, config=CONFIG,
+        caps=CAPS, tier=tier,
+    )[0] == 50  # fmt: skip
+
+
+@pytest.mark.parametrize(("cash", "amount"), [(1_000.0, 9_000.0), (-500.0, 4_000.0),
+                                              (20_000.0, 5_000.0), (0.0, 10_000.0)])  # fmt: skip
+def test_funding_order_and_split(cash, amount) -> None:
+    rows = [held_row("SPY", 30_000.0, core=True, close=700.0),
+            held_row("SGOV", 10_000.0, close=100.0), held_row("BBB", 5_000.0)]  # fmt: skip
+    for tier in ("low", "mid", "high"):
+        paid = pretrade._funding(amount, rows, cash, tier)
+        assert cash + sum(x["value"] for x in paid["sell"]) - amount >= -1e-6
+        assert all(x["symbol"] != "BBB" for x in paid["sell"])
+    mid = pretrade._funding(9_000.0, rows, 1_000.0, "mid")
+    assert mid == {"cash": 1_000.0, "sell": [{"symbol": "SGOV", "value": 8_000.0, "shares": 80}]}
+    deep = pretrade._funding(15_000.0, rows, 1_000.0, "high")["sell"]
+    assert [(x["symbol"], x["shares"]) for x in deep] == [("SGOV", 100), ("SPY", 6)]
+    # low: core 30k against a 20k cash side (cash 10k, SGOV 10k)
+    low = pretrade._funding(20_000.0, rows, 10_000.0, "low")
+    assert low["cash"] == 8_000.0
+    assert low["sell"] == [{"symbol": "SPY", "value": 12_600.0, "shares": 18}]
+
+
+def record(tmp_path, symbol, quantity=10, *, strategy=None, signal_id=None):
+    with OperationsRegistry(tmp_path / "ops.sqlite") as registry:
+        registry.record_manual_fill(
+            symbol=symbol, side="BUY", quantity=quantity, price=100.0, strategy=strategy,
+            signal_id=signal_id, fill_time_utc=datetime(2026, 10, 1, 15, tzinfo=UTC),
+        )  # fmt: skip
+
+
+def gated(symbol, gate, **kwargs):
+    return entry(symbol, **kwargs) | {"gate": gate, "rule_version": f"v-{gate}"}
+
+
+def log_gated(ops, symbol, gate, *, version=None, payload_gate=True, decision="accepted"):
+    with OperationsRegistry(ops) as registry:
+        return registry.append_signal_log(
+            strategy="trend_pullback", symbol=symbol, signal_kind="entry", event_code="pivot",
+            signal_session=SESSION, available_at_utc=CLOCK.available_at_utc(SESSION),
+            data_cutoff_utc=CLOCK.available_at_utc(SESSION),
+            rule_version=version or f"v-{gate}",
+            payload={"S": 95.0, "decision": decision}
+            | ({"gate": gate} if payload_gate else {}),
+        )[0]  # fmt: skip
+
+
+def test_no_tier_keeps_today_output(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch, entry("AAA"))
+    repo = seed(tmp_path, symbols=SYMBOLS)
+    record(tmp_path, "QQQ", 200, strategy="core")
+    kwargs = dict(
+        repository=repo, database_path=tmp_path / "analytics.duckdb",
+        operations_database_path=tmp_path / "ops.sqlite", limits=LIMITS,
+        leverage_universe=UNIVERSE, strategy_config=STRATEGY, portfolio_cash=80_000.0,
+        portfolio_cash_as_of=SESSION, now=NOW,
+    )  # fmt: skip
+    report = portfolio_risk.run_portfolio_risk_workflow(**kwargs, tiers=NONE, run_id=uuid4())
+    assert {v["rule"] for v in report["violations"]} == {"max_single_position_pct"}
+    assert "active_tier" not in report and "core" not in report["positions"][0]
+    same = portfolio_risk.run_portfolio_risk_workflow(**kwargs, run_id=UUID(report["run_id"]))
+    assert same == report
+    result = check(tmp_path, repo=repo, cash=80_000.0, tiers=NONE)
+    assert not {"active_tier", "gate", "funding"} & set(result)
+    assert result == check(tmp_path, repo=repo, cash=80_000.0)
+    assert "档位" not in pretrade.render_pretrade(result)
+
+
+def test_risk_report_marks_core_and_loose(tmp_path) -> None:
+    ops = tmp_path / "ops.sqlite"
+    current = trend_scan.rule_version()
+    old = log_gated(ops, "AAA", "strict", version=current, payload_gate=False)
+    stale = log_gated(ops, "MU", "strict", version="older", payload_gate=False)
+    record(tmp_path, "SPY", 1000, strategy="core")
+    record(tmp_path, "AAA", 10, strategy="trend_pullback", signal_id=old)
+    record(tmp_path, "MU", 1, signal_id=stale)
+    record(tmp_path, "QQQ", 200)  # no core tag: an ordinary holding, and no signal
+    record(tmp_path, "TQQQ", 1)
+    report = run(tmp_path, seed(tmp_path, symbols=SYMBOLS), ops, LIMITS, cash=1_000.0, tiers=HIGH)
+    rows = {r["symbol"]: r for r in report["positions"]}
+    assert {s for s, r in rows.items() if r["core"]} == {"SPY"}
+    assert {s for s, r in rows.items() if r["loose"]} == {"MU", "QQQ"}
+    found = {(v["rule"], v["subject"]) for v in report["violations"]}
+    assert {("loose_total_cap", None), ("max_single_position_pct", "QQQ")} <= found
+    assert ("max_single_position_pct", "SPY") not in found
+    assert not any(rule == "min_cash_pct" for rule, _ in found)
+    assert report["active_tier"] == "high"
+    assert "min_cash_pct" not in report["unconfigured_rules"]
+
+
+def test_tier_check_strict_and_loose(tmp_path, monkeypatch) -> None:
+    repo = seed(tmp_path, symbols=SYMBOLS)
+    record(tmp_path, "QQQ", 1000, strategy="core")
+    strict_id = log_gated(tmp_path / "ops.sqlite", "AAA", "strict", decision="filtered")
+    log_id = log_gated(tmp_path / "ops.sqlite", "AAA", "loose")
+    stub(monkeypatch, gated("AAA", "strict", status="BLOCKED", reason="filtered:regime_red"),
+         gated("AAA", "loose"))  # fmt: skip
+
+    high = check(tmp_path, repo=repo, cash=0.0, tiers=HIGH)
+    assert high["passed"], high["checks"]
+    assert (high["gate"], high["shares"]) == ("loose", 50)  # 0.25% of 100k / 5
+    assert f"--signal-id {log_id}" in high["command"]
+    assert high["funding"] == {
+        "cash": 0.0, "sell": [{"symbol": "QQQ", "value": 5_000.0, "shares": 50}],
+    }  # fmt: skip
+    text = pretrade.render_pretrade(high)
+    assert "档位：高；买点：放宽，未见改善" in text and "卖出 QQQ 50 股" in text
+    # each row finds its own rules' record, whichever the log returns first
+    stub(monkeypatch, gated("AAA", "strict"))
+    assert f"--signal-id {strict_id}" in check(tmp_path, repo=repo, cash=0.0, tiers=HIGH)["command"]
+    stub(monkeypatch, gated("AAA", "strict", status="BLOCKED", reason="filtered:regime_red"),
+         gated("AAA", "loose"))  # fmt: skip
+    for tiers in (LOW, MID):
+        refused = check(tmp_path, repo=repo, cash=0.0, tiers=tiers)
+        assert failed(refused) == {2} and "不能买放宽买点" in str(refused["checks"])
+
+
+def test_leveraged_refuses_a_loose_only_entry(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch, gated("MU", "loose"))
+    result = check(tmp_path, "MUU", tiers=HIGH)
+    assert 2 in failed(result) and "不能用于杠杆产品" in str(result["checks"])
+    assert "没有买点" not in str(result["checks"]) and result["command"] is None
+
+
+def test_only_accepted_strict_records_of_every_buy_count_as_strict(tmp_path) -> None:
+    ops = tmp_path / "ops.sqlite"
+    good = log_gated(ops, "AAA", "strict")
+    mu = log_gated(ops, "MU", "strict")
+    filtered = log_gated(ops, "SOXX", "strict", decision="filtered")
+    record(tmp_path, "AAA", 140)  # no id first, then a strict one
+    record(tmp_path, "AAA", 1, signal_id=good)
+    record(tmp_path, "MU", 1, signal_id=mu)  # strict first, then none
+    record(tmp_path, "MU", 1)
+    record(tmp_path, "SOXX", 1, signal_id=filtered)
+    record(tmp_path, "QQQ", 1, signal_id=good)  # another stock's record
+    repo = seed(tmp_path, symbols=SYMBOLS)
+
+    def loose():
+        report = run(tmp_path, repo, ops, LIMITS, cash=100_000.0, tiers=HIGH)
+        return {r["symbol"] for r in report["positions"] if r["loose"]}
+
+    assert loose() == {"AAA", "MU", "SOXX", "QQQ"}
+    with OperationsRegistry(ops) as registry:
+        registry.record_manual_fill(
+            symbol="AAA", side="SELL", quantity=141, price=100.0,
+            fill_time_utc=datetime(2026, 10, 2, 15, tzinfo=UTC),
+        )  # fmt: skip
+        registry.record_manual_fill(
+            symbol="AAA", side="BUY", quantity=1, price=100.0, signal_id=good,
+            fill_time_utc=datetime(2026, 10, 5, 15, tzinfo=UTC),
+        )  # fmt: skip
+        (held,) = [p for p in reconstruct_open_positions(registry.manual_fills())
+                   if p.symbol == "AAA"]  # fmt: skip
+    assert held.signal_ids == (good,) and "signal_ids" not in held.to_dict()
+    assert loose() == {"MU", "SOXX", "QQQ"}
+
+
+@pytest.mark.parametrize("change", [{"strategy": "buy_the_dip"}, {"signal_kind": "exit"},
+                                    {"symbol": "BBB"}])  # fmt: skip
+def test_strict_entry_needs_its_own_entry_record(change) -> None:
+    good = {
+        "strategy": "trend_pullback", "signal_kind": "entry", "symbol": "AAA",
+        "rule_version": "v", "payload_json": '{"gate": "strict", "decision": "accepted"}',
+    }  # fmt: skip
+    assert portfolio_risk._strict_entry(good, "AAA", "v")
+    assert not portfolio_risk._strict_entry(good | change, "AAA", "v")
+
+
+def test_core_needs_an_index_symbol(tmp_path) -> None:
+    record(tmp_path, "AAA", 500, strategy="core")
+    report = run(tmp_path, seed(tmp_path, symbols=SYMBOLS), tmp_path / "ops.sqlite", LIMITS,
+                 cash=1_000.0, tiers=HIGH)  # fmt: skip
+    assert not report["positions"][0]["core"]
+    assert ("max_single_position_pct", "AAA") in {
+        (v["rule"], v["subject"]) for v in report["violations"]
+    }
+
+
+def test_too_many_names_after_a_tier_switch_stops_every_buy() -> None:
+    rows = [held_row(f"S{i}", 1_000.0) for i in range(4)]  # fine in mid, over in low
+    assert pretrade.breaches(rows, 96_000.0, LIMITS, CONFIG, CAPS, TIERS.tiers.low) == [
+        ("max_names", None)
+    ]
+    assert tsize("low", rows=rows, cash=96_000.0, symbol="TQQQ", under="QQQ",
+                 multiplier=3.0) == (0, "现在已超限：个股持股数")  # fmt: skip
+
+
+def test_core_holdings_use_no_name() -> None:
+    rows = [held_row("S0", 100.0), held_row("S1", 100.0),
+            held_row("SPY", 40_000.0, core=True), held_row("QQQ", 40_000.0, core=True)]  # fmt: skip
+    assert tsize("low", rows=rows, cash=19_800.0)[0] > 0
+
+
+def test_negative_cash_is_said_in_the_funding(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch, gated("AAA", "strict"))
+    record(tmp_path, "QQQ", 1000, strategy="core")
+    result = check(tmp_path, cash=-500.0, tiers=HIGH)
+    assert result["passed"], result["checks"]
+    assert result["funding"]["deficit"] == 500.0
+    assert "现金为负 500.00，卖出金额已包含补足部分" in pretrade.render_pretrade(result)
+
+
+LOOSE_NOTE = "按放宽买点计算额度"
+
+
+@pytest.mark.parametrize(
+    ("price", "loose_shares", "strict_shares"),
+    [(None, 46, 105), (96.0, 46, 158), (102.0, 37, 75)],  # the close is 100
+)
+@pytest.mark.parametrize("record_kind", ["none", "filtered", "strict", "loose"])
+def test_a_passing_check_never_leads_to_a_new_violation(
+    tmp_path, monkeypatch, record_kind, price, loose_shares, strict_shares
+) -> None:
+    shares = strict_shares if record_kind == "strict" else loose_shares
+    repo, ops = seed(tmp_path, symbols=SYMBOLS), tmp_path / "ops.sqlite"
+    record(tmp_path, "QQQ", 1000, strategy="core")
+    record(tmp_path, "MU", 10)  # no signal: 5,956 of loose use
+    gate = "loose" if record_kind == "loose" else "strict"
+    if record_kind != "none":
+        decision = "filtered" if record_kind == "filtered" else "accepted"
+        log_gated(ops, "AAA", gate, decision=decision)
+    stub(monkeypatch, gated("AAA", gate))
+
+    def violations(cash):
+        report = run(tmp_path, repo, ops, LIMITS, cash=cash, tiers=HIGH)
+        return {(v["rule"], v["subject"]) for v in report["violations"]}
+
+    result = check(tmp_path, repo=repo, cash=0.0, price=price, tiers=HIGH)
+    assert result["passed"], result["checks"]
+    assert (result["gate"], result["shares"]) == (gate, shares)
+    assert any(LOOSE_NOTE in n for n in result["notes"]) == (record_kind in ("none", "filtered"))
+    before = violations(0.0)
+    parts = shlex.split(result["command"])
+    signal_id = parts[parts.index("--signal-id") + 1] if "--signal-id" in parts else None
+    record(tmp_path, "AAA", result["shares"], strategy="trend_pullback", signal_id=signal_id)
+    assert violations(-result["price"] * result["shares"]) <= before
+
+
+@pytest.mark.parametrize("symbol", ["AAA", "QQQ"])  # an untagged index buy is loose too
+def test_no_record_and_no_loose_room_does_not_pass(tmp_path, monkeypatch, symbol) -> None:
+    record(tmp_path, "MU", 20)  # over the loose total
+    stub(monkeypatch, gated(symbol, "strict"))
+    result = check(tmp_path, symbol, tiers=HIGH)
+    assert not result["passed"] and "放宽买点合计上限" in str(result["checks"])
+
+
+@pytest.mark.parametrize("tiers", [LOW, MID])
+def test_no_record_changes_nothing_without_a_loose_cap(tmp_path, monkeypatch, tiers) -> None:
+    record(tmp_path, "MU", 20)
+    stub(monkeypatch, gated("AAA", "strict"))
+    result = check(tmp_path, tiers=tiers)
+    assert result["passed"], result["checks"]
+    assert result["shares"] == 111  # 0.5% of 111,913 / 5
+    assert not any(LOOSE_NOTE in n for n in result["notes"])

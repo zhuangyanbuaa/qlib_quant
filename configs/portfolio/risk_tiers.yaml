@@ -1,0 +1,20 @@
+# 高、中、低三档（docs/plans/2026-12-27-risk-tiers.md）。active_tier: null 表示不启用档位。
+active_tier: high
+tiers:
+  low:
+    base: {SPY: 0.5}          # 其余为现金类
+    stock_cap: 0.25
+    max_names: 3
+    strict_risk_per_trade: 0.005
+  mid:
+    base: {SPY: 1.0}
+    stock_cap: 0.50
+    max_names: 6
+    strict_risk_per_trade: 0.005
+  high:
+    base: {QQQ: 1.0}
+    stock_cap: 0.30
+    max_names: 8
+    strict_risk_per_trade: 0.005
+    loose_risk_per_trade: 0.0025
+    loose_total_cap: 0.10

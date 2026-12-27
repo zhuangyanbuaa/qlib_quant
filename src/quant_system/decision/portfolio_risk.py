@@ -19,10 +19,12 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from quant_system.decision.holding_exits import CASH_SYMBOLS
 from quant_system.decision.journal import (
+    is_core,
     reconstruct_open_positions,
     recorded_date_ny,
     split_since_recorded,
 )
+from quant_system.decision.labels import tier_lines
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.features.point_in_time import build_point_in_time_features
 from quant_system.quality.prices import (
@@ -35,7 +37,12 @@ from quant_system.storage.duckdb import DuckDBAnalytics
 from quant_system.storage.parquet import ParquetRepository
 from quant_system.storage.sqlite import OperationsRegistry
 from quant_system.strategy.buy_the_dip import BuyTheDipStrategy
-from quant_system.strategy.config import BuyTheDipConfig
+from quant_system.strategy.config import (
+    BuyTheDipConfig,
+    RiskTier,
+    RiskTiersConfig,
+    load_risk_tiers,
+)
 from quant_system.strategy.leverage_overlay import LeverageOverlayUniverseConfig
 
 PCT_RULES = (
@@ -123,6 +130,25 @@ def leverage_map(
     return mapping, known
 
 
+def active_tier(tiers: RiskTiersConfig) -> RiskTier | None:
+    return getattr(tiers.tiers, tiers.active_tier) if tiers.active_tier else None
+
+
+def _strict_entry(record: dict[str, Any] | None, symbol: str, current: str) -> bool:
+    """Whether a signal log record proves a BUY was made on an accepted current-rules entry."""
+    wanted = ("trend_pullback", "entry", symbol)
+    if not record or (record["strategy"], record["signal_kind"], record["symbol"]) != wanted:
+        return False
+    try:
+        payload = json.loads(record["payload_json"])
+        gate, decision = payload.get("gate"), payload.get("decision")
+    except (ValueError, TypeError, AttributeError):
+        return False
+    if decision != "accepted":
+        return False
+    return gate == "strict" or (gate is None and record["rule_version"] == current)
+
+
 def tradable_price_symbols(
     mapping: dict[str, tuple[str, float]], held: Iterable[str], *, exclude: Iterable[str] = ()
 ) -> tuple[str, ...]:
@@ -144,6 +170,7 @@ def run_portfolio_risk_workflow(
     portfolio_cash_as_of: date | None,
     now: datetime | None = None,
     run_id: UUID | None = None,
+    tiers: RiskTiersConfig | None = None,
 ) -> dict[str, Any]:
     """Compute current portfolio risk; any blocking condition returns no risk conclusions."""
     now = (now or datetime.now(UTC)).astimezone(UTC)
@@ -151,6 +178,9 @@ def run_portfolio_risk_workflow(
     session = clock.latest_completed_session(now)
     with OperationsRegistry(operations_database_path) as registry:
         fills = registry.manual_fills()
+        tiers = tiers or load_risk_tiers()
+        tier = active_tier(tiers)
+        signals = {row["log_id"]: row for row in registry.signal_log()} if tier else {}
     positions = reconstruct_open_positions(fills)
     mapping, known_basis = leverage_map(leverage_universe, limits)
     basis = {p.symbol: mapping.get(p.symbol, (p.symbol, 1.0)) for p in positions}
@@ -222,6 +252,10 @@ def run_portfolio_risk_workflow(
 
     cash, cash_note = _adjusted_cash(fills, portfolio_cash, portfolio_cash_as_of)
     rows = []
+    if tier:  # imported here: trend_scan imports this module
+        from quant_system.decision.trend_scan import rule_version
+
+        current_version = rule_version()
     for position in positions:
         close = float(bars[position.symbol]["close"])
         market_value = close * position.quantity
@@ -239,11 +273,23 @@ def run_portfolio_risk_workflow(
                 "multiplier": multiplier,
             }
         )
+        if tier:
+            core = is_core(position)
+            rows[-1]["core"] = core
+            rows[-1]["loose"] = (
+                not core
+                and multiplier == 1
+                and position.symbol not in CASH_SYMBOLS
+                and not all(
+                    _strict_entry(signals.get(i), position.symbol, current_version)
+                    for i in position.signal_ids
+                )
+            )
     equity = cash + sum(row["market_value"] for row in rows)
     if equity <= 0:
         report.update(status="BLOCKED", blocked_reasons=["non_positive_equity"])
         return report
-    summary, underlying_rows, violations = limit_state(limits, rows, cash)
+    summary, underlying_rows, violations = limit_state(limits, rows, cash, tier)
     summary.update(cash_note)
 
     # shortcut: 线性一日近似、无 beta，需要时再加 beta
@@ -290,7 +336,11 @@ def run_portfolio_risk_workflow(
         market_regime={"symbol": "QQQ", "regime": str(qqq.iloc[-1]["market_regime"])},
         corporate_actions=_corporate_actions(latest, session, clock),
         violations=violations,
-        unconfigured_rules=[name for name in PCT_RULES if getattr(limits, name) is None],
+        unconfigured_rules=[
+            name
+            for name in PCT_RULES
+            if getattr(limits, name) is None and not (tier and name == "min_cash_pct")
+        ],
         assumed_1x=sorted(
             s
             for s in basis
@@ -298,7 +348,62 @@ def run_portfolio_risk_workflow(
         ),
         leverage_basis={s: {"underlying": u, "multiplier": m} for s, (u, m) in basis.items()},
     )
+    if tier:
+        report["active_tier"] = tiers.active_tier
+        report["tier"] = tier_block(tiers.active_tier, tier, rows, summary)
     return report
+
+
+def tier_block(
+    name: str, tier: RiskTier, rows: list[dict[str, Any]], summary: dict[str, Any]
+) -> dict[str, Any]:
+    """Display figures of the active tier: base target against actual, and the stock limits.
+
+    The base target splits what the stocks leave (equity - sleeve); its cash share is compared
+    with cash plus cash ETFs.
+    """
+    equity = summary["equity"]
+    stocks = [r for r in rows if r["symbol"] not in CASH_SYMBOLS and not r.get("core")]
+    sleeve = sum(r["market_value"] for r in stocks)
+
+    def used(held: list[dict[str, Any]], cap: float) -> dict[str, Any]:
+        value = sum(r["market_value"] for r in held)
+        return {
+            "used": value,
+            "used_pct": value / equity,
+            "cap_pct": cap,
+            "over": value / equity > cap + TOLERANCE,
+        }
+
+    weights = tier.base.model_dump()
+    held = {r["symbol"]: r["market_value"] for r in rows if r.get("core")}
+    # a core holding outside this tier's base has target 0
+    parts = [(s, w, held.get(s, 0.0)) for s, w in weights.items() if w or s in held]
+    cash = summary["cash"] + summary["cash_equivalents"]
+    parts.append(("cash", 1 - sum(weights.values()), cash))
+    base = []
+    for symbol, weight, actual in parts:
+        target = max(equity - sleeve, 0.0) * weight
+        base.append(
+            {
+                "symbol": symbol,
+                "target": target,
+                "target_pct": target / equity,
+                "actual": actual,
+                "actual_pct": actual / equity,
+                "difference": actual - target,
+            }
+        )
+    count = sum(r["multiplier"] == 1 for r in stocks)  # as pretrade counts names
+    block = {
+        "active_tier": name,
+        "base": base,
+        "stocks": used(stocks, tier.stock_cap),
+        "names": {"used": count, "max": tier.max_names, "over": count > tier.max_names},
+    }
+    if tier.loose_total_cap is not None:
+        block["loose"] = used([r for r in stocks if r.get("loose")], tier.loose_total_cap)
+    return block
 
 
 def _adjusted_cash(
@@ -325,11 +430,16 @@ def _adjusted_cash(
 
 
 def limit_state(
-    limits: RiskLimits, rows: list[dict[str, Any]], cash: float
+    limits: RiskLimits,
+    rows: list[dict[str, Any]],
+    cash: float,
+    tier: RiskTier | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """(summary, underlying rows, violations) of holdings plus cash; sets each row's weight.
 
     Cash ETFs count as cash: no exposure and no single-position cap. Equity must be positive.
+    With a risk tier, rows marked `core` have no exposure or single-position cap either, and the
+    tier's stock limits (rows marked `loose` for the loose one) replace the minimum cash.
     """
     equity = cash + sum(row["market_value"] for row in rows)
     exposure: dict[str, float] = {}
@@ -338,6 +448,8 @@ def limit_state(
         row["weight"] = row["market_value"] / equity
         if row["symbol"] in CASH_SYMBOLS:
             equivalents += row["market_value"]
+            continue
+        if tier and row.get("core"):
             continue
         exposure[row["underlying"]] = (
             exposure.get(row["underlying"], 0.0) + row["market_value"] * row["multiplier"]
@@ -355,7 +467,7 @@ def limit_state(
         {"underlying": name, "direction_exposure": value, "pct_of_equity": value / equity}
         for name, value in sorted(exposure.items())
     ]
-    return summary, underlying_rows, _violations(limits, rows, underlying_rows, summary)
+    return summary, underlying_rows, _violations(limits, rows, underlying_rows, summary, tier)
 
 
 def _violations(
@@ -363,6 +475,7 @@ def _violations(
     rows: list[dict[str, Any]],
     underlying_rows: list[dict[str, Any]],
     summary: dict[str, Any],
+    tier: RiskTier | None,
 ) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
 
@@ -375,9 +488,18 @@ def _violations(
         over("max_underlying_exposure_pct", row["pct_of_equity"], row["underlying"])
     over("max_leveraged_product_pct", summary["leveraged_product_pct"])
     for row in rows:
-        if row["symbol"] not in CASH_SYMBOLS:
+        if row["symbol"] not in CASH_SYMBOLS and not (tier and row.get("core")):
             over("max_single_position_pct", row["weight"], row["symbol"])
-    if limits.min_cash_pct is not None and summary["cash_pct"] < limits.min_cash_pct - TOLERANCE:
+    if tier:
+        stocks = [r for r in rows if r["symbol"] not in CASH_SYMBOLS and not r.get("core")]
+        for rule, limit, held in (
+            ("stock_cap", tier.stock_cap, stocks),
+            ("loose_total_cap", tier.loose_total_cap, [r for r in stocks if r.get("loose")]),
+        ):
+            actual = sum(r["market_value"] for r in held) / summary["equity"]
+            if limit is not None and actual > limit + TOLERANCE:
+                found.append({"rule": rule, "subject": None, "limit": limit, "actual": actual})
+    elif limits.min_cash_pct is not None and summary["cash_pct"] < limits.min_cash_pct - TOLERANCE:
         found.append(
             {
                 "rule": "min_cash_pct",
@@ -510,6 +632,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         *([f"- **{name}**" for name in report["assumed_1x"]] if report["assumed_1x"] else ["无。"]),
         "",
     ]
+    if tier := report.get("tier"):
+        lines += ["## 档位", "", *(f"- {line}" for line in tier_lines(tier)), ""]
     summary = report["summary"]
     lines += ["## 汇总", ""]
     lines += _table(

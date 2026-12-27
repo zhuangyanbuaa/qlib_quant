@@ -157,6 +157,8 @@ def filter_masks(
         (pd.isna(regime) | (np.asarray(regime, dtype=object) == MarketRegime.RED)),
         index=frame.index,
     )
+    if cfg.allow_red:  # missing critical prices are still blocked by `ok`
+        red[:] = False
     return valid, ok, red, reason
 
 

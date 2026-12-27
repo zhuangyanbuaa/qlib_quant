@@ -43,6 +43,7 @@ COLUMNS = {
     "first_recorded_at_utc": "首次录入时间 (UTC)", "last_recorded_at_utc": "最后录入时间 (UTC)",
     "cost_basis": "持仓成本", "buy_commission": "买入佣金",
     "realized_sell_commission": "已实现卖出佣金", "strategy": "策略", "stops": "录入止损",
+    "signal_ids": "各笔买入信号",
     "quantity": "股数", "average_entry_price": "平均成本", "current_close": "收盘价",
     "market_value": "市值", "sessions_held": "持有交易日", "estimated_exit_price": "预估卖价",
     "unrealized_pnl": "未实现盈亏", "unrealized_return_pct": "浮动盈亏 %", "primary_reason": "原因",
@@ -170,6 +171,7 @@ TEXT = {
     "max_sessions_reached": "持有期已满", "missing_stop": "缺录入止损",
     "missing_signal_stop": "缺信号止损记录", "missing_underlying_bar": "缺标的价格数据",
     "cash_no_exit_check": "现金类，不检查出场",
+    "core_no_exit_check": "指数底仓，不检查出场", "core": "指数底仓",
     "trail": "移动止盈", "leveraged": "杠杆产品", "cash": "现金类",
     "failure_fraction_exceeded": "抓取失败比例超限", "critical_price_not_current": "关键价格不是最新",
     "critical_price_unreliable": "关键价格不可靠", "position_price_unreliable": "持仓价格不可靠",
@@ -177,6 +179,7 @@ TEXT = {
     "portfolio_cash_not_finite": "现金数值无效", "non_positive_equity": "权益不为正",
     "max_underlying_exposure_pct": "单一正股敞口上限", "max_leveraged_product_pct": "杠杆产品占比上限",
     "max_single_position_pct": "单一持仓占比上限", "min_cash_pct": "最低现金占比",
+    "stock_cap": "个股合计上限", "loose_total_cap": "放宽买点合计上限",
     # digest entry reasons
     "canonical_rules_not_passed": "规则未通过", "high_news_risk": "新闻风险高",
     "order_session_expired": "订单日已过期", "critical_prices_blocked": "关键价格被阻断",
@@ -369,6 +372,53 @@ def strength_text(row: dict) -> str:
         return row["sector_name"]
     strength = "未知" if row["strength"] is None else f"{row['strength']:+.1f}"
     return f"{row['sector_name']} {row['sector_etf']} {strength}"
+
+
+TIER_NAMES = {"low": "低", "mid": "中", "high": "高"}
+GATE_NAMES = {"strict": "现行", "loose": "放宽，未见改善"}
+
+
+def tier_lines(tier: dict) -> list[str]:
+    """The risk report's `tier` block as text; display only."""
+
+    def money(value: float, pct: float) -> str:
+        return f"{value:,.2f}（{pct:.2%}）"
+
+    def cap(over: bool, stop: str = "新买") -> str:
+        return f"｜超过上限：停止{stop}，不要求卖出" if over else ""
+
+    lines = [f"档位：{TIER_NAMES.get(tier['active_tier'], tier['active_tier'])}（只显示，不下单）"]
+    for row in tier["base"]:
+        name = "现金和现金类" if row["symbol"] == "cash" else f"{row['symbol']} 底仓"
+        lines.append(
+            f"{name}：目标 {money(row['target'], row['target_pct'])}"
+            f"｜实际 {money(row['actual'], row['actual_pct'])}"
+            f"｜实际−目标 {row['difference']:+,.2f}"
+        )
+    stocks, names = tier["stocks"], tier["names"]
+    lines.append(
+        f"个股合计：{money(stocks['used'], stocks['used_pct'])} / 上限 {stocks['cap_pct']:.0%}"
+        + cap(stocks["over"])
+    )
+    lines.append(
+        f"个股只数（不含杠杆产品）：{names['used']} / {names['max']}" + cap(names["over"])
+    )
+    if loose := tier.get("loose"):
+        lines.append(
+            f"放宽买点：{money(loose['used'], loose['used_pct'])} / 上限 {loose['cap_pct']:.0%}"
+            + cap(loose["over"], "新的放宽买入")
+        )
+    return lines
+
+
+TIER_FORWARD_NAMES = {
+    "low": "低", "mid": "中", "high": "高", "high_no_loose": "高（不用放宽买点）",
+    "low_base": "低：只持底仓", "mid_base": "中：只持底仓", "high_base": "高：只持底仓",
+}  # fmt: skip
+TIER_FORWARD_DIFFERENCES = {
+    "high_minus_high_no_loose": "高 − 高（不用放宽）", "high_minus_high_base": "高 − 底仓",
+    "mid_minus_mid_base": "中 − 底仓", "low_minus_low_base": "低 − 底仓",
+}  # fmt: skip
 
 
 # Panic section codes, kept apart from TEXT: words like "stop" or "trend" mean other things there.

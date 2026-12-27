@@ -29,6 +29,7 @@ from quant_system.backtest.levels_validation import prepare_features, run_levels
 from quant_system.backtest.panic_report import run_panic_report
 from quant_system.backtest.routed_report import run_routed_report
 from quant_system.backtest.signal_report import STRATEGIES, run_signal_comparison
+from quant_system.backtest.tier_account import run_tier_account, write_tier_account
 from quant_system.backtest.tp_diagnostics import DEV_START, LOAD_END, run_diagnostics
 from quant_system.backtest.workflow import (
     load_feature_history,
@@ -65,6 +66,7 @@ from quant_system.decision.pretrade import (
 )
 from quant_system.decision.research import run_research_list_workflow
 from quant_system.decision.rotation import run_rotation_diagnostics_workflow
+from quant_system.decision.tier_forward import tier_forward_summary
 from quant_system.decision.watchlist import run_watchlist_workflow
 from quant_system.decision.workbench import run_daily_workbench_workflow
 from quant_system.domain.clocks import NyseSessionClock
@@ -2113,6 +2115,45 @@ def backtest_gate_check(
     typer.echo(str(out_dir))
 
 
+@backtest_app.command("tier-account")
+def backtest_tier_account(
+    snapshot: Annotated[str, typer.Option("--snapshot", help="Price snapshot run_id.")],
+    tbill_snapshot: Annotated[
+        str, typer.Option("--tbill-snapshot", help="Snapshot run_id holding ^IRX.")
+    ],
+    basket: Annotated[str, typer.Option("--basket", help="A, B or AB.")] = "AB",
+    seeds: Annotated[int, typer.Option("--seeds", min=1)] = 20,
+    output_dir: Annotated[
+        Path | None,
+        typer.Option("--output-dir", help="Default: data/reports/tier_account/<run-id>/."),
+    ] = None,
+) -> None:
+    """Risk tiers: index base plus stock entries, simulated as one account."""
+    basket = basket.upper()
+    if basket not in ("A", "B", "AB"):
+        raise typer.BadParameter("--basket must be A, B or AB")
+    data_dir = get_settings().resolved_data_dir
+    try:
+        report = run_tier_account(
+            ParquetRepository(data_dir),
+            data_dir / "db" / "signals_backtest.duckdb",
+            snapshot,
+            tbill_snapshot,
+            basket=basket,
+            seeds=seeds,
+        )
+    except PriceDataBlocked as error:
+        reasons = error.report.get("blocked_reasons", ["blocked"])
+        typer.echo(json.dumps({"status": "BLOCKED", "blocked_reasons": reasons}))
+        raise typer.Exit(2) from None
+    except (ValueError, FileNotFoundError) as error:
+        typer.echo(json.dumps({"status": "BLOCKED", "blocked_reasons": [str(error)]}))
+        raise typer.Exit(2) from None
+    out_dir = output_dir or data_dir / "reports" / "tier_account" / report["run_id"]
+    write_tier_account(report, out_dir)
+    typer.echo(json.dumps({"run_id": report["run_id"], "report": str(out_dir)}, indent=2))
+
+
 @backtest_app.command("signals")
 def backtest_signals(
     strategy: Annotated[str, typer.Option("--strategy", help="trend_pullback or buy_the_dip.")],
@@ -2581,6 +2622,14 @@ def model_ranking_baseline(
         model_settings=load_ranking_baseline_settings(model_config_path),
     )
     typer.echo(json.dumps(result.summary, indent=2, sort_keys=True))
+
+
+@decision_app.command("tier-forward")
+def decision_tier_forward() -> None:
+    """Show the simulated risk-tier record (read-only; not your account)."""
+    path = get_settings().resolved_data_dir / "db" / "operations.sqlite"
+    record = tier_forward_summary(path) or {"series_start": None, "sessions": 0}
+    typer.echo(json.dumps(record, indent=2, ensure_ascii=False))
 
 
 @decision_app.command("premarket")

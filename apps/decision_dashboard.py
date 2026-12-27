@@ -33,13 +33,18 @@ from quant_system.decision.digest_reports import entry_text, index_lines  # noqa
 from quant_system.decision.labels import (  # noqa: E402
     COLUMNS,
     TEXT,
+    TIER_FORWARD_DIFFERENCES,
+    TIER_FORWARD_NAMES,
+    TIER_NAMES,
     TRIGGER_NOTE,
     dropped_text,
     label,
     no_result_texts,
     strength_text,
+    tier_lines,
     trend_problem,
 )
+from quant_system.decision.tier_forward import tier_forward_summary  # noqa: E402
 from quant_system.domain.clocks import NyseSessionClock  # noqa: E402
 from quant_system.settings import get_settings  # noqa: E402
 from quant_system.storage.duckdb import DuckDBAnalytics  # noqa: E402
@@ -398,6 +403,7 @@ def _render_daily_summary(data_root: Path, selected_date: str) -> None:
         _render_summary_risk(risk)
 
     _render_trend(summary["trend"], summary["trend_stale"])
+    _render_tier_forward(data_root)
 
     st.subheader("大盘")
     try:
@@ -448,11 +454,34 @@ def _render_daily_summary(data_root: Path, selected_date: str) -> None:
         st.write(f"降级原因：{name}{found}{label(code)}")
 
 
+def _render_tier_forward(data_root: Path) -> None:
+    record = tier_forward_summary(data_root / "db" / "operations.sqlite")
+    if record is None:
+        return
+    st.subheader("三档模拟净值（前向记录）")
+    st.caption(record["note"])
+    start, last = record["series_start"], record["last_session"]
+    st.caption(f"起点 {start}｜最新 {last}｜{record['sessions']} 个交易日")
+    lines = [
+        f"- {TIER_FORWARD_NAMES[k]}：累计 {record['cumulative_return'][k]:+.2%}"
+        for k in TIER_FORWARD_NAMES
+    ]
+    lines += [
+        f"- 差异 {name}：{record['differences'][k] * 100:+.2f} 个百分点"
+        for k, name in TIER_FORWARD_DIFFERENCES.items()
+    ]
+    st.markdown("\n".join(lines))
+    for message in (*record["messages"], *record["revision_warnings"]):
+        st.warning(message)
+
+
 def _render_trend(trend: dict[str, Any] | None, stale: bool) -> None:
     st.subheader("今天的买点（`trend_pullback`）")
     if trend is None:
         st.warning("没有可用的日报，买点不能判断")
         return
+    if tier := trend.get("active_tier"):
+        st.caption(f"档位：{TIER_NAMES.get(tier, tier)}")
     dropped = dropped_text(trend)
     reasons = "；".join(
         f"{r['symbol']} {label(r['reason'])}" for r in trend.get("dropped") or []
@@ -621,6 +650,8 @@ def _render_summary_risk(risk: dict[str, Any]) -> None:
     if risk["violations"]:
         st.write("违规项")
         _table(risk["violations"], hide_index=True)
+    if tier := risk.get("tier"):
+        st.markdown("\n".join(f"- {line}" for line in tier_lines(tier)))
     for note in risk["notes"]:
         st.write(_translate_reasons(note, "未检查（未设置限额）："))
     if rows := risk["stress_tests"]:

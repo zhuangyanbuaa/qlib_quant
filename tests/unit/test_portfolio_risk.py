@@ -1,3 +1,4 @@
+# ruff: noqa: RUF001
 from datetime import UTC, date, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -8,6 +9,7 @@ from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from quant_system.cli import app
+from quant_system.decision.labels import label, tier_lines
 from quant_system.decision.portfolio_risk import (
     HISTORY_CALENDAR_DAYS,
     RiskLimits,
@@ -16,6 +18,7 @@ from quant_system.decision.portfolio_risk import (
     load_risk_limits,
     render_markdown,
     run_portfolio_risk_workflow,
+    tier_block,
     tradable_price_symbols,
 )
 from quant_system.decision.positions import run_position_check_workflow
@@ -24,7 +27,7 @@ from quant_system.domain.models import DailyPrice
 from quant_system.settings import Settings, get_settings
 from quant_system.storage.parquet import ParquetRepository
 from quant_system.storage.sqlite import OperationsRegistry
-from quant_system.strategy.config import load_buy_the_dip_config
+from quant_system.strategy.config import RiskTiersConfig, load_buy_the_dip_config
 from quant_system.strategy.leverage_overlay import load_leverage_overlay_universe_config
 
 CLOCK = NyseSessionClock()
@@ -94,7 +97,9 @@ def journal(tmp_path, fills=None, path=None):
     return path
 
 
-def run(tmp_path, repo=None, ops=None, limits=None, cash=20000.0, as_of=date(2026, 11, 20)):
+def run(
+    tmp_path, repo=None, ops=None, limits=None, cash=20000.0, as_of=date(2026, 11, 20), tiers=None
+):
     return run_portfolio_risk_workflow(
         repository=repo or seed(tmp_path),
         database_path=tmp_path / "analytics.duckdb",
@@ -105,6 +110,7 @@ def run(tmp_path, repo=None, ops=None, limits=None, cash=20000.0, as_of=date(202
         portfolio_cash=cash,
         portfolio_cash_as_of=as_of,
         now=NOW,
+        tiers=tiers,
     )
 
 
@@ -532,3 +538,101 @@ def test_configured_3x_products_and_tradable_price_symbols():
     assert wanted == tuple(sorted(set(wanted)))
     assert {"SGOV", "TQQQ", "SOXL", "SOXX", "MUU", "MU", "ZZZZ"} <= set(wanted)
     assert not {"QQQ", "BIL"} & set(wanted)
+
+
+# the confirmed numbers, not the live file: the user edits that one
+_TIER = {"max_names": 3, "strict_risk_per_trade": 0.005}
+TIERS = RiskTiersConfig.model_validate(
+    {
+        "tiers": {
+            "low": _TIER | {"base": {"SPY": 0.5}, "stock_cap": 0.25},
+            "mid": _TIER | {"base": {"SPY": 1.0}, "stock_cap": 0.5, "max_names": 6},
+            "high": _TIER
+            | {"base": {"QQQ": 1.0}, "stock_cap": 0.3, "max_names": 8,
+               "loose_risk_per_trade": 0.0025, "loose_total_cap": 0.1},
+        }
+    }
+)  # fmt: skip
+NONE, LOW, MID, HIGH = (
+    TIERS.model_copy(update={"active_tier": name}) for name in (None, "low", "mid", "high")
+)
+
+
+def holding(symbol, value, **extra):
+    return {"symbol": symbol, "market_value": value, "multiplier": 1.0} | extra
+
+
+@pytest.mark.parametrize(
+    ("name", "base"),
+    [  # equity 1000, stocks 200: the base targets split the other 800
+        ("low", {"SPY": (400, 100), "cash": (400, 500)}),
+        ("mid", {"SPY": (800, 100), "cash": (0, 500)}),
+        ("high", {"SPY": (0, 100), "QQQ": (800, 200), "cash": (0, 500)}),
+    ],
+)
+def test_tier_block_base_targets(name, base):
+    tier = getattr(TIERS.tiers, name)
+    rows = [holding("SPY", 100, core=True), holding("SGOV", 200), holding("AAA", 200)]
+    if name == "high":
+        rows.append(holding("QQQ", 200, core=True))
+    cash = 300 if name != "high" else 100
+    summary = {"equity": 1000, "cash": cash, "cash_equivalents": 200}
+    if name == "high":
+        summary["cash"], summary["cash_equivalents"] = 300, 200
+    block = tier_block(name, tier, rows, summary)
+    assert {r["symbol"]: (r["target"], r["actual"]) for r in block["base"]} == base
+    assert all(r["difference"] == r["actual"] - r["target"] for r in block["base"])
+    assert block["stocks"]["used"] == 200 and not block["stocks"]["over"]
+    assert block["names"] == {"used": 1, "max": tier.max_names, "over": False}
+    assert ("loose" in block) == (name == "high")
+
+
+def test_tier_block_without_a_base_and_over_each_cap():
+    tier = TIERS.tiers.high
+    rows = [holding(f"S{i}", 40, loose=i < 3) for i in range(9)]
+    rows.append(holding("TQQQ", 10, loose=False) | {"multiplier": 3.0})
+    block = tier_block("high", tier, rows, {"equity": 1000, "cash": 630, "cash_equivalents": 0})
+    qqq, cash = block["base"]
+    assert (qqq["symbol"], qqq["actual"], qqq["target"]) == ("QQQ", 0, 630)
+    assert cash["actual"] == 630
+    assert block["stocks"]["over"] and block["loose"]["over"]
+    assert block["loose"]["used"] == 120
+    assert block["names"] == {"used": 9, "max": 8, "over": True}
+    text = "\n".join(tier_lines(block))
+    assert "只显示，不下单" in text
+    lines = [line for line in text.splitlines() if "超过" in line]
+    over = {line.split("：")[0]: line.split("｜")[-1] for line in lines}
+    assert over == {
+        "个股合计": "超过上限：停止新买，不要求卖出",
+        "个股只数（不含杠杆产品）": "超过上限：停止新买，不要求卖出",
+        "放宽买点": "超过上限：停止新的放宽买入，不要求卖出",
+    }
+    assert label("stock_cap") == "个股合计上限" and label("loose_total_cap") == "放宽买点合计上限"
+
+
+def test_report_carries_the_tier_block_only_with_an_active_tier(tmp_path):
+    repo, ops = seed(tmp_path), journal(tmp_path)
+    plain = run(tmp_path, repo, ops)
+    assert "tier" not in plain and "档位" not in render_markdown(plain)
+    report = run(tmp_path, repo, ops, tiers=HIGH)
+    assert report["tier"]["stocks"]["used"] == pytest.approx(
+        sum(r["market_value"] for r in report["positions"])
+    )
+    assert "## 档位\n\n- 档位：高（只显示，不下单）" in render_markdown(report)
+    blocked = run(tmp_path, repo, ops, cash=None, tiers=HIGH)
+    assert blocked["status"] == "BLOCKED" and "tier" not in blocked
+
+
+def test_tier_block_names_at_the_maximum_and_an_untagged_index():
+    rows = [holding(f"S{i}", 10) for i in range(7)] + [holding("QQQ", 100, core=False)]
+    summary = {"equity": 1000, "cash": 830, "cash_equivalents": 0}
+    block = tier_block("high", TIERS.tiers.high, rows, summary)
+    assert block["names"] == {"used": 8, "max": 8, "over": False}
+    assert block["base"][0]["symbol"] == "QQQ" and block["base"][0]["actual"] == 0
+    assert block["stocks"]["used"] == 170
+
+
+def test_tier_block_never_targets_a_negative_base():
+    summary = {"equity": 100, "cash": -50, "cash_equivalents": 0}
+    block = tier_block("low", TIERS.tiers.low, [holding("AAA", 150)], summary)
+    assert [r["target"] for r in block["base"]] == [0, 0]

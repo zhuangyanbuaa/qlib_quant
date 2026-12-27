@@ -14,7 +14,7 @@ from uuid import UUID, uuid4, uuid5
 SIGNAL_KINDS = ("entry", "exit", "gate_change", "alert")
 _SIGNAL_LOG_NAMESPACE = UUID("6f0c2b5e-3d1a-5b7e-9c44-2a8d1e7f0b13")
 
-_JOURNAL_TABLES = ("fills_manual", "paper_fills", "manual_decisions", "signal_log")
+_JOURNAL_TABLES = ("fills_manual", "paper_fills", "manual_decisions", "signal_log", "tier_forward")
 
 
 class OperationsRegistry:
@@ -130,7 +130,9 @@ class OperationsRegistry:
             """
         )
         self.connection.commit()
-        self.initialize_signal_log()  # a restored backup has the table but not its triggers
+        # a restored backup has these tables but not their triggers
+        self.initialize_signal_log()
+        self.initialize_tier_forward()
 
     def initialize_signal_log(self) -> None:
         """Create the append-only forward signal log if needed."""
@@ -281,6 +283,60 @@ class OperationsRegistry:
             ORDER BY signal_session, symbol, signal_kind, event_code, log_id
             """,
             params,
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def initialize_tier_forward(self) -> None:
+        """Create the append-only forward record of the simulated risk-tier accounts."""
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tier_forward (
+                series_id TEXT NOT NULL,
+                session TEXT NOT NULL,
+                variant TEXT NOT NULL,
+                nav REAL NOT NULL,
+                invested REAL NOT NULL,
+                names INTEGER NOT NULL,
+                data_cutoff_utc TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL,
+                revision TEXT,
+                PRIMARY KEY (series_id, session, variant)
+            )
+            """
+        )
+        for operation in ("UPDATE", "DELETE"):
+            self.connection.execute(
+                f"""
+                CREATE TRIGGER IF NOT EXISTS tier_forward_no_{operation.lower()}
+                BEFORE {operation} ON tier_forward
+                BEGIN
+                    SELECT RAISE(ABORT, 'tier_forward is append-only');
+                END
+                """
+            )
+        self.connection.commit()
+
+    def append_tier_forward(self, rows: list[dict[str, Any]]) -> int:
+        """Append rows in one transaction; stored (series, session, variant) rows are kept."""
+        self.initialize_tier_forward()
+        with self.connection:
+            cursor = self.connection.executemany(
+                """
+                INSERT OR IGNORE INTO tier_forward VALUES (
+                    :series_id, :session, :variant, :nav, :invested, :names,
+                    :data_cutoff_utc, :created_at_utc, :revision
+                )
+                """,
+                rows,
+            )
+        return cursor.rowcount
+
+    def tier_forward(self, series_id: str) -> list[dict[str, Any]]:
+        """One series, oldest session first."""
+        self.initialize_tier_forward()
+        rows = self.connection.execute(
+            "SELECT * FROM tier_forward WHERE series_id = ? ORDER BY session, variant",
+            [series_id],
         ).fetchall()
         return [dict(row) for row in rows]
 

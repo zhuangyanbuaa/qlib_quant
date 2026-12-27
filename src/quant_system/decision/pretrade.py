@@ -19,20 +19,28 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from quant_system.decision.holding_exits import CASH_SYMBOLS
 from quant_system.decision.journal import reconstruct_open_positions
-from quant_system.decision.labels import label
+from quant_system.decision.labels import GATE_NAMES, TIER_NAMES, label
 from quant_system.decision.portfolio_risk import (
     PCT_RULES,
     TOLERANCE,
     RiskLimits,
+    _strict_entry,
+    active_tier,
     leverage_map,
     limit_state,
     run_portfolio_risk_workflow,
 )
-from quant_system.decision.trend_scan import STRATEGY, run_trend_scan, scan_universe
+from quant_system.decision.trend_scan import (
+    STRATEGY,
+    rule_version,
+    run_trend_scan,
+    scan_universe,
+)
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.quality.prices import price_quality_mask
 from quant_system.storage.duckdb import DuckDBAnalytics
 from quant_system.storage.sqlite import OperationsRegistry
+from quant_system.strategy.config import RiskTier, RiskTiersConfig, load_risk_tiers
 
 MAX_S_DRIFT = 0.005  # live S against the logged S of the same signal
 MAX_PRICE_GAP = 0.20  # a leveraged --price this far from the close is taken for a typo
@@ -55,6 +63,9 @@ RULE_NAMES = {
     "max_underlying_exposure_pct": "单一标的敞口上限",
     "min_cash_pct": "最低现金",
     "max_stock_positions": "普通股票持股数",
+    "stock_cap": "个股合计上限",
+    "max_names": "个股持股数",
+    "loose_total_cap": "放宽买点合计上限",
 }
 
 Pct = Field(default=None, gt=0, le=1)
@@ -100,11 +111,20 @@ def product_caps(config: PretradeConfig, universe) -> dict[str, float | None]:
 
 
 def missing_settings(
-    rows: list[dict[str, Any]], limits: RiskLimits, config: PretradeConfig, caps: dict
+    rows: list[dict[str, Any]],
+    limits: RiskLimits,
+    config: PretradeConfig,
+    caps: dict,
+    tier: RiskTier | None = None,
 ) -> list[str]:
     """Settings needed to judge these holdings that are null or absent."""
-    missing = [f"risk_limits.{name}" for name in PCT_RULES if getattr(limits, name) is None]
-    for name in ("risk_per_trade_pct", "max_stock_positions"):
+    # a risk tier has its own cash, risk-per-trade and name limits
+    missing = [
+        f"risk_limits.{name}"
+        for name in PCT_RULES
+        if getattr(limits, name) is None and not (tier and name == "min_cash_pct")
+    ]
+    for name in () if tier else ("risk_per_trade_pct", "max_stock_positions"):
         if getattr(config, name) is None:
             missing.append(f"pretrade.{name}")
     leveraged = [r["symbol"] for r in rows if r["multiplier"] > 1]
@@ -125,14 +145,19 @@ def breaches(
     limits: RiskLimits,
     config: PretradeConfig,
     caps: dict,
+    tier: RiskTier | None = None,
 ) -> list[tuple[str, str | None]]:
     """(rule, subject) of every configured limit these holdings are over."""
-    summary, _, violations = limit_state(limits, [dict(r) for r in rows], cash)
+    summary, _, violations = limit_state(limits, [dict(r) for r in rows], cash, tier)
     equity = summary["equity"]
     found = [(v["rule"], v["subject"]) for v in violations]
-    stocks = [r for r in rows if r["multiplier"] == 1 and r["symbol"] not in CASH_SYMBOLS]
-    if config.max_stock_positions is not None and len(stocks) > config.max_stock_positions:
-        found.append(("max_stock_positions", None))
+    name_rule, max_names = (
+        ("max_names", tier.max_names)
+        if tier
+        else ("max_stock_positions", config.max_stock_positions)
+    )
+    if max_names is not None and _names(rows, tier) > max_names:
+        found.append((name_rule, None))
     group, in_group = config.semiconductor_leveraged, 0.0
     for row in rows:
         if row["multiplier"] <= 1:
@@ -157,26 +182,45 @@ def max_shares(
     limits: RiskLimits,
     config: PretradeConfig,
     caps: dict,
+    tier: RiskTier | None = None,
 ) -> tuple[int, str]:
-    """(shares, rule that binds). All settings must be present; `new` has no market_value."""
+    """(shares, rule that binds). All settings must be present; `new` has no market_value.
+
+    With a risk tier, `new["loose"]` marks a buy on a loose entry.
+    """
     if per_share_risk <= 0:
         return 0, "价格不高于止损"
-    if over := breaches(rows, cash, limits, config, caps):
+    if over := _blocking(breaches(rows, cash, limits, config, caps, tier), new):
         return 0, "现在已超限：" + "、".join(_breach_name(b) for b in over)
-    summary, underlying_rows, _ = limit_state(limits, [dict(r) for r in rows], cash)
+    summary, underlying_rows, _ = limit_state(limits, [dict(r) for r in rows], cash, tier)
     equity = summary["equity"]
     symbol, underlying, multiplier = new["symbol"], new["underlying"], new["multiplier"]
-    held = sum(r["market_value"] for r in rows if r["symbol"] == symbol)
+    held = sum(
+        r["market_value"] for r in rows if r["symbol"] == symbol and not (tier and r.get("core"))
+    )
     exposure = sum(
         r["direction_exposure"] for r in underlying_rows if r["underlying"] == underlying
     )
+    if tier:
+        risk_pct = tier.loose_risk_per_trade if new.get("loose") else tier.strict_risk_per_trade
+    else:
+        risk_pct = config.risk_per_trade_pct
     allowed = {
-        "risk_per_trade": equity * config.risk_per_trade_pct / per_share_risk,
+        "risk_per_trade": equity * risk_pct / per_share_risk,
         "max_single_position_pct": (equity * limits.max_single_position_pct - held) / price,
         "max_underlying_exposure_pct": (equity * limits.max_underlying_exposure_pct - exposure)
         / (price * multiplier),
-        "min_cash_pct": equity * (summary["cash_pct"] - limits.min_cash_pct) / price,
     }
+    if tier:
+        stocks = [r for r in rows if r["symbol"] not in CASH_SYMBOLS and not r.get("core")]
+        sleeve = sum(r["market_value"] for r in stocks)
+        # stock_cap <= 1 also keeps a buy within cash, cash ETFs and core (equity - sleeve)
+        allowed["stock_cap"] = (equity * tier.stock_cap - sleeve) / price
+        if new.get("loose"):
+            used = sum(r["market_value"] for r in stocks if r.get("loose"))
+            allowed["loose_total_cap"] = (equity * tier.loose_total_cap - used) / price
+    else:
+        allowed["min_cash_pct"] = equity * (summary["cash_pct"] - limits.min_cash_pct) / price
     if multiplier > 1:
         leveraged = equity * summary["leveraged_product_pct"]
         allowed["product_cap"] = (equity * caps[symbol] - held) / price
@@ -191,12 +235,55 @@ def max_shares(
                 if r["multiplier"] > 1 and r["underlying"] in group.underlyings
             )
             allowed["semiconductor_leveraged"] = (equity * group.max_pct - used) / price
-    elif sum(r["multiplier"] == 1 and r["symbol"] not in CASH_SYMBOLS for r in rows) >= (
-        config.max_stock_positions
-    ):
-        allowed["max_stock_positions"] = 0.0
+    elif _names(rows, tier) >= (tier.max_names if tier else config.max_stock_positions):
+        allowed["max_names" if tier else "max_stock_positions"] = 0.0
     rule = min(allowed, key=allowed.get)
     return max(0, math.floor(allowed[rule] + 1e-6)), RULE_NAMES[rule]
+
+
+def _names(rows: list[dict[str, Any]], tier: RiskTier | None) -> int:
+    """Ordinary holdings that count against the name limit."""
+    return sum(
+        r["multiplier"] == 1 and r["symbol"] not in CASH_SYMBOLS and not (tier and r.get("core"))
+        for r in rows
+    )
+
+
+def _blocking(found: list[tuple[str, str | None]], new: dict[str, Any]) -> list:
+    """A loose total already over its cap stops new loose buys only."""
+    return [b for b in found if b[0] != "loose_total_cap" or new.get("loose")]
+
+
+def _funding(amount: float, rows: list[dict[str, Any]], cash: float, tier_name: str) -> dict:
+    """How a buy of `amount` is paid: from cash, and by selling cash ETFs or core holdings.
+
+    The low tier sells core and the cash side in proportion; the others sell core last.
+    """
+    need = amount + max(-cash, 0.0)  # a cash deficit is covered by the same sales
+    cash = max(cash, 0.0)
+    etfs = [r for symbol in CASH_SYMBOLS for r in rows if r["symbol"] == symbol]
+    core = [r for r in rows if r.get("core")]
+    sells: list[tuple[dict[str, Any], float]] = []
+    cash_side = need
+    if tier_name == "low":
+        total = cash + sum(r["market_value"] for r in (*etfs, *core))
+        sells = [(r, need * r["market_value"] / total) for r in core]
+        cash_side = need - sum(value for _, value in sells)
+    from_cash = min(cash, cash_side)
+    left = cash_side - from_cash
+    for row in etfs if tier_name == "low" else (*etfs, *core):
+        value = min(left, row["market_value"])
+        sells.append((row, value))
+        left -= value
+    sell = []
+    for row, value in sells:
+        shares = math.ceil(value / row["close"] - 1e-9)
+        if shares > 0:
+            sell.append(
+                {"symbol": row["symbol"], "value": shares * row["close"], "shares": shares}
+            )
+    paid = {"cash": from_cash, "sell": sell}
+    return paid | ({"deficit": need - amount} if need > amount else {})
 
 
 def run_pretrade_check(
@@ -214,11 +301,14 @@ def run_pretrade_check(
     portfolio_cash: float | None,
     portfolio_cash_as_of: date | None,
     now: datetime | None = None,
+    tiers: RiskTiersConfig | None = None,
 ) -> dict[str, Any]:
     """Evaluate every check, never stopping at the first failure."""
     now = (now or datetime.now(UTC)).astimezone(UTC)
     session = NyseSessionClock().latest_completed_session(now)
     symbol = symbol.strip().upper()
+    tiers = tiers or load_risk_tiers()
+    tier = active_tier(tiers)
     mapping, _ = leverage_map(leverage_universe, limits)
     underlying, multiplier = mapping.get(symbol, (symbol, 1.0))
     is_leveraged = symbol in mapping
@@ -227,7 +317,7 @@ def run_pretrade_check(
     notes: list[str] = []
 
     # live rescan of the signal symbol
-    row, scan = None, {}
+    row, scan, loose_refused = None, {}, False
     try:
         scan = run_trend_scan(
             repository=repository,
@@ -236,6 +326,7 @@ def run_pretrade_check(
             universe_paths=universe_paths,
             symbols=(underlying,),
             now_utc=now,
+            tiers=tiers,
         )
     except Exception as error:
         data.append(f"扫描不可用：{type(error).__name__}: {error}")
@@ -245,6 +336,10 @@ def run_pretrade_check(
         rows = [
             r for r in (*scan["entries"], *scan["index"]["entries"]) if r["symbol"] == underlying
         ]
+        if tier and is_leveraged:  # loose entries are not for leveraged products
+            loose = [r for r in rows if r.get("gate") == "loose"]
+            rows = [r for r in rows if r.get("gate") != "loose"]
+            loose_refused = bool(loose) and not any(r["status"] == "ACTIONABLE" for r in rows)
         row = next((r for r in rows if r["status"] == "ACTIONABLE"), rows[0] if rows else None)
 
     close = None
@@ -271,6 +366,7 @@ def run_pretrade_check(
             portfolio_cash=portfolio_cash,
             portfolio_cash_as_of=portfolio_cash_as_of,
             now=now,
+            tiers=tiers,
         )
     except Exception as error:
         data.append(f"组合数据不可用：{type(error).__name__}: {error}")
@@ -293,8 +389,15 @@ def run_pretrade_check(
                 signal.append("不在扫描名单里")
 
     # signal and its log record
-    stop = signal_close = abandon = signal_id = None
-    if row is None:
+    stop = signal_close = abandon = signal_id = record = None
+    gate = row.get("gate") if tier and row else None
+    if loose_refused:
+        signal.append(f"{underlying} 只有放宽买点可买，放宽买点不能用于杠杆产品")
+    elif gate == "loose" and tier.loose_total_cap is None:
+        signal.append(f"{TIER_NAMES[tiers.active_tier]}档不能买放宽买点")
+    if row is None and loose_refused:
+        pass
+    elif row is None:
         if scan.get("status") != "COMPLETED" or underlying in scan["dropped"]:
             signal.append(f"无法判断 {underlying} 在 {session} 有没有买点")
         else:
@@ -305,7 +408,6 @@ def run_pretrade_check(
             signal.append(f"{underlying} 的买点不可买：{label(row['reason'])}")
         if stop is None:
             signal.append("缺初始止损 S")
-        record = None
         try:
             with OperationsRegistry(operations_database_path) as registry:
                 record = next(
@@ -319,7 +421,7 @@ def run_pretrade_check(
                         )
                         if r["signal_kind"] == "entry"
                         and r["event_code"] == row["trigger"]
-                        and r["rule_version"] == scan["rule_version"]
+                        and r["rule_version"] == row.get("rule_version", scan["rule_version"])
                     ),
                     None,
                 )
@@ -372,12 +474,31 @@ def run_pretrade_check(
     shares = shares_at_abandon = binding = None
     caps = product_caps(config, leverage_universe)
     new = {"symbol": symbol, "underlying": underlying, "multiplier": multiplier}
-    missing = missing_settings([*(holdings or ()), new], limits, config, caps)
+    if gate == "loose" and tier.loose_total_cap is not None:
+        new["loose"] = True
+    elif (
+        # size now whatever the risk report will count as loose after the buy
+        gate == "strict"
+        and tier.loose_total_cap is not None
+        and multiplier == 1
+        and symbol not in CASH_SYMBOLS
+        and not _strict_entry(record, symbol, rule_version())
+    ):
+        new["loose"] = True
+        notes.append("没有查到已接受的现行买点记录，这笔按放宽买点计算额度。")
+    funding = None
+    missing = missing_settings([*(holdings or ()), new], limits, config, caps, tier)
     limit_problems += [f"未配置 {name}" for name in missing]
     if holdings is None or used is None:
         limit_problems.append("组合或价格未知，无法计算")
     elif not missing:
-        common = dict(rows=holdings, cash=cash, limits=limits, config=config, caps=caps)
+        common = dict(
+            rows=holdings, cash=cash, limits=limits, config=config, caps=caps, tier=tier
+        )
+
+        def valued(at_price: float) -> float:
+            # the risk report values a holding at the close, even one bought below it
+            return max(at_price, close or at_price) if tier else at_price
 
         def count(at_price: float, at_signal_price: float) -> tuple[int | None, str | None]:
             if stop is None:
@@ -387,7 +508,7 @@ def run_pretrade_check(
                 if is_leveraged
                 else at_price - stop
             )
-            return max_shares(price=at_price, per_share_risk=risk, new=new, **common)
+            return max_shares(price=valued(at_price), per_share_risk=risk, new=new, **common)
 
         if stop is not None:
             shares, binding = count(used, signal_close)
@@ -395,13 +516,14 @@ def run_pretrade_check(
                 gap = abandon / signal_close - 1
                 at_abandon = used * (1 + multiplier * gap)
                 shares_at_abandon = count(at_abandon, abandon)[0]
-        bought = max(shares or 0, 1) * used
-        same = [r for r in holdings if r["symbol"] == symbol]
-        after = [r for r in holdings if r["symbol"] != symbol]
+        bought = max(shares or 0, 1) * valued(used)
+        same = [r for r in holdings if r["symbol"] == symbol and not r.get("core")]
+        after = [r for r in holdings if r not in same]
         after.append(new | {"market_value": bought + sum(r["market_value"] for r in same)})
-        limit_problems += [
-            f"超过{_breach_name(b)}" for b in breaches(after, cash - bought, limits, config, caps)
-        ]
+        found = breaches(after, cash - bought, limits, config, caps, tier)
+        limit_problems += [f"超过{_breach_name(b)}" for b in _blocking(found, new)]
+        if tier and shares:
+            funding = _funding(shares * used, holdings, cash, tiers.active_tier)
     if shares is None:
         size.append("股数无法计算")
     elif shares < 1:
@@ -417,7 +539,7 @@ def run_pretrade_check(
             + f" --strategy {STRATEGY}"
             + (f" --signal-id {signal_id}" if signal_id else "")
         )
-    return {
+    result = {
         "symbol": symbol,
         "underlying": underlying,
         "leveraged": is_leveraged,
@@ -436,6 +558,9 @@ def run_pretrade_check(
         "notes": notes,
         "command": command,
     }
+    if tier:
+        result |= {"active_tier": tiers.active_tier, "gate": gate, "funding": funding}
+    return result
 
 
 def render_pretrade(result: dict[str, Any], earnings: date | None = None) -> str:
@@ -449,6 +574,9 @@ def render_pretrade(result: dict[str, Any], earnings: date | None = None) -> str
         PASS_NOTE,
         "",
     ]
+    if result.get("active_tier"):
+        gate = GATE_NAMES.get(result["gate"], "无")
+        lines.insert(-1, f"档位：{TIER_NAMES[result['active_tier']]}；买点：{gate}")
     for number, (name, found) in enumerate(result["checks"], 1):
         lines.append(f"{'✗' if found else '✓'} {number}. {name}" + ("：" if found else ""))
         lines += [f"    - {item}" for item in found]
@@ -465,6 +593,14 @@ def render_pretrade(result: dict[str, Any], earnings: date | None = None) -> str
         lines.append(f"最多股数：{result['shares']}（受限于{result['binding']}{suffix}）")
     else:
         lines.append("最多股数：未知")
+    if result["passed"] and (funding := result.get("funding")):
+        lines.append(f"资金：用现金 {_money(funding['cash'])}")
+        lines += [
+            f"    - 卖出 {x['symbol']} {x['shares']} 股（按收盘价约 {_money(x['value'])}）"
+            for x in funding["sell"]
+        ]
+        if deficit := funding.get("deficit"):
+            lines.append(f"现金为负 {_money(deficit)}，卖出金额已包含补足部分")
     if result["shares_at_abandon"] is not None:
         estimate = "，产品价按倍数估算" if result["leveraged"] else ""
         lines.append(f"按放弃线买入的股数：{result['shares_at_abandon']}{estimate}")

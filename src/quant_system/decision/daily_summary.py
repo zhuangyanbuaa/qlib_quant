@@ -38,6 +38,7 @@ _UNVERIFIED = "stop_touched_on_entry_day_unverified"
 _EXIT_RULES = {
     "trail": "移动止盈",
     "leveraged": "杠杆产品",
+    "core": "指数底仓",
     "buy_the_dip": "抄底规则",
     "cash": "现金类",
 }
@@ -101,6 +102,8 @@ def build_summary(
 ) -> dict[str, Any]:
     """Pure rules. `journal` is None when the trade journal cannot be read."""
     holding = bool(journal and journal["positions"])
+    # with a risk tier an all-cash account still needs its base target
+    tiered = bool(journal and risk and risk.get("status") == "SUCCESS" and "tier" in risk)
     # A skipped file could have held anything, so it rules out green.
     broken = sum(
         path.startswith(f"{session}/") and (holding or not path.endswith("portfolio_risk.json"))
@@ -125,7 +128,7 @@ def build_summary(
         "skipped": skipped,
         "positions": _positions_block(check, journal, red),
         "risk": _risk_block(risk, session, latest_session, journal)
-        if holding and not red
+        if (holding or tiered) and not red
         else None,
         "reminders": None if red or main is None else _reminders_block(main),
         "trend": None
@@ -283,12 +286,14 @@ def _risk_block(risk, session: str, latest_session: str, journal) -> dict[str, A
         "command": command,
         "session": risk["session"],
         "status": risk.get("status") or UNKNOWN,
-        "stale": risk["session"] != session or _risk_key(risk)[1] < recorded,
+        # recorded is None for a journal without fills
+        "stale": risk["session"] != session
+        or (recorded is not None and _risk_key(risk)[1] < recorded),
         "blocked_reasons": [] if success else list(risk.get("blocked_reasons") or []),
         "violations": violations,
         "notes": _risk_notes(violations, risk) if success else ["违规项：未知"],
         "stress_tests": risk.get("stress_tests") if success else None,
-    }
+    } | ({"tier": risk["tier"]} if success and "tier" in risk else {})
 
 
 def _risk_notes(violations: list | None, risk: dict[str, Any]) -> list[str]:
@@ -446,6 +451,7 @@ def _valid_risk(report: dict[str, Any]) -> None:
         "stress_tests",
     ):
         _require(report.get(key, []), list)
+    _require(report.get("tier", {}), dict)
 
 
 def _risk_key(report: dict[str, Any]) -> tuple[str, datetime]:
