@@ -12,9 +12,11 @@ from quant_system.decision.portfolio_risk import (
     HISTORY_CALENDAR_DAYS,
     RiskLimits,
     _key_levels,
+    leverage_map,
     load_risk_limits,
     render_markdown,
     run_portfolio_risk_workflow,
+    tradable_price_symbols,
 )
 from quant_system.decision.positions import run_position_check_workflow
 from quant_system.domain.clocks import NyseSessionClock
@@ -213,7 +215,7 @@ def test_extreme_shock_loss_capped_at_market_value(tmp_path):
 def test_limits_validation_and_template(tmp_path):
     template = load_risk_limits(Path("configs/portfolio/risk_limits.yaml"))
     assert template.stress_shocks == (-0.05, -0.10, -0.15)
-    assert template.max_single_position_pct is None
+    assert template.max_single_position_pct == 0.15 and template.min_cash_pct == 0.5
     for bad in (
         {"stress_shocks": [0.1]},
         {"stress_shocks": [-1]},
@@ -436,7 +438,7 @@ def test_split_after_recording_blocks_until_sell_and_rebuy(tmp_path):
     row = position_row(tmp_path, repo, ops)
     assert row["recommended_action"] == "REVIEW_MISSING_PLAN"
     assert row["primary_reason"] == f"split_since_recorded:{SPLIT}"
-    assert row["unrealized_pnl"] == 0.0 and row["estimated_exit_price"] is None
+    assert row["unrealized_pnl"] is None and row["estimated_exit_price"] is None
     report = run(tmp_path, repo, ops)
     assert report["status"] == "BLOCKED"
     assert report["blocked_reasons"] == [f"split_since_recorded:MUU:{SPLIT}"]
@@ -459,7 +461,8 @@ def test_fill_recorded_after_split_is_not_blocked(tmp_path):
     repo, ops = seed_split(tmp_path), tmp_path / "ops.sqlite"
     record(ops, "BUY", 1100, 8.0, BOUGHT, NOW)
 
-    assert position_row(tmp_path, repo, ops)["recommended_action"] != "REVIEW_MISSING_PLAN"
+    # The exit check counts splits from the fill: cost and quantity may predate the split.
+    assert position_row(tmp_path, repo, ops)["primary_reason"] == f"split_since_recorded:{SPLIT}"
     assert run(tmp_path, repo, ops)["status"] == "SUCCESS"
 
 
@@ -517,3 +520,15 @@ def test_recovery_after_a_recorded_post_split_partial_sale(tmp_path):
     assert report["status"] == "SUCCESS"
     (position,) = report["positions"]
     assert (position["quantity"], position["cost_basis"]) == (1960, 1960 * 40.0)
+
+
+def test_configured_3x_products_and_tradable_price_symbols():
+    mapping, _ = leverage_map(
+        UNIVERSE, load_risk_limits(Path("configs/portfolio/risk_limits.yaml"))
+    )
+    assert mapping["TQQQ"] == ("QQQ", 3.0)
+    assert mapping["SOXL"] == ("SOXX", 3.0)
+    wanted = tradable_price_symbols(mapping, ["muu", "MUU", "ZZZZ"], exclude=["qqq", "BIL"])
+    assert wanted == tuple(sorted(set(wanted)))
+    assert {"SGOV", "TQQQ", "SOXL", "SOXX", "MUU", "MU", "ZZZZ"} <= set(wanted)
+    assert not {"QQQ", "BIL"} & set(wanted)

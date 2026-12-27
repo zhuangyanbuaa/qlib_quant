@@ -1,5 +1,6 @@
 """Daily digest contracts and full watchlist accounting, independent of renderers."""
 
+import json
 from dataclasses import dataclass
 from datetime import date, timedelta
 from math import isfinite
@@ -99,6 +100,7 @@ class DailyDigest(StrictModel):
     research: dict[str, Any] = Field(default_factory=dict)
     panic_reentry: dict[str, Any] = Field(default_factory=dict)  # simulated, separate section
     positions: dict[str, Any] = Field(default_factory=dict)  # {} means not checked
+    trend_scan: dict[str, Any] = Field(default_factory=dict)  # {} means not scanned
     artifacts: dict[str, str] = Field(default_factory=dict)
     status: str = "DEGRADED"
     blocked_reasons: tuple[str, ...] = ()
@@ -198,7 +200,6 @@ def resolve_digest_universe(
 def load_digest_states(*, repository, database_path, config, scope, session):
     """Read-only diagnostics use the canonical hierarchy implementation and price gate."""
     import hashlib
-    import json
 
     import pandas as pd
 
@@ -322,6 +323,36 @@ def digest_positions(report):
             }
             for row in report["positions"]
         ],
+    }
+
+
+_TREND_ROW = (
+    "symbol", "trigger", "status", "reason", "signal_close", "S", "stop_distance_pct",
+    "abandon_above", "sector_etf", "sector_name", "strength",
+)  # fmt: skip
+_TREND_GROUP = ("sector_etf", "sector_name", "strength", "symbols")
+
+
+def digest_trend(section):
+    """Whitelisted entry scan (market data only), actionable entries first."""
+    base = {"status": section["status"], "as_of": section.get("as_of")}
+    if "artifact" not in section:  # the scan itself failed; the message may hold local paths
+        return base | {"blocked_reasons": [section.get("error_type", "unknown")]}
+    scan = json.loads(Path(section["artifact"]).read_text(encoding="utf-8"))
+
+    def rows(entries):
+        entries = sorted(entries, key=lambda r: (r["status"] != "ACTIONABLE", r["symbol"]))
+        return [{key: row.get(key) for key in _TREND_ROW} for row in entries]
+
+    return base | {
+        "blocked_reasons": scan["blocked_reasons"],
+        "dropped": [
+            {"symbol": symbol, "reason": why[0].partition(":")[0]}
+            for symbol, why in sorted(scan["dropped"].items())
+        ],
+        "entries": rows(scan["entries"]),
+        "index": {"note": scan["index"]["note"], "entries": rows(scan["index"]["entries"])},
+        "research": [{key: group[key] for key in _TREND_GROUP} for group in scan["research"]],
     }
 
 

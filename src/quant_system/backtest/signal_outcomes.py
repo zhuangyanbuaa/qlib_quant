@@ -144,6 +144,48 @@ def fill_params(
     return cfg.slippage_bps / 1e4, cfg.commission_bps / 1e4, cfg.max_gap_up, math.inf
 
 
+def native_exit(
+    b: Bars,
+    e: int,
+    S: float | np.ndarray | None,
+    cfg: TrendPullbackConfig,
+    forced: int | None = None,
+) -> tuple[int | None, str | None, float]:
+    """First native exit, judged at the close, of a position entered at row `e`.
+
+    Returns (exit signal row, reason, stop level on that row). While still open the row and
+    reason are None and the level is the latest bar's. `forced` is the calendar position of a
+    corporate-action exit. `S` may be one stop per row (NaN: none yet).
+    """
+    if b.atr14 is None:
+        raise ValueError("native exits need an atr14 column")
+    pos = session_positions(b.dates)
+    floors = np.broadcast_to(np.asarray(math.nan if S is None else S, float), b.c.shape)
+    runmax, line = -math.inf, math.nan
+    level = float(floors[e]) if e < len(b.c) else math.nan
+    for j in range(e, len(b.c)):
+        usable = b.valid is None or bool(b.valid[j])
+        # ratchet: a bad bar or missing ATR neither exits nor moves the stop
+        judged = not cfg.trail_ratchet or (usable and np.isfinite(b.atr14[j]))
+        if usable or not cfg.trail_ratchet:
+            runmax = max(runmax, b.c[j])
+        if judged:
+            today = runmax - cfg.trail_atr * b.atr14[j]
+            line = np.fmax(line, today) if cfg.trail_ratchet else today
+            level = float(np.fmax(floors[j], line))
+        if forced is not None and pos[j] >= forced:
+            return j, "corporate_action", level
+        if not judged:
+            continue
+        if b.c[j] < floors[j]:
+            return j, "stop", level
+        if b.c[j] < line:
+            return j, "trail", level
+        if j - e + 1 >= cfg.max_hold:
+            return j, "time", level
+    return None, None, level
+
+
 def simulate_trade(
     b: Bars,
     i: int,
@@ -172,43 +214,34 @@ def simulate_trade(
     trade = Trade("entered", e, entry, S, atr_ref)
     pos = session_positions(b.dates)
     forced = next((k - 1 for k in sorted(action_positions or []) if k > pos[e]), None)
-    if exits == "common":
-        common = common or load_common_execution()
-        stop = entry - common.stop_atr_multiple * atr_ref
-        target = entry + common.target_atr_multiple * atr_ref
-        if stop <= 0:
-            return Trade("stop_void", entry_idx=e, S=S, atr_ref=atr_ref)
-    runmax = -math.inf
+    if exits == "native":
+        j, reason, _ = native_exit(b, e, S, cfg, forced)
+        if j is None:
+            return trade
+        trade.exit_signal_idx, trade.exit_reason = j, reason
+        if reason == "corporate_action":
+            trade.exit_idx, trade.exit_price = j, sell_fill(b.c[j], slip)
+        elif j + 1 < n:  # decided at the close, filled at the next open
+            trade.exit_idx, trade.exit_price = j + 1, sell_fill(b.o[j + 1], slip)
+        return trade
+    common = common or load_common_execution()
+    stop = entry - common.stop_atr_multiple * atr_ref
+    target = entry + common.target_atr_multiple * atr_ref
+    if stop <= 0:
+        return Trade("stop_void", entry_idx=e, S=S, atr_ref=atr_ref)
     for j in range(e, n):
-        runmax = max(runmax, b.c[j])
         if forced is not None and pos[j] >= forced:
-            trade.exit_signal_idx = trade.exit_idx = j
-            trade.exit_price = sell_fill(b.c[j], slip)
-            trade.exit_reason = "corporate_action"
-            return trade
-        if exits == "common":
-            if b.l[j] <= stop:
-                raw, reason = min(b.o[j], stop), "stop"
-            elif b.h[j] >= target:
-                raw, reason = target, "target"
-            elif j - e + 1 >= common.holding_sessions:  # entry day is day 1, as in engine.py
-                raw, reason = b.c[j], "time"
-            else:
-                continue
-            trade.exit_signal_idx = trade.exit_idx = j
-            trade.exit_price, trade.exit_reason = sell_fill(raw, slip), reason
-            return trade
-        if S is not None and b.c[j] < S:
-            reason = "stop"
-        elif b.c[j] < runmax - cfg.trail_atr * b.atr14[j]:
-            reason = "trail"
-        elif j - e + 1 >= cfg.max_hold:
-            reason = "time"
+            raw, reason = b.c[j], "corporate_action"
+        elif b.l[j] <= stop:
+            raw, reason = min(b.o[j], stop), "stop"
+        elif b.h[j] >= target:
+            raw, reason = target, "target"
+        elif j - e + 1 >= common.holding_sessions:  # entry day is day 1, as in engine.py
+            raw, reason = b.c[j], "time"
         else:
             continue
-        trade.exit_signal_idx, trade.exit_reason = j, reason
-        if j + 1 < n:  # decided at the close, filled at the next open
-            trade.exit_idx, trade.exit_price = j + 1, sell_fill(b.o[j + 1], slip)
+        trade.exit_signal_idx = trade.exit_idx = j
+        trade.exit_price, trade.exit_reason = sell_fill(raw, slip), reason
         return trade
     return trade
 

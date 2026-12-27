@@ -1,10 +1,13 @@
-# 持仓风险上限模板。数值由用户决定；null 的规则不检查，并会列入报告的 unconfigured_rules。
+# 持仓风险上限（用户 2026-12-27 确认的默认值，可改）。null 的规则：风险报告不检查，并列入
+# unconfigured_rules；买入前检查（quant trade check）则一律不通过。SGOV、BIL 算现金。
 # pct 字段取值范围 (0, 1]，例如 0.5 表示 50%。
-max_underlying_exposure_pct: null   # 单一标的方向敞口（含杠杆换算）/ 总资产
-max_leveraged_product_pct: null     # 杠杆产品市值 / 总资产
-max_single_position_pct: null       # 单一持仓市值 / 总资产
-min_cash_pct: null                  # 现金 / 总资产
+max_underlying_exposure_pct: 0.20   # 单一标的方向敞口（含杠杆换算）/ 总资产
+max_leveraged_product_pct: 0.08     # 杠杆产品市值 / 总资产
+max_single_position_pct: 0.15       # 单一持仓市值 / 总资产
+min_cash_pct: 0.50                  # 现金 / 总资产
 stress_shocks: [-0.05, -0.10, -0.15]   # 每项须在 (-1, 0) 内
 leverage_overrides:                 # 杠杆宇宙外的杠杆产品
   SNDU: {underlying: SNDK, multiplier: 2}   # T-REX 2X Long SNDK Daily Target ETF
+  TQQQ: {underlying: QQQ, multiplier: 3}
+  SOXL: {underlying: SOXX, multiplier: 3}
 # 注意：不支持反向产品（按多头计入）；浮盈亏不含佣金。

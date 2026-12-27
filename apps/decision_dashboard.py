@@ -29,7 +29,17 @@ from quant_system.board.brief_news import brief_news, safe_markdown  # noqa: E40
 from quant_system.board.market_snapshot import SNAPSHOT_SYMBOLS, market_snapshot  # noqa: E402
 from quant_system.board.rebound import rebound_card  # noqa: E402
 from quant_system.decision.daily_summary import load_daily_summary, read_journal  # noqa: E402
-from quant_system.decision.labels import COLUMNS, TEXT, label  # noqa: E402
+from quant_system.decision.digest_reports import entry_text  # noqa: E402
+from quant_system.decision.labels import (  # noqa: E402
+    COLUMNS,
+    TEXT,
+    TRIGGER_NOTE,
+    dropped_text,
+    label,
+    no_result_texts,
+    strength_text,
+    trend_problem,
+)
 from quant_system.domain.clocks import NyseSessionClock  # noqa: E402
 from quant_system.settings import get_settings  # noqa: E402
 from quant_system.storage.duckdb import DuckDBAnalytics  # noqa: E402
@@ -56,8 +66,8 @@ CODE_COLUMNS = {
     "relaxed_quality_reasons", "defensive_overlay_quality_reasons", "reversal_phase",
     "reversal_reasons", "model_rank_status", "research_bucket", "research_reason",
     "attention_status", "action", "tier", "product_type", "setup_type", "notes", "severity",
-    "sentiment_label", "event_type", "primary_reason", "原因", "rule", "kind", "name", "extreme",
-    "flags", "strategy",
+    "sentiment_label", "event_type", "primary_reason", "exit_rule", "原因", "rule", "kind", "name",
+    "extreme", "flags", "strategy",
 }  # fmt: skip
 
 
@@ -378,16 +388,6 @@ def _render_daily_summary(data_root: Path, selected_date: str) -> None:
     if summary["skipped"]:
         st.caption("跳过无法读取的文件：" + "、".join(summary["skipped"]))
 
-    try:
-        _render_market_snapshot(data_root, selected_date)
-    except Exception as error:  # positions below must still render
-        st.warning(f"重要指标读取失败，状态未知：{type(error).__name__}")
-    try:
-        _render_rebound_card(data_root, selected_date)
-    except Exception as error:
-        st.warning(f"反弹观察读取失败，状态未知：{type(error).__name__}")
-    _render_brief_news(data_root, selected_date)
-
     positions = summary["positions"]
     st.subheader("持仓")
     if check := positions["check"]:
@@ -399,8 +399,21 @@ def _render_daily_summary(data_root: Path, selected_date: str) -> None:
     if risk := summary["risk"]:
         _render_summary_risk(risk)
 
+    _render_trend(summary["trend"], summary["trend_stale"])
+
+    st.subheader("大盘")
+    try:
+        _render_market_snapshot(data_root, selected_date)
+    except Exception as error:  # positions below must still render
+        st.warning(f"重要指标读取失败，状态未知：{type(error).__name__}")
+    try:
+        _render_rebound_card(data_root, selected_date)
+    except Exception as error:
+        st.warning(f"反弹观察读取失败，状态未知：{type(error).__name__}")
+    _render_brief_news(data_root, selected_date)
+
     if reminders := summary["reminders"]:
-        st.subheader("现有提醒（不是买入许可）")
+        st.subheader("`buy_the_dip` 与现有提醒（不是买入许可）")
         st.write(
             f"- 规则通过的候选：{reminders['candidate_count']} 个，"
             f"新闻风控未拦截 {reminders['execution_eligible_candidate_count']} 个（候选股）\n"
@@ -435,6 +448,60 @@ def _render_daily_summary(data_root: Path, selected_date: str) -> None:
     for reason in data["degraded_reasons"]:
         name, found, code = reason.partition("不可用：")
         st.write(f"降级原因：{name}{found}{label(code)}")
+
+
+def _render_trend(trend: dict[str, Any] | None, stale: bool) -> None:
+    st.subheader("今天的买点（`trend_pullback`）")
+    if trend is None:
+        st.warning("没有可用的日报，买点不能判断")
+        return
+    dropped = dropped_text(trend)
+    reasons = "；".join(
+        f"{r['symbol']} {label(r['reason'])}" for r in trend.get("dropped") or []
+    )
+    if problem := trend_problem(trend):
+        st.warning(problem)
+        if dropped:
+            st.warning(dropped)
+            st.caption(reasons)
+        return
+    if stale:
+        st.warning("这是旧报告，下面的买点已经过期，不能照此买入")
+    st.caption(TRIGGER_NOTE)
+    no_entry, no_research = no_result_texts(trend)
+
+    # markdown rows wrap, so nothing is cut off at normal widths
+    def rows(entries: list[dict[str, Any]]) -> None:
+        lines = []
+        for r in entries:
+            distance = r["stop_distance_pct"]
+            distance = "未知" if distance is None else f"{100 * distance:.2f}%"
+            lines.append(
+                f"- {entry_text(r, expired=stale)}｜止损距离 {distance}｜{strength_text(r)}"
+            )
+        st.markdown("\n".join(lines))
+
+    if trend["entries"]:
+        rows(trend["entries"])
+    else:
+        st.write(no_entry)
+    if index := trend["index"]["entries"]:
+        st.write(f"QQQ/SOXX 触发（{trend['index']['note']}）")
+        rows(index)
+    if dropped:
+        st.warning(dropped)
+        st.caption(reasons)
+
+    st.subheader("研究名单（过了全部过滤，不是买点）")
+    st.caption("按板块分组；数字是板块 ETF 近 60 日相对 SPY 的强弱（百分点），只作显示")
+    if trend["research"]:
+        st.markdown(
+            "\n".join(
+                f"- {strength_text(g)}：{' '.join(g['symbols'])}" for g in trend["research"]
+            )
+        )
+    else:
+        st.write(no_research)
 
 
 @st.cache_data(ttl=300, show_spinner="正在读取日线数据…")  # reading all price files takes seconds
@@ -932,7 +999,8 @@ def _render_portfolio(positions: dict[str, Any] | None, data_root: Path) -> None
         st.warning("部分持仓需要人工复核。")
         _table(required[["symbol", "recommended_action", "primary_reason"]])
     st.subheader("未实现盈亏")
-    st.bar_chart(rows.set_index("symbol")["unrealized_pnl"], x_label="代码", y_label="未实现盈亏")
+    pnl = rows.set_index("symbol")["unrealized_pnl"].astype(float).dropna()  # no price, no bar
+    st.bar_chart(pnl, x_label="代码", y_label="未实现盈亏")
 
 
 def _render_reports(date_root: Path) -> None:

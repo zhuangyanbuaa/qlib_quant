@@ -59,10 +59,12 @@ def test_live_pipeline_caches_run_and_records_stages(tmp_path):
         "prices",
         "context_prices",
         "watchlist_prices",
+        "holding_prices",
         "market_context_acquisition",
         "market_context",
         "news",
         "quality",
+        "portfolio_risk",
         "report",
     }
     assert Path(first["report_path"]).exists()
@@ -336,7 +338,7 @@ def test_production_price_batches_share_rate_guard_but_not_failure_denominator(
     monkeypatch.setattr("quant_system.operations.pipeline.build_price_service", factory)
     result = run_daily_pipeline(settings, manual_news=True, **kwargs)
     assert result["status"] == "DEGRADED"
-    assert len(instances) == 3  # prices, context proxies, watchlist
+    assert len(instances) == 4  # prices, context proxies, watchlist, holdings
     assert instances[0].config.core_symbols == ("SPY", "QQQ")
     assert instances[1].config.core_symbols == ()
     assert observed_guards[0] is observed_guards[1]
@@ -536,3 +538,60 @@ def test_pipeline_backs_up_the_journal_and_survives_backup_failure(tmp_path, mon
     assert result["status"] == "DEGRADED"
     backup = settings.resolved_data_dir / "backups/journal-2026-07-01.sqlite"
     assert backup.exists() is not broken
+
+
+@pytest.mark.parametrize("journal_broken", [False, True])
+def test_holding_stage_fetches_holdings_and_never_degrades_run(
+    tmp_path, healthy_context, monkeypatch, journal_broken
+):
+    class Holdings(Service):
+        requested = ()
+
+        def run(self, symbols, **kwargs):
+            self.status = "SUCCESS"
+            if "SGOV" in symbols:
+                self.requested, self.status = symbols, "BLOCKED"  # e.g. one symbol failing
+            return super().run(symbols, **kwargs)
+
+    with OperationsRegistry(tmp_path / "data/db/operations.sqlite") as registry:
+        registry.record_manual_fill(
+            symbol="ZZZZ",
+            side="BUY",
+            quantity=1,
+            price=10.0,
+            fill_time_utc=datetime(2026, 6, 29, 15, tzinfo=UTC),
+        )
+    if journal_broken:
+
+        def unreadable(fills):
+            raise ValueError("oversold")
+
+        monkeypatch.setattr(
+            "quant_system.operations.pipeline.reconstruct_open_positions", unreadable
+        )
+    service = Holdings()
+    result = live_status(tmp_path, service)
+    stage = result["stages"]["holding_prices"]["result"]
+    assert result["status"] != "DEGRADED"
+    assert stage["status"] == "BLOCKED"
+    assert {"SGOV", "BIL", "TQQQ", "MUU"} <= set(service.requested)
+    assert not {"QQQ", "SPY", "SOXL", "AAPL"} & set(service.requested)  # earlier stages
+    assert len(service.requested) == len(set(service.requested))
+    assert ("ZZZZ" in service.requested) is not journal_broken
+    assert ("journal_error_type" in stage) is journal_broken
+
+
+@pytest.mark.parametrize("cash", [None, 54321.0])
+def test_portfolio_risk_stage_never_counts_and_stores_no_amounts(
+    tmp_path, monkeypatch, healthy_context, cash
+):
+    if cash:
+        monkeypatch.setenv("QUANT_PORTFOLIO_CASH", str(cash))
+        monkeypatch.setenv("QUANT_PORTFOLIO_CASH_AS_OF", "2026-06-30")
+    result = live_status(tmp_path, SplitServices())
+    stage = result["stages"]["portfolio_risk"]["result"]
+    assert result["status"] != "DEGRADED"
+    assert set(stage) <= {"status", "blocked_reasons", "artifact"}
+    assert str(cash) not in json.dumps(stage)
+    assert stage["status"] == ("SUCCESS" if cash else "BLOCKED"), stage
+    assert Path(stage["artifact"]).name == "portfolio_risk.json"

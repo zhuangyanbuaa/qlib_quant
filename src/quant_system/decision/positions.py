@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -12,24 +14,36 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from quant_system.backtest.workflow import load_feature_history, load_price_snapshot
+from quant_system.decision.holding_exits import (
+    CASH_SYMBOLS,
+    cash_check,
+    leveraged_check,
+    load_session_bars,
+    sessions_since_entry,
+    trail_check,
+)
 from quant_system.decision.journal import (
     OpenPosition,
     reconstruct_open_positions,
     recorded_date_ny,
     split_since_recorded,
 )
+from quant_system.decision.portfolio_risk import leverage_map, load_risk_limits
 from quant_system.decision.reports import DailyReportArtifacts, write_position_check_report
 from quant_system.domain.clocks import NyseSessionClock
-from quant_system.quality.prices import price_quality_mask
+from quant_system.quality.prices import PriceDataBlocked, price_quality_mask
+from quant_system.settings import PROJECT_ROOT
 from quant_system.storage.parquet import ParquetRepository
 from quant_system.storage.sqlite import OperationsRegistry
 from quant_system.strategy.buy_the_dip import BuyTheDipStrategy
-from quant_system.strategy.config import BuyTheDipConfig
+from quant_system.strategy.config import BuyTheDipConfig, load_ratchet_trend_pullback_config
+from quant_system.strategy.leverage_overlay import load_leverage_overlay_universe_config
 
 ACTION_REQUIRED = {
     "EXIT_STOP",
     "EXIT_TARGET",
     "EXIT_TIME",
+    "EXIT_TRAIL",
     "DEFENSIVE_ROTATION",
     "REVIEW_MISSING_PLAN",
 }
@@ -51,17 +65,51 @@ def run_position_check_workflow(
     generated_at_utc = _ensure_utc(generated_at_utc or datetime.now(UTC))
     with OperationsRegistry(operations_database_path) as registry:
         positions = reconstruct_open_positions(registry.manual_fills())
+        signals = {row["log_id"]: row for row in registry.signal_log()}
+
+    mapping, _known = leverage_map(
+        load_leverage_overlay_universe_config(
+            PROJECT_ROOT / "configs/universe/leverage_overlay_universe.yaml"
+        ),
+        load_risk_limits(PROJECT_ROOT / "configs/portfolio/risk_limits.yaml"),
+    )
+    # A leveraged holding's stop is its underlying's S, read from the signal it was bought on.
+    signal_stops: dict[str, tuple[float, date]] = {}
+    for position in positions:
+        record = signals.get(position.signal_id)
+        underlying = mapping.get(position.symbol, (None,))[0]
+        wanted = ("trend_pullback", "entry", underlying)
+        if not record or (record["strategy"], record["signal_kind"], record["symbol"]) != wanted:
+            continue
+        try:
+            stop = json.loads(record["payload_json"])["S"]
+            signal_session = date.fromisoformat(record["signal_session"])
+        except (ValueError, TypeError, KeyError):
+            continue  # unreadable record: this holding has no signal stop
+        if type(stop) in (int, float) and math.isfinite(stop) and stop > 0:
+            signal_stops[position.symbol] = (float(stop), signal_session)
 
     symbols = tuple(position.symbol for position in positions)
+    underlyings = tuple(mapping[s][0] for s in symbols if s in mapping)
     # Recorded dates never follow the backfill start, so this window covers both checks.
-    frame, bars = load_daily_bars(
-        repository=repository,
-        database_path=database_path,
-        symbols=symbols,
-        start=min([as_of, *(recorded_date_ny(position) for position in positions)]),
-        end=as_of,
-        benchmark_symbol=config.strategy.benchmark_symbol,
-    )
+    try:
+        frame, bars = load_daily_bars(
+            repository=repository,
+            database_path=database_path,
+            symbols=tuple(dict.fromkeys((*symbols, *underlyings))),
+            start=min(
+                [
+                    as_of,
+                    *(recorded_date_ny(position) for position in positions),
+                    *(recorded_date_ny(_from_fill(position)) for position in positions),
+                    *(session for _, session in signal_stops.values()),
+                ]
+            ),
+            end=as_of,
+            benchmark_symbol=config.strategy.benchmark_symbol,
+        )
+    except PriceDataBlocked:  # no price can be trusted today: every row says so
+        frame, bars = pd.DataFrame(), {}
     # Splits are read before the quality filter: a rejected bar still changed the share count.
     splits = {
         position.symbol: split
@@ -75,8 +123,62 @@ def run_position_check_workflow(
         as_of=as_of,
         config=config,
     )
+    exit_cfg = load_ratchet_trend_pullback_config()
+    load = {
+        "repository": repository,
+        "database_path": database_path,
+        "as_of": as_of,
+        "cfg": exit_cfg,
+    }
     rows = []
     for position in positions:
+        if position.symbol in CASH_SYMBOLS or position.symbol in mapping:
+            route = "cash" if position.symbol in CASH_SYMBOLS else "leveraged"
+        else:
+            route = "buy_the_dip" if position.strategy == "buy_the_dip" else "trail"
+        if route != "buy_the_dip":
+            # A split between the fill and its journal entry leaves cost and stop stale too.
+            split = split_since_recorded(_from_fill(position), frame, as_of=as_of)
+            today = bars.get(position.symbol, {}).get(as_of)
+            close = today["close"] if today else None
+            if route == "cash":
+                check = cash_check(position, close=close)
+            elif route == "trail":
+                sessions = sessions_since_entry(position, as_of)
+                history, mixed = load_session_bars(
+                    symbol=position.symbol, sessions=sessions, **load
+                )
+                check = trail_check(
+                    position, None if mixed else history, as_of=as_of, cfg=exit_cfg
+                )
+                if mixed:
+                    check |= {
+                        "recommended_action": "REVIEW_MISSING_PLAN",
+                        "primary_reason": mixed,
+                        "close": close,
+                        "stop_line": None,
+                        "unchecked": [],
+                    }
+            else:
+                underlying = mapping[position.symbol][0]
+                stop, signal_session = signal_stops.get(position.symbol, (None, None))
+                sessions = sessions_since_entry(position, as_of)
+                history, problem = load_session_bars(symbol=underlying, sessions=sessions, **load)
+                # without a signal there is no S, so there is no split to look for
+                if hit := signal_session and _split_after(frame, underlying, signal_session, as_of):
+                    problem = f"split_since_recorded:{hit}:{underlying}"
+                check = leveraged_check(
+                    position,
+                    history,
+                    underlying=underlying,
+                    stop=stop,
+                    close=close,
+                    as_of=as_of,
+                    cfg=exit_cfg,
+                    problem=problem,
+                )
+            rows.append(_exit_row(position, check, as_of=as_of, split=split, cfg=exit_cfg))
+            continue
         symbol_bars = bars.get(position.symbol, {})
         split = splits.get(position.symbol)
         row = evaluate_position(
@@ -113,6 +215,18 @@ def run_position_check_workflow(
                 row["estimated_exit_price"] = (
                     round(today["close"] * (1 - slippage), 4) if today else None
                 )
+        stop, close = row["stop_price"], symbol_bars.get(as_of, {}).get("close")
+        row |= {
+            "exit_rule": "buy_the_dip",
+            "stop_line": stop,
+            "stop_distance_pct": round(100 * (close - stop) / close, 4)
+            if stop and close and split is None
+            else None,
+            "max_sessions": config.execution.holding_sessions,
+            "stop_symbol": None,
+            "price_missing": False,
+            "notes": "",
+        }
         rows.append(row)
     report: dict[str, Any] = {
         "metadata": {
@@ -153,6 +267,67 @@ def run_position_check_workflow(
         run_id=run_id,
     )
     return report, artifacts
+
+
+def _from_fill(position: OpenPosition) -> OpenPosition:
+    """The holding as if journaled when filled, as paper.py counts splits."""
+    return replace(position, first_recorded_at_utc=None)
+
+
+def _split_after(prices: pd.DataFrame, symbol: str, after: date, as_of: date) -> date | None:
+    if prices.empty:
+        return None
+    sessions = pd.to_datetime(prices["session_date_ny"]).dt.date
+    hits = sessions[
+        (prices["symbol"] == symbol)
+        & (prices["split_factor"] != 1.0)
+        & (sessions > after)
+        & (sessions <= as_of)
+    ]
+    return None if hits.empty else hits.min()
+
+
+def _exit_row(position, check, *, as_of, split, cfg) -> dict[str, Any]:
+    """Report row of a non Buy-the-Dip route; a split makes every price and count stale."""
+    action, reason = check["recommended_action"], check["primary_reason"]
+    close, line, distance = check["close"], check["stop_line"], check["distance_pct"]
+    if split is not None:
+        action, reason = "REVIEW_MISSING_PLAN", f"split_since_recorded:{split}"
+        close, distance = None, None
+    # A leveraged stop is an underlying price, so it never stands in the product's stop column.
+    stop_price = None
+    if check["exit_rule"] == "trail":
+        stop_price = line
+        if split is not None or line is None:
+            stop_price = max((s for _, s in position.stops), default=position.stop_price)
+    exits = action in ("EXIT_STOP", "EXIT_TRAIL", "EXIT_TIME")
+    row = _position_payload(
+        position,
+        as_of=as_of,
+        current_close=position.average_entry_price if close is None else close,
+        stop_price=stop_price,
+        target_price=None,
+        sessions_held=len(sessions_since_entry(position, as_of)),
+        recommended_action=action,
+        primary_reason=reason,
+        estimated_exit_price=close * (1 - cfg.slippage_bps / 10_000)
+        if exits and close is not None
+        else None,
+    )
+    if close is None:  # the cost must not pose as a price
+        row |= dict.fromkeys(
+            ("current_close", "market_value", "unrealized_pnl", "unrealized_return_pct")
+        )
+    return row | {
+        "unchecked_sessions": [day.isoformat() for day in check["unchecked"]],
+        "exit_rule": check["exit_rule"],
+        "stop_line": None if line is None else round(line, 4),
+        "stop_distance_pct": None if distance is None else round(distance, 4),
+        "max_sessions": check["max_sessions"],
+        "stop_symbol": check["stop_symbol"],
+        "price_missing": close is None,
+        "notes": "" if split is not None else check["notes"],
+    }
 
 
 def evaluate_position(
@@ -369,7 +544,7 @@ def _load_position_features_and_regime(
             start=as_of,
             end=as_of,
         )
-    except ValueError:
+    except (PriceDataBlocked, ValueError):
         return {}, "UNKNOWN"
     annotated = BuyTheDipStrategy(config.strategy).annotate(features)
     today = annotated.loc[annotated["session_date_ny"].dt.date == as_of]

@@ -289,6 +289,7 @@ def _real(side, quantity, day, *, recorded=None, stop=90.0, target=115.0, month=
         "created_at_utc": recorded or filled,
         "stop_price": stop if side == "BUY" else None,
         "target_price": target if side == "BUY" else None,
+        "strategy": "buy_the_dip",
     }
 
 

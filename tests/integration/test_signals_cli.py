@@ -118,6 +118,13 @@ def test_trend_pullback_native_and_core_config_is_real(cli_env):
     assert isinstance(load_backtest_core_config().symbols, tuple)
 
 
+def test_assistant_rules_force_native_exits(cli_env):
+    report, _ = report_of(invoke("--strategy", "trend_pullback", "--assistant-rules"))
+    assert report["exits"] == "native" and report["execution"]["r_definition"] == "entry - S"
+    assert report["trail_ratchet"] is True and report["suppress_open"] is False
+    assert invoke("--strategy", "buy_the_dip", "--assistant-rules").exit_code != 0
+
+
 def test_r_stats_and_sampling():
     s = pd.Series([1.0] * 98 + [1000.0, -1000.0])
     stats = r_stats(s)

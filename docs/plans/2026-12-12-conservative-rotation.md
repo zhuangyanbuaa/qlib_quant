@@ -295,6 +295,8 @@ same table.
   and the baskets were picked with hindsight.
 - Consequences: R1.3, R1.4, R2, R2b, R3 and R4 are not started. The trailing exit for `unknown` /
   `manual` / `mixed` positions is not enabled. No parameter is retuned on this sample.
+  (Revised 2026-12-27 by the user, see [step 10](2026-12-26-entry-and-exit-assistant.md): these
+  positions get a 3 × ATR14 ratcheted trail, max 60 sessions. The R1 verdict is unchanged.)
 
 R1.4 (after R1 passes) `decision/positions.py`:
 - `strategy == buy_the_dip` positions keep today's exits unchanged (low / high touch, 5-session
@@ -488,6 +490,8 @@ basket A and per-sector results are display only. Otherwise recommend ETFs only.
 - Dashboard `apps/decision_dashboard.py`: tabs "Rotation", "Positions trail", plus Track B tabs.
 - buy_the_dip stays the default entry route until ≥ 6 months of forward signals are reviewed with
   the user; panic re-entry stays reference-only.
+  (Revised 2026-12-27 by the user, see [step 10](2026-12-26-entry-and-exit-assistant.md): trend_pullback entries
+  are shown first, buy_the_dip keeps running below them.)
 - Integration smoke test of the full rotation scan path (fixture → Parquet → DuckDB → features →
   gates → rotation → `signal_log` → JSON).
 

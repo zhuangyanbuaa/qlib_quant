@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Iterable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ import pandas as pd
 import yaml
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from quant_system.decision.holding_exits import CASH_SYMBOLS
 from quant_system.decision.journal import (
     reconstruct_open_positions,
     recorded_date_ny,
@@ -43,6 +45,7 @@ PCT_RULES = (
     "min_cash_pct",
 )
 NY = ZoneInfo("America/New_York")
+TOLERANCE = 1e-9  # a ratio exactly at its limit is allowed despite float error
 ADJUSTED_PRICE_NOTE = "股息复权价，可能与券商图表略有差异"
 HISTORY_CALENDAR_DAYS = 450
 
@@ -118,6 +121,15 @@ def leverage_map(
         mapping[product.upper()] = (override.underlying.upper(), override.multiplier)
         known.add(override.underlying.upper())
     return mapping, known
+
+
+def tradable_price_symbols(
+    mapping: dict[str, tuple[str, float]], held: Iterable[str], *, exclude: Iterable[str] = ()
+) -> tuple[str, ...]:
+    """Leveraged products and underlyings, cash ETFs, and holdings, minus those already fetched."""
+    held = {symbol.upper() for symbol in held}  # mapped underlyings are already in mapping
+    wanted = {*CASH_SYMBOLS, *mapping, *(u for u, _ in mapping.values()), *held}
+    return tuple(sorted(wanted - {symbol.upper() for symbol in exclude}))
 
 
 def run_portfolio_risk_workflow(
@@ -231,33 +243,16 @@ def run_portfolio_risk_workflow(
     if equity <= 0:
         report.update(status="BLOCKED", blocked_reasons=["non_positive_equity"])
         return report
-    for row in rows:
-        row["weight"] = row["market_value"] / equity
-
-    exposure: dict[str, float] = {}
-    for row in rows:
-        exposure[row["underlying"]] = (
-            exposure.get(row["underlying"], 0.0) + row["market_value"] * row["multiplier"]
-        )
-    leveraged = sum(row["market_value"] for row in rows if row["multiplier"] > 1)
-    summary = {
-        "equity": equity,
-        "cash": cash,
-        "cash_pct": cash / equity,
-        "leveraged_product_pct": leveraged / equity,
-        **cash_note,
-    }
-    underlying_rows = [
-        {"underlying": name, "direction_exposure": value, "pct_of_equity": value / equity}
-        for name, value in sorted(exposure.items())
-    ]
-    violations = _violations(limits, rows, underlying_rows, summary)
+    summary, underlying_rows, violations = limit_state(limits, rows, cash)
+    summary.update(cash_note)
 
     # shortcut: 线性一日近似、无 beta，需要时再加 beta
     stress = []
     for shock in limits.stress_shocks:
         by_underlying: dict[str, float] = {}
         for row in rows:
+            if row["symbol"] in CASH_SYMBOLS:
+                continue
             product_move = min(1.0, -shock * row["multiplier"])  # loss capped at market value
             by_underlying[row["underlying"]] = (
                 by_underlying.get(row["underlying"], 0.0) - row["market_value"] * product_move
@@ -297,7 +292,9 @@ def run_portfolio_risk_workflow(
         violations=violations,
         unconfigured_rules=[name for name in PCT_RULES if getattr(limits, name) is None],
         assumed_1x=sorted(
-            s for s, (u, m) in basis.items() if s not in mapping and s not in known_basis
+            s
+            for s in basis
+            if s not in mapping and s not in known_basis and s not in CASH_SYMBOLS
         ),
         leverage_basis={s: {"underlying": u, "multiplier": m} for s, (u, m) in basis.items()},
     )
@@ -327,6 +324,40 @@ def _adjusted_cash(
     }
 
 
+def limit_state(
+    limits: RiskLimits, rows: list[dict[str, Any]], cash: float
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """(summary, underlying rows, violations) of holdings plus cash; sets each row's weight.
+
+    Cash ETFs count as cash: no exposure and no single-position cap. Equity must be positive.
+    """
+    equity = cash + sum(row["market_value"] for row in rows)
+    exposure: dict[str, float] = {}
+    leveraged = equivalents = 0.0
+    for row in rows:
+        row["weight"] = row["market_value"] / equity
+        if row["symbol"] in CASH_SYMBOLS:
+            equivalents += row["market_value"]
+            continue
+        exposure[row["underlying"]] = (
+            exposure.get(row["underlying"], 0.0) + row["market_value"] * row["multiplier"]
+        )
+        if row["multiplier"] > 1:
+            leveraged += row["market_value"]
+    summary = {
+        "equity": equity,
+        "cash": cash,
+        "cash_equivalents": equivalents,
+        "cash_pct": (cash + equivalents) / equity,
+        "leveraged_product_pct": leveraged / equity,
+    }
+    underlying_rows = [
+        {"underlying": name, "direction_exposure": value, "pct_of_equity": value / equity}
+        for name, value in sorted(exposure.items())
+    ]
+    return summary, underlying_rows, _violations(limits, rows, underlying_rows, summary)
+
+
 def _violations(
     limits: RiskLimits,
     rows: list[dict[str, Any]],
@@ -337,15 +368,16 @@ def _violations(
 
     def over(rule: str, actual: float, subject: str | None = None) -> None:
         limit = getattr(limits, rule)
-        if limit is not None and actual > limit:
+        if limit is not None and actual > limit + TOLERANCE:
             found.append({"rule": rule, "subject": subject, "limit": limit, "actual": actual})
 
     for row in underlying_rows:
         over("max_underlying_exposure_pct", row["pct_of_equity"], row["underlying"])
     over("max_leveraged_product_pct", summary["leveraged_product_pct"])
     for row in rows:
-        over("max_single_position_pct", row["weight"], row["symbol"])
-    if limits.min_cash_pct is not None and summary["cash_pct"] < limits.min_cash_pct:
+        if row["symbol"] not in CASH_SYMBOLS:
+            over("max_single_position_pct", row["weight"], row["symbol"])
+    if limits.min_cash_pct is not None and summary["cash_pct"] < limits.min_cash_pct - TOLERANCE:
         found.append(
             {
                 "rule": "min_cash_pct",
@@ -485,7 +517,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         [
             ["总资产 equity", _num(summary["equity"])],
             ["现金（含 as-of 之后 fill 调整）", _num(summary["cash"])],
-            ["现金占比", _pct(summary["cash_pct"])],
+            ["现金类持仓（SGOV/BIL）", _num(summary["cash_equivalents"])],
+            ["现金占比（含现金类）", _pct(summary["cash_pct"])],
             ["杠杆产品占比", _pct(summary["leveraged_product_pct"])],
             ["配置现金 / as-of", f"{_num(summary['configured_cash'])} / {summary['cash_as_of']}"],
             [

@@ -153,6 +153,7 @@ def run(
     common: ExecutionConfig | None = None,
     corporate_actions: dict[str, list[date]] | None = None,
     clock: NyseSessionClock | None = None,
+    suppress_open: bool = True,
 ) -> LoopResult:
     """Replay from `replay_start` (default `start`) with an empty state; report [start, end].
 
@@ -189,7 +190,7 @@ def run(
             return trade
 
         start_i = int(arrays.dates.searchsorted(replay_ts))
-        for event in replay_symbol(arrays, cfg, start_i, execute):
+        for event in replay_symbol(arrays, cfg, start_i, execute, suppress_open):
             trade = event.pop("_trade", None)
             if trade is not None:
                 event.update({k: v for k, v in trade.row.items() if k != "signal_session"})

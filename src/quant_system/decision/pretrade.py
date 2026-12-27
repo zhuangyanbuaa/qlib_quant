@@ -1,0 +1,505 @@
+# ruff: noqa: RUF001
+"""Pre-trade check: which rules a purchase would break and the most shares they allow.
+
+It never places orders and "passed" only means no rule is broken. Anything unknown does not
+pass. The result holds private amounts: it is printed, never written to a file or a log.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from quant_system.decision.holding_exits import CASH_SYMBOLS
+from quant_system.decision.journal import reconstruct_open_positions
+from quant_system.decision.labels import label
+from quant_system.decision.portfolio_risk import (
+    PCT_RULES,
+    TOLERANCE,
+    RiskLimits,
+    leverage_map,
+    limit_state,
+    run_portfolio_risk_workflow,
+)
+from quant_system.decision.trend_scan import STRATEGY, run_trend_scan, scan_universe
+from quant_system.domain.clocks import NyseSessionClock
+from quant_system.quality.prices import price_quality_mask
+from quant_system.storage.duckdb import DuckDBAnalytics
+from quant_system.storage.sqlite import OperationsRegistry
+
+MAX_S_DRIFT = 0.005  # live S against the logged S of the same signal
+MAX_PRICE_GAP = 0.20  # a leveraged --price this far from the close is taken for a typo
+NY = ZoneInfo("America/New_York")
+PASS_NOTE = "“通过”只表示没有违反规则，不表示建议买入。系统不下单。"
+CHECK_NAMES = (
+    "价格和组合数据、现金",
+    "今天有可买的买点",
+    "价格在放弃线和止损之间",
+    "没有持有同一只（不加仓）",
+    "买入后不超限额",
+    "股数至少 1",
+)
+RULE_NAMES = {
+    "risk_per_trade": "单笔风险",
+    "max_single_position_pct": "单只上限",
+    "product_cap": "该产品上限",
+    "max_leveraged_product_pct": "杠杆产品合计上限",
+    "semiconductor_leveraged": "半导体杠杆合计上限",
+    "max_underlying_exposure_pct": "单一标的敞口上限",
+    "min_cash_pct": "最低现金",
+    "max_stock_positions": "普通股票持股数",
+}
+
+Pct = Field(default=None, gt=0, le=1)
+
+
+class SemiconductorGroup(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    max_pct: float | None = Pct
+    underlyings: tuple[str, ...] | None = None
+
+    @field_validator("underlyings")
+    @classmethod
+    def normalize(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        return tuple(s.strip().upper() for s in value) if value else None  # empty = unconfigured
+
+
+class PretradeConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    risk_per_trade_pct: float | None = Pct
+    max_stock_positions: int | None = Field(default=None, ge=1)
+    product_caps: dict[str, float | None] = {}
+    single_stock_2x_cap: float | None = Pct
+    single_stock_2x_products: tuple[str, ...] = ()
+    semiconductor_leveraged: SemiconductorGroup = SemiconductorGroup()
+    inverse_products: tuple[str, ...] = ()
+
+
+def load_pretrade_config(path: Path) -> PretradeConfig:
+    config = PretradeConfig.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")) or {})
+    if any(cap is not None and not 0 < cap <= 1 for cap in config.product_caps.values()):
+        raise ValueError("product_caps must be in (0, 1]")
+    return config
+
+
+def product_caps(config: PretradeConfig, universe) -> dict[str, float | None]:
+    """Cap per leveraged product; a product that is absent has none configured."""
+    singles = {s.upper() for s in config.single_stock_2x_products}
+    for pair in universe.pairs:
+        if pair.product_type == "single_stock_2x" and pair.leveraged_etf_symbol:
+            singles.update((pair.leveraged_etf_symbol, *pair.alternative_leveraged_etfs))
+    caps = dict.fromkeys(singles, config.single_stock_2x_cap)
+    return caps | {name.upper(): cap for name, cap in config.product_caps.items()}
+
+
+def missing_settings(
+    rows: list[dict[str, Any]], limits: RiskLimits, config: PretradeConfig, caps: dict
+) -> list[str]:
+    """Settings needed to judge these holdings that are null or absent."""
+    missing = [f"risk_limits.{name}" for name in PCT_RULES if getattr(limits, name) is None]
+    for name in ("risk_per_trade_pct", "max_stock_positions"):
+        if getattr(config, name) is None:
+            missing.append(f"pretrade.{name}")
+    leveraged = [r["symbol"] for r in rows if r["multiplier"] > 1]
+    for symbol in leveraged:
+        if caps.get(symbol) is None:
+            missing.append(f"pretrade.product_caps.{symbol}")
+    group = config.semiconductor_leveraged
+    if leveraged and group.max_pct is None:
+        missing.append("pretrade.semiconductor_leveraged.max_pct")
+    if leveraged and group.underlyings is None:
+        missing.append("pretrade.semiconductor_leveraged.underlyings")
+    return missing
+
+
+def breaches(
+    rows: list[dict[str, Any]],
+    cash: float,
+    limits: RiskLimits,
+    config: PretradeConfig,
+    caps: dict,
+) -> list[tuple[str, str | None]]:
+    """(rule, subject) of every configured limit these holdings are over."""
+    summary, _, violations = limit_state(limits, [dict(r) for r in rows], cash)
+    equity = summary["equity"]
+    found = [(v["rule"], v["subject"]) for v in violations]
+    stocks = [r for r in rows if r["multiplier"] == 1 and r["symbol"] not in CASH_SYMBOLS]
+    if config.max_stock_positions is not None and len(stocks) > config.max_stock_positions:
+        found.append(("max_stock_positions", None))
+    group, in_group = config.semiconductor_leveraged, 0.0
+    for row in rows:
+        if row["multiplier"] <= 1:
+            continue
+        cap = caps.get(row["symbol"])
+        if cap is not None and row["market_value"] / equity > cap + TOLERANCE:
+            found.append(("product_cap", row["symbol"]))
+        if row["underlying"] in (group.underlyings or ()):
+            in_group += row["market_value"]
+    if group.max_pct is not None and in_group / equity > group.max_pct + TOLERANCE:
+        found.append(("semiconductor_leveraged", None))
+    return found
+
+
+def max_shares(
+    *,
+    price: float,
+    per_share_risk: float,
+    new: dict[str, Any],
+    rows: list[dict[str, Any]],
+    cash: float,
+    limits: RiskLimits,
+    config: PretradeConfig,
+    caps: dict,
+) -> tuple[int, str]:
+    """(shares, rule that binds). All settings must be present; `new` has no market_value."""
+    if per_share_risk <= 0:
+        return 0, "价格不高于止损"
+    if over := breaches(rows, cash, limits, config, caps):
+        return 0, "现在已超限：" + "、".join(_breach_name(b) for b in over)
+    summary, underlying_rows, _ = limit_state(limits, [dict(r) for r in rows], cash)
+    equity = summary["equity"]
+    symbol, underlying, multiplier = new["symbol"], new["underlying"], new["multiplier"]
+    held = sum(r["market_value"] for r in rows if r["symbol"] == symbol)
+    exposure = sum(
+        r["direction_exposure"] for r in underlying_rows if r["underlying"] == underlying
+    )
+    allowed = {
+        "risk_per_trade": equity * config.risk_per_trade_pct / per_share_risk,
+        "max_single_position_pct": (equity * limits.max_single_position_pct - held) / price,
+        "max_underlying_exposure_pct": (equity * limits.max_underlying_exposure_pct - exposure)
+        / (price * multiplier),
+        "min_cash_pct": equity * (summary["cash_pct"] - limits.min_cash_pct) / price,
+    }
+    if multiplier > 1:
+        leveraged = equity * summary["leveraged_product_pct"]
+        allowed["product_cap"] = (equity * caps[symbol] - held) / price
+        allowed["max_leveraged_product_pct"] = (
+            equity * limits.max_leveraged_product_pct - leveraged
+        ) / price
+        group = config.semiconductor_leveraged
+        if underlying in group.underlyings:
+            used = sum(
+                r["market_value"]
+                for r in rows
+                if r["multiplier"] > 1 and r["underlying"] in group.underlyings
+            )
+            allowed["semiconductor_leveraged"] = (equity * group.max_pct - used) / price
+    elif sum(r["multiplier"] == 1 and r["symbol"] not in CASH_SYMBOLS for r in rows) >= (
+        config.max_stock_positions
+    ):
+        allowed["max_stock_positions"] = 0.0
+    rule = min(allowed, key=allowed.get)
+    return max(0, math.floor(allowed[rule] + 1e-6)), RULE_NAMES[rule]
+
+
+def run_pretrade_check(
+    *,
+    repository,
+    database_path: Path,
+    operations_database_path: Path,
+    symbol: str,
+    price: float | None,
+    limits: RiskLimits,
+    config: PretradeConfig,
+    leverage_universe,
+    strategy_config,
+    universe_paths,
+    portfolio_cash: float | None,
+    portfolio_cash_as_of: date | None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Evaluate every check, never stopping at the first failure."""
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    session = NyseSessionClock().latest_completed_session(now)
+    symbol = symbol.strip().upper()
+    mapping, _ = leverage_map(leverage_universe, limits)
+    underlying, multiplier = mapping.get(symbol, (symbol, 1.0))
+    is_leveraged = symbol in mapping
+    problems: list[list[str]] = [[] for _ in CHECK_NAMES]
+    data, signal, levels, held, limit_problems, size = problems
+    notes: list[str] = []
+
+    # live rescan of the signal symbol
+    row, scan = None, {}
+    try:
+        scan = run_trend_scan(
+            repository=repository,
+            database_path=database_path,
+            as_of=session,
+            universe_paths=universe_paths,
+            symbols=(underlying,),
+            now_utc=now,
+        )
+    except Exception as error:
+        data.append(f"扫描不可用：{type(error).__name__}: {error}")
+    else:
+        data += [str(label(r)) for r in scan["blocked_reasons"]]
+        data += [str(label(r)) for r in scan["dropped"].get(underlying, ())]
+        rows = [
+            r for r in (*scan["entries"], *scan["index"]["entries"]) if r["symbol"] == underlying
+        ]
+        row = next((r for r in rows if r["status"] == "ACTIONABLE"), rows[0] if rows else None)
+
+    close = None
+    try:
+        close = _close(repository, database_path, symbol, session, now)
+    except Exception as error:
+        data.append(f"行情读取失败：{type(error).__name__}: {error}")
+    if close is None:
+        data.append(f"缺 {symbol} 在 {session} 的可靠收盘价")
+
+    holdings, cash = None, None
+    today = now.astimezone(NY).date()
+    future_cash = portfolio_cash_as_of is not None and portfolio_cash_as_of > today
+    if future_cash:
+        data.append(f"现金日期 {portfolio_cash_as_of} 晚于今天（纽约 {today}），请改正")
+    try:
+        report = run_portfolio_risk_workflow(
+            repository=repository,
+            database_path=database_path,
+            operations_database_path=operations_database_path,
+            limits=limits,
+            leverage_universe=leverage_universe,
+            strategy_config=strategy_config,
+            portfolio_cash=portfolio_cash,
+            portfolio_cash_as_of=portfolio_cash_as_of,
+            now=now,
+        )
+    except Exception as error:
+        data.append(f"组合数据不可用：{type(error).__name__}: {error}")
+    else:
+        data += [str(label(r)) for r in report["blocked_reasons"]]
+        if report["status"] == "SUCCESS" and not future_cash:
+            holdings, cash = report["positions"], report["summary"]["cash"]
+
+    if symbol in {s.upper() for s in config.inverse_products}:
+        signal.append("反向产品，不支持")
+    if not is_leveraged:
+        try:
+            listed = symbol in scan_universe(
+                repository, universe_paths, as_of=session, mapping=mapping
+            )
+        except Exception as error:
+            signal.append(f"扫描名单读取失败：{type(error).__name__}")
+        else:
+            if not listed:
+                signal.append("不在扫描名单里")
+
+    # signal and its log record
+    stop = signal_close = abandon = signal_id = None
+    if row is None:
+        if scan.get("status") != "COMPLETED" or underlying in scan["dropped"]:
+            signal.append(f"无法判断 {underlying} 在 {session} 有没有买点")
+        else:
+            signal.append(f"{underlying} 在 {session} 没有买点")
+    else:
+        stop, signal_close, abandon = row["S"], row["signal_close"], row["abandon_above"]
+        if row["status"] != "ACTIONABLE":
+            signal.append(f"{underlying} 的买点不可买：{label(row['reason'])}")
+        if stop is None:
+            signal.append("缺初始止损 S")
+        record = None
+        try:
+            with OperationsRegistry(operations_database_path) as registry:
+                record = next(
+                    (
+                        r
+                        for r in registry.signal_log(
+                            symbol=underlying,
+                            strategy=STRATEGY,
+                            start_session=session,
+                            end_session=session,
+                        )
+                        if r["signal_kind"] == "entry"
+                        and r["event_code"] == row["trigger"]
+                        and r["rule_version"] == scan["rule_version"]
+                    ),
+                    None,
+                )
+        except Exception as error:
+            signal.append(f"信号记录读取失败：{type(error).__name__}")
+        if record is not None:
+            signal_id = record["log_id"]
+            try:
+                logged = json.loads(record["payload_json"])["S"]
+                if not (math.isfinite(logged) and logged > 0):
+                    logged = None
+            except (ValueError, TypeError, KeyError):
+                logged = None  # an unusable record is unknown, which never passes
+            if logged is None or stop is None or abs(stop - logged) > MAX_S_DRIFT * logged:
+                signal.append(f"S 与当日记录不一致：现场 {_money(stop)}，记录 {_money(logged)}")
+        elif is_leveraged:
+            signal.append("没有当日记录，之后找不到标的止损")
+        else:
+            notes.append("没有当日记录：下面的命令不带 --signal-id。")
+
+    used = price if price is not None else close
+    if (
+        is_leveraged
+        and price is not None
+        and close is not None
+        and abs(price / close - 1) > MAX_PRICE_GAP + TOLERANCE
+    ):
+        levels.append(
+            f"指定价 {_money(price)} 与收盘价 {_money(close)} 相差超过 {MAX_PRICE_GAP:.0%}"
+        )
+    if stop is None or abandon is None:
+        levels.append("没有 S 和放弃线")
+    elif not is_leveraged:
+        if used is None:
+            levels.append("价格未知")
+        elif used > abandon + TOLERANCE:
+            levels.append(f"价格 {_money(used)} 高于放弃线 {_money(abandon)}")
+        elif used <= stop:
+            levels.append(f"价格 {_money(used)} 不高于 S {_money(stop)}")
+
+    try:
+        with OperationsRegistry(operations_database_path) as registry:
+            open_symbols = {p.symbol for p in reconstruct_open_positions(registry.manual_fills())}
+        if symbol in open_symbols:
+            held.append(f"已持有 {symbol}")
+    except Exception as error:
+        held.append(f"交易日志读取失败：{type(error).__name__}")
+
+    # limits and share count
+    shares = shares_at_abandon = binding = None
+    caps = product_caps(config, leverage_universe)
+    new = {"symbol": symbol, "underlying": underlying, "multiplier": multiplier}
+    missing = missing_settings([*(holdings or ()), new], limits, config, caps)
+    limit_problems += [f"未配置 {name}" for name in missing]
+    if holdings is None or used is None:
+        limit_problems.append("组合或价格未知，无法计算")
+    elif not missing:
+        common = dict(rows=holdings, cash=cash, limits=limits, config=config, caps=caps)
+
+        def count(at_price: float, at_signal_price: float) -> tuple[int | None, str | None]:
+            if stop is None:
+                return None, None
+            risk = (
+                at_price * multiplier * (at_signal_price - stop) / at_signal_price
+                if is_leveraged
+                else at_price - stop
+            )
+            return max_shares(price=at_price, per_share_risk=risk, new=new, **common)
+
+        if stop is not None:
+            shares, binding = count(used, signal_close)
+            if price is None:
+                gap = abandon / signal_close - 1
+                at_abandon = used * (1 + multiplier * gap)
+                shares_at_abandon = count(at_abandon, abandon)[0]
+        bought = max(shares or 0, 1) * used
+        same = [r for r in holdings if r["symbol"] == symbol]
+        after = [r for r in holdings if r["symbol"] != symbol]
+        after.append(new | {"market_value": bought + sum(r["market_value"] for r in same)})
+        limit_problems += [
+            f"超过{_breach_name(b)}" for b in breaches(after, cash - bought, limits, config, caps)
+        ]
+    if shares is None:
+        size.append("股数无法计算")
+    elif shares < 1:
+        size.append(f"0 股（{binding}）")
+
+    passed = not any(problems)
+    command = None
+    if passed:
+        command = (
+            f"quant journal add-fill --symbol {symbol} --side BUY"
+            " --quantity 成交股数 --price 成交价 --fill-time 成交时间UTC"
+            + ("" if is_leveraged else f" --stop-price {stop:.2f}")
+            + f" --strategy {STRATEGY}"
+            + (f" --signal-id {signal_id}" if signal_id else "")
+        )
+    return {
+        "symbol": symbol,
+        "underlying": underlying,
+        "leveraged": is_leveraged,
+        "session": session.isoformat(),
+        "passed": passed,
+        "checks": [(name, found) for name, found in zip(CHECK_NAMES, problems, strict=True)],
+        "price": used,
+        "price_given": price is not None,
+        "S": stop,
+        "abandon_above": abandon,
+        "shares": shares,
+        "shares_at_abandon": shares_at_abandon,
+        "binding": binding,
+        "triggered": row is not None,
+        "signal_id": signal_id,
+        "notes": notes,
+        "command": command,
+    }
+
+
+def render_pretrade(result: dict[str, Any], earnings: date | None = None) -> str:
+    """`earnings` is shown as is; it takes no part in any check."""
+    symbol, underlying = result["symbol"], result["underlying"]
+    stop, abandon = result["S"], result["abandon_above"]
+    title = f"{symbol}（看标的 {underlying}）" if result["leveraged"] else symbol
+    lines = [
+        f"买入前检查 {title}，信号日 {result['session']}",
+        "结果：" + ("通过（没有违反规则）" if result["passed"] else "不通过"),
+        PASS_NOTE,
+        "",
+    ]
+    for number, (name, found) in enumerate(result["checks"], 1):
+        lines.append(f"{'✗' if found else '✓'} {number}. {name}" + ("：" if found else ""))
+        lines += [f"    - {item}" for item in found]
+    source = "指定价" if result["price_given"] else "收盘价"
+    basis = "标的 " if result["leveraged"] else ""
+    lines += [
+        "",
+        f"{symbol} 价格（{source}）：{_money(result['price'])}",
+        f"{basis}初始止损 S：{_money(stop)}",
+        f"{basis}放弃线：{_money(abandon)}",
+    ]
+    if result["shares"] is not None:
+        suffix = "" if result["passed"] else "；检查未通过，不要买"
+        lines.append(f"最多股数：{result['shares']}（受限于{result['binding']}{suffix}）")
+    else:
+        lines.append("最多股数：未知")
+    if result["shares_at_abandon"] is not None:
+        estimate = "，产品价按倍数估算" if result["leveraged"] else ""
+        lines.append(f"按放弃线买入的股数：{result['shares_at_abandon']}{estimate}")
+    high = "放弃线" if abandon is None else _money(abandon)
+    low = "S" if stop is None else _money(stop)
+    if result["leveraged"]:
+        lines.append(f"标的开盘高于 {high} 或不高于 {low}，今天不买")
+    else:
+        lines.append(f"次日开盘高于 {high} 或不高于 {low}，就不买")
+    lines.append(f"财报日：{earnings}" if earnings else "财报日未知，请自己查")
+    lines += result["notes"]
+    if result["command"]:
+        lines += ["", "成交后记录（中文占位换成实际成交值）：", result["command"]]
+    return "\n".join(lines)
+
+
+def _breach_name(breach: tuple[str, str | None]) -> str:
+    rule, subject = breach
+    return RULE_NAMES[rule] + (f"（{subject}）" if subject else "")
+
+
+def _money(value: float | None) -> str:
+    return "未知" if value is None else f"{value:,.2f}"
+
+
+def _close(
+    repository, database_path: Path, symbol: str, session: date, now: datetime
+) -> float | None:
+    with DuckDBAnalytics(database_path, repository.daily_prices_root) as analytics:
+        analytics.refresh_views()
+        versions = analytics.query_price_versions(
+            (symbol,), start_date=session, end_date=session, cutoff_utc=now
+        )
+    if versions.empty:
+        return None
+    latest = versions.sort_values(["fetched_at_utc", "filename"]).tail(1)
+    latest = latest.loc[price_quality_mask(latest)]
+    return None if latest.empty else float(latest.iloc[0]["close"])

@@ -8,8 +8,16 @@ from uuid import UUID, uuid4
 
 from quant_system.backtest.workflow import load_price_snapshot
 from quant_system.decision.digest import resolve_digest_universe
+from quant_system.decision.journal import reconstruct_open_positions
 from quant_system.decision.manual_research import load_manual_package
 from quant_system.decision.market_context import select_market_context
+from quant_system.decision.portfolio_risk import (
+    leverage_map,
+    load_risk_limits,
+    run_portfolio_risk_workflow,
+    tradable_price_symbols,
+    write_portfolio_risk_report,
+)
 from quant_system.decision.premarket import load_decision_universe
 from quant_system.decision.watchlist import run_watchlist_workflow
 from quant_system.decision.workbench import run_daily_workbench_workflow
@@ -27,7 +35,7 @@ from quant_system.operations.registry import PipelineBusy, PipelineRegistry, pip
 from quant_system.quality.prices import PriceDataBlocked
 from quant_system.settings import PROJECT_ROOT
 from quant_system.storage.parquet import ParquetRepository
-from quant_system.storage.sqlite import backup_journal
+from quant_system.storage.sqlite import OperationsRegistry, backup_journal
 from quant_system.strategy.config import load_buy_the_dip_config
 from quant_system.strategy.leverage_overlay import (
     load_leverage_overlay_config,
@@ -383,15 +391,17 @@ def run_daily_pipeline(
 
                         stage("context_prices", update_context_prices, reuse=True)
 
+                        watchlist_symbols = (
+                            watchlist_price_symbols(
+                                futu_config, exclude=(*symbols, *context_symbols)
+                            )
+                            if futu_config
+                            else ()
+                        )
+
                         def update_watchlist_prices():
                             # Display-only: its status never counts toward the run status.
-                            wanted = (
-                                watchlist_price_symbols(
-                                    futu_config, exclude=(*symbols, *context_symbols)
-                                )
-                                if futu_config
-                                else ()
-                            )
+                            wanted = watchlist_symbols
                             if not wanted:
                                 return {"status": "SKIPPED", "reason": "no_watchlist_symbols"}
                             try:
@@ -400,6 +410,53 @@ def run_daily_pipeline(
                                 return {"status": "UNAVAILABLE", "error_type": type(error).__name__}
 
                         stage("watchlist_prices", update_watchlist_prices, reuse=True)
+
+                        def update_holding_prices():
+                            # Optional like the watchlist: never counts toward the run status.
+                            note = {}
+                            try:
+                                try:
+                                    with OperationsRegistry(
+                                        settings.resolved_data_dir / "db/operations.sqlite"
+                                    ) as journal:
+                                        held = tuple(
+                                            position.symbol
+                                            for position in reconstruct_open_positions(
+                                                journal.manual_fills()
+                                            )
+                                        )
+                                except Exception as error:  # type only: no journal data
+                                    held = ()
+                                    note = {"journal_error_type": type(error).__name__}
+                                mapping, _known = leverage_map(
+                                    load_leverage_overlay_universe_config(
+                                        PROJECT_ROOT
+                                        / "configs/universe/leverage_overlay_universe.yaml"
+                                    ),
+                                    load_risk_limits(
+                                        PROJECT_ROOT / "configs/portfolio/risk_limits.yaml"
+                                    ),
+                                )
+                                wanted = tradable_price_symbols(
+                                    mapping,
+                                    held,
+                                    exclude=(
+                                        *symbols,
+                                        *price_config.core_symbols,
+                                        *context_symbols,
+                                        *watchlist_symbols,
+                                    ),
+                                )
+                                if not wanted:
+                                    return {"status": "SKIPPED", "reason": "already_fetched"} | note
+                                return fetch_optional(wanted) | note
+                            except Exception as error:
+                                return {
+                                    "status": "UNAVAILABLE",
+                                    "error_type": type(error).__name__,
+                                } | note
+
+                        stage("holding_prices", update_holding_prices, reuse=True)
 
                         def update_news():
                             if manual_news:
@@ -493,6 +550,43 @@ def run_daily_pipeline(
                     context_result = stage("market_context", context_snapshot)
                     stage("quality", validate)
 
+                    def portfolio_risk():
+                        # Never counts toward the run status; the stored result has no amounts.
+                        try:
+                            report = run_portfolio_risk_workflow(
+                                repository=repo,
+                                database_path=settings.resolved_data_dir / "db/analytics.duckdb",
+                                operations_database_path=settings.resolved_data_dir
+                                / "db/operations.sqlite",
+                                limits=load_risk_limits(
+                                    PROJECT_ROOT / "configs/portfolio/risk_limits.yaml"
+                                ),
+                                leverage_universe=load_leverage_overlay_universe_config(
+                                    PROJECT_ROOT
+                                    / "configs/universe/leverage_overlay_universe.yaml"
+                                ),
+                                strategy_config=strategy_config,
+                                portfolio_cash=settings.portfolio_cash,
+                                portfolio_cash_as_of=settings.portfolio_cash_as_of,
+                                now=now,
+                            )
+                            path, _ = write_portfolio_risk_report(
+                                report, report_root=settings.resolved_data_dir / "reports/daily"
+                            )
+                        except Exception as error:  # type only: no journal or account data
+                            return {
+                                "status": "UNAVAILABLE",
+                                "blocked_reasons": [type(error).__name__],
+                            }
+                        return {
+                            "status": report["status"],
+                            "blocked_reasons": report["blocked_reasons"],
+                            "artifact": str(path),
+                        }
+
+                    if mode == "live":
+                        stage("portfolio_risk", portfolio_risk)
+
                     def report_stage():
                         generated = datetime.now(UTC) if now_utc is None else now
                         cutoff = generated if mode == "live" else None
@@ -554,7 +648,9 @@ def run_daily_pipeline(
                     if any(
                         value.get("status") in {"BLOCKED", "DEGRADED", "UNAVAILABLE"}
                         for name, value in stages.items()
-                        if (mode == "live" or name != "readiness") and name != "watchlist_prices"
+                        if (mode == "live" or name != "readiness")
+                        and name
+                        not in {"watchlist_prices", "holding_prices", "portfolio_risk"}
                     ):
                         result["status"] = "DEGRADED"
                     summary = {
