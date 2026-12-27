@@ -349,14 +349,12 @@ def _inject_style() -> None:
         <style>
         .block-container {padding-top: 2rem;}
         div[data-testid="stMetric"] {
-            background: linear-gradient(135deg, rgba(13, 24, 38, .96), rgba(24, 35, 49, .86));
-            border: 1px solid rgba(93, 185, 255, .20);
+            background: rgba(93, 185, 255, .08);
+            border: 1px solid rgba(93, 185, 255, .35);
             border-radius: 18px;
             padding: 14px 16px;
-            box-shadow: 0 12px 36px rgba(0,0,0,.22);
         }
-        div[data-testid="stMetricLabel"] {color: #9fb4c9;}
-        div[data-testid="stMetricValue"] {color: #f5f7fb; font-size: 1.4rem;}
+        div[data-testid="stMetricValue"] {font-size: 1.4rem;}
         [data-testid="stMetricLabel"], [data-testid="stMetricLabel"] *,
         [data-testid="stMetricValue"], [data-testid="stMetricValue"] * {
             white-space: normal !important; overflow: visible !important;
