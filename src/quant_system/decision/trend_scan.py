@@ -14,6 +14,7 @@ from typing import Any
 import pandas as pd
 
 from quant_system.backtest.workflow import load_feature_history
+from quant_system.decision.labels import INDEX_PRODUCTS
 from quant_system.decision.panic_scan import _mixed_basis, _num, _valid_today, daily_stock_themes
 from quant_system.decision.portfolio_risk import leverage_map, load_risk_limits
 from quant_system.domain.clocks import NyseSessionClock
@@ -34,8 +35,8 @@ from quant_system.universe.lifecycle import LifecycleResolver
 
 SCHEMA_VERSION = "1"
 STRATEGY = "trend_pullback"
-INDEX_SYMBOLS = ("QQQ", "SOXX")  # listed apart: they are what TQQQ / SOXL are bought on
-INDEX_NOTE = "用来买 TQQQ、SOXL，历史检验看不到用处，不作提示"  # noqa: RUF001
+INDEX_SYMBOLS = tuple(INDEX_PRODUCTS)  # listed apart, under the product bought on them
+INDEX_NOTE = "这两行的价格是 QQQ、SOXX 的；最多持有 5 个交易日；历史检验没有好过随机日期"  # noqa: RUF001
 _PAYLOAD = ("decision", "signal_close", "S", "abandon_above", "atr14")
 _clock = NyseSessionClock()
 log = logging.getLogger(__name__)
@@ -161,6 +162,8 @@ def run_trend_scan(
     for event in result.events.to_dict("records"):
         row = _entry(event, cfg, latest=latest)
         row |= sectors[row["symbol"]]
+        if row["symbol"] not in INDEX_SYMBOLS:
+            row["products"] = [p for p, (on, _) in mapping.items() if on == row["symbol"]]
         target = scan["index"] if row["symbol"] in INDEX_SYMBOLS else scan
         target["entries"].append(row)
     ok = filter_masks(frame, cfg, sector_map=sector_map, core=core, themes=themes)[1]

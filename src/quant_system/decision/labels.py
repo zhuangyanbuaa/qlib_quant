@@ -333,6 +333,7 @@ TEXT.update({
     "no_stock_checked": "扫描名单里的股票全部缺数据", "critical_price_unavailable": "关键价格缺失或不可靠",
 })  # fmt: skip
 TRIGGERS = {"breakout": "突破", "higher_low": "更高低点"}
+INDEX_PRODUCTS = {"QQQ": "TQQQ", "SOXX": "SOXL"}  # index -> the product bought on its entry
 TRIGGER_NOTE = "触发不等于建议买入；买之前先跑 `quant trade check --symbol X`。"
 
 
@@ -359,7 +360,7 @@ def no_result_texts(trend: dict) -> tuple[str, str]:
     """Empty entry and research lines; "none today" only when every stock was checked."""
     if trend.get("dropped"):
         return "已检查的股票里没有买点", "已检查的股票里没有通过全部过滤的"
-    return "今天没有买点", "今天没有股票通过全部过滤"
+    return "今天没有个股买点", "今天没有股票通过全部过滤"
 
 
 def strength_text(row: dict) -> str:

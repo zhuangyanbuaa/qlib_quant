@@ -12,7 +12,7 @@ from test_digest_summary import HOLD, market, report, stock
 
 from quant_system.decision import trend_scan
 from quant_system.decision.digest import DailyDigest, digest_positions, digest_trend
-from quant_system.decision.digest_reports import render_digest_summary
+from quant_system.decision.digest_reports import index_lines, render_digest_summary
 from quant_system.operations.digest_notifications import render_digest_notifications, utf16_units
 
 
@@ -100,14 +100,31 @@ def test_order_red_market_actionable_first_and_note_once(tmp_path) -> None:
     assert body.index("BBB 突破｜可买") < body.index("AAA 突破｜不可买：大盘红灯")
     assert "收盘 10.00｜S 9.00｜放弃线 10.30｜科技 XLK 未知" in body
     assert "科技 XLK +3.0：AAA BBB\n无对应板块：C\n" in body
-    (line,) = [row for row in body.splitlines() if row.startswith("QQQ/SOXX 触发")]
-    assert trend_scan.INDEX_NOTE in line and "不在 200 日均线上方" in line
+    (line,) = [row for row in body.splitlines() if row.startswith("TQQQ（看 QQQ）：QQQ 突破")]
+    assert "不在 200 日均线上方" in line and trend_scan.INDEX_NOTE in body
+    assert "SOXL（看 SOXX）：没有触发" in body
     assert body.count("quant trade check --symbol X") == 1
 
 
 def test_no_entries_and_no_holdings(tmp_path) -> None:
     body = text(digest_trend(section(tmp_path)), positions=digest_positions(report()))
-    assert "今天没有买点" in body and "交易日志里没有持仓" in body
+    assert "今天没有个股买点" in body and "交易日志里没有持仓" in body
+    assert "TQQQ（看 QQQ）：没有触发\nSOXL（看 SOXX）：没有触发\n" in body
+
+
+def test_index_products_say_buyable_unknown_or_expired_and_stocks_name_their_products(tmp_path):
+    trend = digest_trend(
+        section(
+            tmp_path,
+            entry("NVDA", products=["NVDL", "NVDU"]),
+            index=[entry("QQQ")],
+            dropped={"SOXX": ["price_unavailable:SOXX"]},
+        )
+    )
+    assert index_lines(trend)[0].startswith("TQQQ（看 QQQ）：QQQ 突破｜可买（未检查仓位）")
+    assert index_lines(trend)[1] == "SOXL（看 SOXX）：缺数据，不能判断"  # not "没有触发"
+    assert "已过期" in index_lines(trend, expired=True)[0]
+    assert "放弃线 10.30｜两倍产品 NVDL/NVDU｜科技" in text(trend)
 
 
 @pytest.mark.parametrize("status", ["BLOCKED", "UNAVAILABLE", None])
@@ -124,7 +141,8 @@ def test_unjudged_scan_never_says_there_are_no_entries(tmp_path, status) -> None
     else:
         trend, why = {}, "本次没有结果"
     body = text(trend)
-    assert "不能判断" in body and why in body and "今天没有买点" not in body
+    assert "不能判断" in body and why in body and "没有个股买点" not in body
+    assert "没有触发" not in body
 
 
 def test_old_digest_loads_and_digest_keeps_only_whitelisted_keys(tmp_path) -> None:
@@ -212,7 +230,7 @@ def test_page_without_a_scan_does_not_say_no_entries(tmp_path, main) -> None:
         index(tmp_path)
     app = page(tmp_path)
     shown = [e.value for e in (*app.warning, *app.markdown)]
-    assert any("不能判断" in v for v in shown) and "今天没有买点" not in shown
+    assert any("不能判断" in v for v in shown) and "今天没有个股买点" not in shown
 
 
 def test_dropped_stocks_are_listed_and_never_read_as_no_entry(tmp_path) -> None:

@@ -328,7 +328,7 @@ def digest_positions(report):
 
 _TREND_ROW = (
     "symbol", "trigger", "status", "reason", "signal_close", "S", "stop_distance_pct",
-    "abandon_above", "sector_etf", "sector_name", "strength",
+    "abandon_above", "sector_etf", "sector_name", "strength", "products",
 )  # fmt: skip
 _TREND_GROUP = ("sector_etf", "sector_name", "strength", "symbols")
 

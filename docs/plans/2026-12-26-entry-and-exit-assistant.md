@@ -133,6 +133,8 @@
   - **买点**：代码、触发类型、收盘价、S、止损距离、放弃线、状态。被挡住的也列出原因（红灯、追高、过滤未过）。
   - **研究名单**：当天通过全部过滤的股票，按代码排序，不打分。只用来缩小范围。
   - 只有 QQQ、SOXX 单独一栏，注明“用来买 TQQQ、SOXL，历史检验看不到用处，不作提示”。NVDA、MU 等个股照常列在买点里。
+    **2026-12-27 按用户要求修订（只改显示，规则不变）**：TQQQ、SOXL 每天各占一行，没触发、缺数据也写明；
+    个股触发时附上对应的两倍产品。仍注明历史检验没有好过随机日期。
 - 仅 live 运行时写入 `signal_log`：`strategy=trend_pullback`、`signal_kind=entry`、`event_code=触发类型`、`rule_version=规则配置的哈希`，
   `payload` 字段固定为 `decision`、`signal_close`、`S`、`abandon_above`、`atr14`。同一天重复运行保留第一次的记录。
 

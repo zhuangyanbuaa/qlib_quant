@@ -19,6 +19,7 @@ from uuid import UUID
 from quant_system.decision.daily_summary import _ACTION_LABELS
 from quant_system.decision.digest import DailyDigest
 from quant_system.decision.labels import (
+    INDEX_PRODUCTS,
     RULE_FAILURES,
     TRIGGER_NOTE,
     TRIGGERS,
@@ -339,7 +340,20 @@ def entry_text(row, *, expired=False):
     return (
         f"{row['symbol']} {TRIGGERS.get(row['trigger'], row['trigger'])}｜{state}"
         f"｜收盘 {row['signal_close']:.2f}｜S {stop}｜放弃线 {row['abandon_above']:.2f}"
+        + (f"｜两倍产品 {'/'.join(row['products'])}" if row.get("products") else "")
     )
+
+
+def index_lines(trend, *, expired=False):
+    """One line per leveraged index product every day, triggered or not."""
+    lines = []
+    for index, product in INDEX_PRODUCTS.items():
+        rows = [r for r in trend["index"]["entries"] if r["symbol"] == index]
+        texts = [entry_text(r, expired=expired) for r in rows]
+        if not texts and any(d["symbol"] == index for d in trend.get("dropped") or []):
+            texts = ["缺数据，不能判断"]
+        lines += [f"{product}（看 {index}）：{text}" for text in texts or ["没有触发"]]
+    return lines
 
 
 def _trend_lines(value):
@@ -361,9 +375,7 @@ def _trend_lines(value):
     lines += [
         f"{entry_text(row, expired=expired)}｜{strength_text(row)}" for row in trend["entries"]
     ] or [no_entry]
-    if index := trend["index"]["entries"]:
-        texts = "；".join(entry_text(row, expired=expired) for row in index)
-        lines.append(f"QQQ/SOXX 触发（{trend['index']['note']}）：{texts}")
+    lines += [*index_lines(trend, expired=expired), trend["index"]["note"]]
     if dropped:
         lines.append(dropped)
     lines += [TRIGGER_NOTE.replace("`", ""), "", "🔎 研究名单（过了全部过滤，不是买点）"]
