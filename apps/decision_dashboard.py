@@ -29,7 +29,7 @@ from quant_system.board.brief_news import brief_news, safe_markdown  # noqa: E40
 from quant_system.board.market_snapshot import SNAPSHOT_SYMBOLS, market_snapshot  # noqa: E402
 from quant_system.board.rebound import rebound_card  # noqa: E402
 from quant_system.decision.daily_summary import load_daily_summary, read_journal  # noqa: E402
-from quant_system.decision.digest_reports import entry_text  # noqa: E402
+from quant_system.decision.digest_reports import entry_text, index_lines  # noqa: E402
 from quant_system.decision.labels import (  # noqa: E402
     COLUMNS,
     TEXT,
@@ -483,9 +483,8 @@ def _render_trend(trend: dict[str, Any] | None, stale: bool) -> None:
         rows(trend["entries"])
     else:
         st.write(no_entry)
-    if index := trend["index"]["entries"]:
-        st.write(f"QQQ/SOXX 触发（{trend['index']['note']}）")
-        rows(index)
+    st.markdown("\n".join(f"- {line}" for line in index_lines(trend, expired=stale)))
+    st.caption(trend["index"]["note"])
     if dropped:
         st.warning(dropped)
         st.caption(reasons)

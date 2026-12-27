@@ -74,6 +74,7 @@ def test_scan_equals_daily_loop_and_single_symbol(triggered) -> None:
     # on the signal day the next bar does not exist yet
     assert row["status"] == ("ACTIONABLE" if row["decision"] == "accepted" else "BLOCKED")
     assert scan(env, day, symbols=("aaa",))["entries"] == [row]
+    assert row["products"] == []  # no leveraged product is mapped to AAA
     assert full["status"] == "COMPLETED" and "BBB" in full["dropped"]  # no prices at all
     stale = trend_scan.run_trend_scan(
         **env, as_of=day, universe_paths=(), now_utc=cutoff(END)
