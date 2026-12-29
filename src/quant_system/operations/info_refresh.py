@@ -93,9 +93,14 @@ STEPS: tuple[InfoStep, ...] = (
     InfoStep("federal_register", "fetch", _source("federal_register")),
     InfoStep("cftc_cot", "fetch", _source("cftc_cot")),
     InfoStep("fred_observations", "fetch", _fred_observations),
+    InfoStep("industry_twse", "fetch", _source("industry_twse")),
+    InfoStep("industry_census", "fetch", _source("industry_census")),
+    InfoStep("industry_epoch", "fetch", _source("industry_epoch")),
+    InfoStep("industry_sec_xbrl", "fetch", _source("industry_sec_xbrl")),
     InfoStep("sentiment_board", "boards", _source("sentiment_board")),
     InfoStep("options_board", "boards", _source("options_board")),
     InfoStep("events_calendar", "boards", _source("events_calendar")),
+    InfoStep("industry_board", "boards", _source("industry_board")),
 )
 
 
@@ -205,7 +210,22 @@ def finish_info_run(settings, session: date, status: str, summary: dict[str, Any
     registry = PipelineRegistry(_database(settings.resolved_data_dir))
     try:
         run_id = registry.start(request_key(session))["run_id"]
+        # an interrupted tick has no list of its own; boards it did not rebuild were reset
+        summary = {"failed_steps": _failed_steps(registry, run_id, STEPS), **summary}
         registry.finish(run_id, status, summary)
+    finally:
+        registry.close()
+
+
+def _reset_boards(settings, session: date) -> None:
+    """A board counts as done only when the current attempt rebuilds it."""
+    registry = PipelineRegistry(_database(settings.resolved_data_dir))
+    try:
+        run_id = registry.start(request_key(session))["run_id"]
+        for step in STEPS:
+            row = registry.step(run_id, step.name)
+            if step.phase == "boards" and row:
+                registry.end_step(run_id, step.name, "NOT_STARTED", json.loads(row["result_json"]))
     finally:
         registry.close()
 
@@ -267,6 +287,7 @@ def run_info_job(
     clock = clock or ((lambda: now_utc) if now_utc is not None else _utc_now)
     session, deadline = window["signal_session"], window["deadline"]
     started = _utc_now()
+    _reset_boards(settings, session)
     children: dict[str, Any] = {}
 
     def child(phase: str, budget: timedelta) -> None:

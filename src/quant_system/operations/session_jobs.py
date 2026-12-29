@@ -277,6 +277,15 @@ def session_notification(output, window):
     return "\n\n".join(session_notification_pages(output, window))
 
 
+def _daily_retry_pending(state, config, session):
+    """The daily report job for ``session`` (tick_daily) is unfinished and may run again."""
+    row = state.db.execute(
+        "SELECT status,attempts FROM scheduled_daily_runs WHERE job_key=?",
+        (f"{config.name}|{config.trigger}|{config.manual_news}|{session.isoformat()}",),
+    ).fetchone()
+    return bool(row) and row["status"] != "DONE" and row["attempts"] < config.pipeline_attempts
+
+
 def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_job, client=None):
     now = (now_utc or datetime.now(UTC)).astimezone(UTC)
     if now_utc is not None and now_utc.utcoffset() is None:
@@ -338,6 +347,17 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                             now,
                         )
                 results = []
+                client = client or TelegramClient(settings.telegram_bot_token)
+
+                def deliver():
+                    return state.deliver(
+                        client,
+                        settings.telegram_chat_id,
+                        destination,
+                        now,
+                        config.notification_attempts,
+                    )
+
                 for window in active:
                     if now_utc is None and datetime.now(UTC) >= window["deadline"]:
                         continue
@@ -349,6 +369,12 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                         and job["attempts"] < config.pipeline_attempts
                         and datetime.fromisoformat(job["next_at"]) <= now
                     ):
+                        if kind == "info":
+                            # info runs for up to an hour: let the daily report retry first,
+                            # without spending an attempt, and send what is already queued
+                            if _daily_retry_pending(state, config, window["signal_session"]):
+                                continue
+                            deliver()
                         delay = (
                             timedelta(seconds=60)
                             if kind.startswith("snapshot_")
@@ -425,13 +451,7 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                             "result_status": output.get("status"),
                         }
                     )
-                notifications = state.deliver(
-                    client or TelegramClient(settings.telegram_bot_token),
-                    settings.telegram_chat_id,
-                    destination,
-                    now,
-                    config.notification_attempts,
-                )
+                notifications = deliver()
                 if results:
                     log = settings.resolved_data_dir / "logs/automation-session.log"
                     log.parent.mkdir(parents=True, exist_ok=True)

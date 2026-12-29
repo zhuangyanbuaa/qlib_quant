@@ -13,9 +13,11 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from quant_system.board import industry as industry_board_module
 from quant_system.board import options as options_board_module
 from quant_system.board import sentiment as sentiment_board_module
 from quant_system.decision.journal import reconstruct_open_positions
+from quant_system.domain.clocks import NyseSessionClock
 from quant_system.events.calendar import StaleConfig, build_calendar, write_calendar
 from quant_system.events.fomc import load_fomc_calendar
 from quant_system.ingestion.base import ProviderError
@@ -34,6 +36,7 @@ from quant_system.ingestion.factory import (
 )
 from quant_system.ingestion.federal_register import load_federal_register_settings, resume_since
 from quant_system.ingestion.fred import load_macro_source_settings, release_configs
+from quant_system.ingestion.industry.agent_import import due_series, import_observations
 from quant_system.ingestion.industry.base import Fetcher
 from quant_system.ingestion.industry.base import Transport as IndustryTransport
 from quant_system.ingestion.industry.registry import load_industry_registry
@@ -41,6 +44,7 @@ from quant_system.ingestion.industry.service import run_source
 from quant_system.ingestion.options import load_options_settings
 from quant_system.ingestion.reliability import RequestBudgetExceeded
 from quant_system.logging import get_logger
+from quant_system.quality.prices import price_quality_mask
 from quant_system.settings import PROJECT_ROOT
 from quant_system.storage.duckdb import DuckDBAnalytics
 from quant_system.storage.parquet import ParquetRepository
@@ -378,17 +382,41 @@ def board_price_symbols() -> tuple[str, ...]:
     )
 
 
+def _without_session_bar(
+    settings, repository, symbols: tuple[str, ...], now: datetime
+) -> tuple[str, ...]:
+    session = NyseSessionClock().latest_completed_session(now)
+    with _analytics(settings, repository) as analytics:
+        analytics.refresh_views()
+        frame = analytics.connection.execute(
+            "SELECT * FROM daily_prices WHERE symbol IN (SELECT unnest(?::VARCHAR[])) "
+            "AND session_date_ny = ? AND available_at_utc <= ?",
+            [list(symbols), session, now],
+        ).fetchdf()
+    current = set(frame.loc[price_quality_mask(frame), "symbol"])
+    return tuple(symbol for symbol in symbols if symbol not in current)
+
+
 def board_prices(
     settings, *, now_utc: datetime | None = None, symbols: tuple[str, ...] | None = None
 ) -> dict[str, Any]:
-    """Update board symbols in the canonical daily-price layer (no core symbols)."""
+    """Update board symbols in the canonical daily-price layer (no core symbols).
+
+    Symbols that already have a valid bar for the signal session are not fetched again.
+    """
+    now = now_utc or datetime.now(UTC)
+    repository = ParquetRepository(settings.resolved_data_dir)
+    missing = _without_session_bar(settings, repository, symbols or board_price_symbols(), now)
+    if not missing:
+        return {
+            "status": "SUCCESS", "failed": [], "reason": "all_current",
+            "report_status": None, "report_path": None,
+        }  # fmt: skip
     config = load_price_source_settings(PRICES_CONFIG_PATH).model_copy(
         update={"core_symbols": ()}
     )
-    service = build_price_service(settings, config, ParquetRepository(settings.resolved_data_dir))
-    report, path = service.run(
-        symbols or board_price_symbols(), now_utc=now_utc or datetime.now(UTC), run_id=uuid4()
-    )
+    service = build_price_service(settings, config, repository)
+    report, path = service.run(missing, now_utc=now, run_id=uuid4())
     payload = report.to_dict()
     report_status = payload.get("status")
     failed = sorted(payload.get("failed_symbols") or ())
@@ -498,3 +526,75 @@ def industry_fetch(
             run_id=uuid4(),
             user_agent=settings.sec_user_agent if source == "sec_xbrl" else "",
         )
+
+
+def industry_twse(settings, *, now_utc: datetime | None = None) -> dict[str, Any]:
+    return industry_fetch(settings, "twse", now_utc=now_utc)
+
+
+def industry_census(settings, *, now_utc: datetime | None = None) -> dict[str, Any]:
+    return industry_fetch(settings, "census", now_utc=now_utc)
+
+
+def industry_epoch(settings, *, now_utc: datetime | None = None) -> dict[str, Any]:
+    return industry_fetch(settings, "epoch", now_utc=now_utc)
+
+
+def industry_sec_xbrl(settings, *, now_utc: datetime | None = None) -> dict[str, Any]:
+    return industry_fetch(settings, "sec_xbrl", now_utc=now_utc)
+
+
+def industry_import(
+    settings,
+    payload: str,
+    *,
+    confirm: tuple[str, ...] = (),
+    now_utc: datetime | None = None,
+    config_path: Path = INDUSTRY_CONFIG_PATH,
+) -> dict[str, Any]:
+    """Append agent-entered values (all or nothing); status SUCCESS / NEEDS_REVIEW / INVALID."""
+    repository = ParquetRepository(settings.resolved_data_dir)
+    with _analytics(settings, repository) as analytics:
+        return import_observations(
+            payload,
+            registry=load_industry_registry(config_path),
+            repository=repository,
+            analytics=analytics,
+            now_utc=now_utc or datetime.now(UTC),
+            run_id=uuid4(),
+            confirm=confirm,
+        )
+
+
+def industry_due(
+    settings, *, now_utc: datetime | None = None, config_path: Path = INDUSTRY_CONFIG_PATH
+) -> dict[str, Any]:
+    """Agent series that are stale or were never entered."""
+    repository = ParquetRepository(settings.resolved_data_dir)
+    with _analytics(settings, repository) as analytics:
+        due = due_series(
+            analytics,
+            load_industry_registry(config_path),
+            now_utc=now_utc or datetime.now(UTC),
+        )
+    return {"status": "SUCCESS", "due": due}
+
+
+def industry_board(
+    settings, *, now_utc: datetime | None = None, config_path: Path = INDUSTRY_CONFIG_PATH
+) -> dict[str, Any]:
+    """Write reports/industry/<session>/industry.json."""
+    cutoff = now_utc or datetime.now(UTC)
+    registry = load_industry_registry(config_path)
+    repository = ParquetRepository(settings.resolved_data_dir)
+    with _analytics(settings, repository) as analytics:
+        board = industry_board_module.build_board(analytics, registry, cutoff=cutoff)
+    path = industry_board_module.write_board(board, settings.resolved_data_dir / "reports")
+    return {
+        "status": "SUCCESS",
+        "session": board["session"],
+        "cutoff_utc": board["cutoff_utc"],
+        "missing": board["missing"],
+        "stale": [r["series_id"] for r in board["series"] if r["stale"]],
+        "json": str(path),
+    }
