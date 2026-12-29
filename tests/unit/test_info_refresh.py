@@ -19,6 +19,8 @@ import quant_system.operations.info_refresh as info_refresh
 import quant_system.operations.info_sources as info_sources
 from quant_system.cli import app
 from quant_system.domain.models import DailyPrice
+from quant_system.ingestion import factory
+from quant_system.ingestion.base import ProviderBatchResult
 from quant_system.operations.info_refresh import (
     STEPS,
     info_refresh_status,
@@ -549,29 +551,76 @@ def test_board_prices_degraded_without_failed_symbols_succeeds(tmp_path, monkeyp
     assert info_sources.board_prices(settings(tmp_path))["status"] == "SUCCESS"
 
 
-def test_board_prices_skips_symbols_already_current(tmp_path, monkeypatch):
-    requested = price_fixture(monkeypatch, [{"status": "SUCCESS", "failed_symbols": {}}])
-    current = settings(tmp_path)
-    repo = ParquetRepository(current.resolved_data_dir)
-    stored = info_sources.board_price_symbols()
-    good, flagged = stored[:-2], stored[-2]
+def provider_fixture(monkeypatch):
+    """The real price service over a provider that records calls and returns nothing."""
+    calls = []
+
+    class Provider:
+        name, version = "fixture_prices", "v1"
+
+        def __init__(self, **kwargs):
+            pass
+
+        def fetch_daily(self, symbols, *, start, end_exclusive):
+            calls.append(tuple(symbols))
+            return ProviderBatchResult(empty_symbols=tuple(symbols))
+
+    monkeypatch.setattr(factory, "YahooFinancePriceAdapter", Provider)
+    return calls
+
+
+def seed_bars(current, symbols, days, closes, factors):
     run_id = uuid4()
-    bar = datetime.combine(SIGNAL, datetime.min.time(), tzinfo=UTC).replace(hour=21)
-    records = [
-        DailyPrice(
-            symbol=symbol, timestamp_utc=bar, session_date_ny=SIGNAL, open=10, high=11, low=9,
-            close=10, volume=1, adjusted=True, source="fixture", source_version="v1",
-            fetched_at_utc=bar, available_at_utc=bar, ingestion_run_id=run_id,
-            quality_flags=("quality_blocked",) if symbol == flagged else (),
-        )
-        for symbol in (*good, flagged)
-    ]
-    repo.write_daily_prices(records, run_id=run_id)
-    assert info_sources.board_prices(current, now_utc=NOW)["status"] == "SUCCESS"
-    assert requested == [stored[-2:]]  # the flagged bar and the absent symbol
-    requested.clear()
-    result = info_sources.board_prices(current, now_utc=NOW, symbols=good)
-    assert (result["status"], result["failed"], requested) == ("SUCCESS", [], [])
+    records = []
+    for symbol in symbols:
+        for day, close, factor in zip(days, closes, factors, strict=True):
+            bar = datetime.combine(day, datetime.min.time(), tzinfo=UTC).replace(hour=21)
+            records.append(
+                DailyPrice(
+                    symbol=symbol, timestamp_utc=bar, session_date_ny=day, open=close,
+                    high=close, low=close, close=close, volume=1, adjusted=True,
+                    split_factor=factor, source="fixture", source_version="v1",
+                    fetched_at_utc=bar, available_at_utc=bar, ingestion_run_id=run_id,
+                )
+            )  # fmt: skip
+    ParquetRepository(current.resolved_data_dir).write_daily_prices(records, run_id=run_id)
+
+
+def test_board_prices_makes_no_provider_call_when_current(tmp_path, monkeypatch):
+    calls = provider_fixture(monkeypatch)
+    current = settings(tmp_path)
+    seed_bars(current, info_sources.board_price_symbols(), [SIGNAL], [10.0], [1.0])
+    result = info_sources.board_prices(current, now_utc=NOW)
+    assert (result["status"], result["failed"], calls) == ("SUCCESS", [], [])
+
+
+def test_board_prices_refreshes_history_after_a_split(tmp_path, monkeypatch):
+    calls = provider_fixture(monkeypatch)
+    current = settings(tmp_path)
+    days = [date(2026, 1, day) for day in range(5, 10)]
+    closes, factors = [300.0, 303.0, 306.0, 102.0, 103.0], [1.0, 1.0, 1.0, 3.0, 1.0]
+    seed_bars(current, ("X",), days, closes, factors)
+    now = datetime(2026, 1, 9, 22, 30, tzinfo=UTC)
+    info_sources.board_prices(current, now_utc=now, symbols=("X",))
+    assert calls == [("X",)]
+
+
+def test_industry_steps_receive_the_job_clock(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        info_sources,
+        "industry_fetch",
+        lambda current, source, **kwargs: (
+            seen.append((source, kwargs["clock"])) or {"status": "SUCCESS"}
+        ),
+    )
+
+    def clock():
+        return NOW
+
+    steps = tuple(s for s in STEPS if s.name.startswith("industry_") and s.phase == "fetch")
+    run_info_phase(settings(tmp_path), session=SIGNAL, clock=clock, steps=steps)
+    assert seen == [(name, clock) for name in ("twse", "census", "epoch", "sec_xbrl")]
 
 
 # -- options retry (D-I5) -----------------------------------------------------------------

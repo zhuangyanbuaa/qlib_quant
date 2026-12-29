@@ -152,7 +152,29 @@ def test_capex_quarters_from_year_to_date():
     assert not quarters(*odd)
     assert [p.value for p in quarters(q1, *odd[1:])] == [100]
     restated = fact("2026-01-01", "2026-03-31", 110, filed="2026-12-02")
-    assert [p.value for p in quarters(q1, restated, h1)] == [110, 140]
+    # filed after the half year: restates Q1 itself, not the basis of the derived Q2
+    assert [p.value for p in quarters(q1, restated, h1)] == [110, 150]
+
+
+def test_newest_filing_wins_between_direct_and_derived_quarter():
+    q1 = fact("2026-01-01", "2026-03-31", 100, filed="2026-05-01")
+    q2 = fact("2026-04-01", "2026-06-30", 150, filed="2026-08-01")
+    h1 = fact("2026-01-01", "2026-06-30", 270, filed="2026-09-01")
+    revised = quarters(q1, q2, h1)[-1]
+    assert (revised.value, revised.published_date) == (170, date(2026, 9, 1))
+    assert revised.flags == ("derived_from_ytd",)
+    same_day = fact("2026-01-01", "2026-06-30", 270, filed="2026-08-01")
+    assert quarters(q1, q2, same_day)[-1].value == 150
+
+
+def test_derived_quarter_uses_prior_cumulative_known_when_cumulative_was_filed():
+    nine = fact("2025-01-01", "2025-09-30", 450, filed="2025-11-01")
+    year = fact("2025-01-01", "2025-12-31", 700, filed="2026-02-01")
+    restated = fact("2025-01-01", "2025-09-30", 500, filed="2026-11-01")
+    q4 = quarters(nine, year, restated)[-1]
+    assert (q4.value, q4.published_date) == (250, date(2026, 2, 1))
+    assert not quarters(year, restated)  # no version of the nine months was known then
+    assert sec_xbrl.VERSION == "sec-companyconcept-v2"
 
 
 def fixture_points(name):
