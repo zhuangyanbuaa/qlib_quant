@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import fcntl
 import json
+import os
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -29,6 +32,7 @@ DONE_STATES = frozenset({"SUCCESS", "SKIPPED"})
 FETCH_TIMEOUT = timedelta(minutes=50)
 BOARDS_TIMEOUT = timedelta(minutes=10)
 KILL_GRACE_SECONDS = 10
+WATCHDOG_INTERVAL_SECONDS = 0.5
 
 
 @dataclass(frozen=True)
@@ -66,6 +70,14 @@ def _options_snapshot(context: InfoContext) -> dict[str, Any]:
     )
 
 
+def _board_prices(context: InfoContext) -> dict[str, Any]:
+    return info_sources.board_prices(
+        context.settings,
+        now_utc=context.clock(),
+        symbols=tuple(context.previous.get("failed") or ()) or None,  # retry failures only
+    )
+
+
 def _fred_observations(context: InfoContext) -> dict[str, Any]:
     following = NyseSessionClock().next_session(context.session)
     if following.isocalendar()[:2] == context.session.isocalendar()[:2]:
@@ -76,7 +88,7 @@ def _fred_observations(context: InfoContext) -> dict[str, Any]:
 STEPS: tuple[InfoStep, ...] = (
     InfoStep("earnings_calendar", "fetch", _source("earnings_calendar")),
     InfoStep("options_snapshot", "fetch", _options_snapshot),
-    InfoStep("board_prices", "fetch", _source("board_prices")),
+    InfoStep("board_prices", "fetch", _board_prices),
     InfoStep("fred_release_dates", "fetch", _source("fred_release_dates")),
     InfoStep("federal_register", "fetch", _source("federal_register")),
     InfoStep("cftc_cot", "fetch", _source("cftc_cot")),
@@ -223,6 +235,26 @@ def run_process(argv: list[str], timeout_seconds: float) -> int | None:
         raise
 
 
+def start_watchdog(parent_pid: int | None, max_seconds: float | None) -> None:
+    """Child side: exit once the parent is gone or the own limit passed, freeing the locks.
+
+    The parent cannot clean up when it is killed. Its PID is passed in because it may
+    already be gone by the time this runs.
+    """
+    if parent_pid is None and max_seconds is None:
+        return
+    end = None if max_seconds is None else time.monotonic() + max_seconds
+
+    def watch() -> None:
+        while (parent_pid is None or os.getppid() == parent_pid) and (
+            end is None or time.monotonic() < end
+        ):
+            time.sleep(WATCHDOG_INTERVAL_SECONDS)
+        os._exit(1)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def run_info_job(
     settings,
     window: dict[str, Any],
@@ -242,6 +274,9 @@ def run_info_job(
             sys.executable, "-m", "quant_system", "automation", "info-refresh",
             "--session", session.isoformat(), "--phase", phase,
             "--deadline", deadline.isoformat(),
+            "--parent-pid", str(os.getpid()),
+            # past the parent's own timeout, so a living parent stops the child first
+            "--max-seconds", str(budget.total_seconds() + KILL_GRACE_SECONDS),
         ]  # fmt: skip
         try:
             code = spawn(argv, budget.total_seconds())
@@ -281,7 +316,7 @@ def info_refresh_status(data_root: Path) -> dict[str, Any] | None:
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
         run = db.execute(
-            "SELECT run_id,request_key,status FROM pipeline_runs "
+            "SELECT run_id,request_key,status,summary_json FROM pipeline_runs "
             "WHERE substr(request_key,1,5)='info|' ORDER BY request_key DESC LIMIT 1"
         ).fetchone()
         if run is None:
@@ -293,8 +328,8 @@ def info_refresh_status(data_root: Path) -> dict[str, Any] | None:
         return None
     finally:
         db.close()
-    return {
-        "session": run[1].removeprefix("info|"),
-        "status": run[2],
-        "failed_steps": [s.name for s in STEPS if states.get(s.name) not in DONE_STATES],
-    }
+    # a finished run keeps its own verdict: a step success may predate a killed rebuild
+    failed = None if run[2] == "RUNNING" else json.loads(run[3]).get("failed_steps")
+    if failed is None:
+        failed = [s.name for s in STEPS if states.get(s.name) not in DONE_STATES]
+    return {"session": run[1].removeprefix("info|"), "status": run[2], "failed_steps": failed}

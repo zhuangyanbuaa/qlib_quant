@@ -1,9 +1,14 @@
 """D-I2..D-I9: information refresh window, child processes, step state and retry contract."""
 
+import json
+import os
+import signal
+import subprocess
 import sys
 import time
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -328,6 +333,156 @@ def test_recover_is_silent_and_closes_spent_jobs(tmp_path, attempts):
         result = schedule_rows(current, "SELECT result_json FROM scheduled_daily_runs")[0][0]
         assert '"DEGRADED"' in result and "InterruptedPipeline" in result
         assert info_refresh_status(current.resolved_data_dir)["status"] == "DEGRADED"
+
+
+def test_status_lists_board_steps_of_a_killed_final_rebuild(tmp_path, sources):
+    sources[1].add("cftc_cot")
+    current = settings(tmp_path)
+    tick(current, InProcess(current))
+    assert info_refresh_status(current.resolved_data_dir)["failed_steps"] == ["cftc_cot"]
+    sources[1].clear()
+    later = NOW + timedelta(minutes=16)
+    time.sleep(0.01)
+    tick(current, InProcess(current, now=later, kill=("boards",)), now=later)
+    status = info_refresh_status(current.resolved_data_dir)
+    assert status["status"] == "DEGRADED" and status["failed_steps"] == BOARD_NAMES
+
+
+# -- child lifetime (D-I2) ----------------------------------------------------------------
+
+# the real info-refresh command, with the phase replaced by "hold the lock and hang"
+HANGING_CHILD = """
+import os, sys, time
+from types import SimpleNamespace
+from pathlib import Path
+import quant_system.cli as cli
+from quant_system.operations.registry import pipeline_lock
+
+root = Path(sys.argv[1])
+
+def hang(current, **kwargs):
+    with pipeline_lock(root):
+        (root / "child.tmp").write_text(str(os.getpid()))
+        (root / "child.tmp").rename(root / "child.pid")
+        time.sleep(30)
+
+cli.get_settings = lambda: SimpleNamespace(log_level="INFO")
+cli.run_info_phase = hang
+cli.app(sys.argv[2:])
+"""
+
+# a tick process: real run_info_job and run_process, only the child's program is swapped
+TICK_PARENT = """
+import sys
+from datetime import UTC, datetime, timedelta
+from quant_system.operations import info_refresh
+
+root, child = sys.argv[1], sys.argv[2]
+now = datetime.now(UTC)
+info_refresh.run_info_job(
+    None,
+    {"signal_session": info_refresh.latest_session(now), "deadline": now + timedelta(hours=2)},
+    spawn=lambda argv, timeout: info_refresh.run_process(
+        [argv[0], "-c", child, root, *argv[3:]], timeout
+    ),
+)
+"""
+
+
+def wait_for(predicate, seconds):
+    end = time.monotonic() + seconds
+    while not predicate():
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGKILL])
+def test_child_exits_and_frees_lock_when_the_tick_dies(tmp_path, signum):
+    parent = subprocess.Popen(
+        [sys.executable, "-c", TICK_PARENT, str(tmp_path), HANGING_CHILD], cwd=PROJECT_ROOT
+    )
+    ready, child = tmp_path / "child.pid", None
+    try:
+        assert wait_for(ready.exists, 60), "child never took the lock"
+        child = int(ready.read_text())
+        parent.send_signal(signum)
+        parent.wait(timeout=10)
+        assert wait_for(lambda: not alive(child), 5), "orphaned child is still running"
+        with pipeline_lock(tmp_path):
+            pass
+    finally:
+        parent.kill()
+        parent.wait()
+        if child is not None and alive(child):
+            os.kill(child, signal.SIGKILL)
+
+
+def test_child_exits_at_its_own_limit_while_the_parent_lives(tmp_path):
+    child = subprocess.Popen(
+        [
+            sys.executable, "-c", HANGING_CHILD, str(tmp_path), "automation", "info-refresh",
+            "--parent-pid", str(os.getpid()), "--max-seconds", "1",
+        ],
+        cwd=PROJECT_ROOT,
+    )  # fmt: skip
+    try:
+        assert child.wait(timeout=20) == 1
+        assert (tmp_path / "child.pid").exists()
+        with pipeline_lock(tmp_path):
+            pass
+    finally:
+        child.kill()
+        child.wait()
+
+
+# -- board price retry (D-I5) -------------------------------------------------------------
+
+
+def price_fixture(monkeypatch, reports):
+    requested = []
+
+    class Prices:
+        def run(self, symbols, **kwargs):
+            requested.append(tuple(symbols))
+            report = reports[len(requested) - 1]
+            return SimpleNamespace(to_dict=lambda: report), "quality.json"
+
+    monkeypatch.setattr(info_sources, "build_price_service", lambda s, c, r: Prices())
+    return requested
+
+
+def test_board_prices_retry_fetches_failed_symbols_only(tmp_path, monkeypatch):
+    requested = price_fixture(
+        monkeypatch,
+        [
+            {"status": "DEGRADED", "failed_symbols": {"HYG": "ProviderError: boom"}},
+            {"status": "SUCCESS", "failed_symbols": {}},
+        ],
+    )
+    current = settings(tmp_path)
+    steps = tuple(s for s in STEPS if s.name == "board_prices")
+    assert run_info_phase(current, session=SIGNAL, steps=steps)["status"] == "FAILED"
+    registry = PipelineRegistry(current.resolved_data_dir / "db/operations.sqlite")
+    row = registry.step(registry.start(f"info|{SIGNAL}")["run_id"], "board_prices")
+    registry.close()
+    assert json.loads(row["result_json"])["failed"] == ["HYG"]
+    assert run_info_phase(current, session=SIGNAL, steps=steps)["status"] == "SUCCESS"
+    assert requested == [info_sources.board_price_symbols(), ("HYG",)]
+
+
+def test_board_prices_degraded_without_failed_symbols_succeeds(tmp_path, monkeypatch):
+    price_fixture(monkeypatch, [{"status": "DEGRADED", "failed_symbols": {}}])
+    assert info_sources.board_prices(settings(tmp_path))["status"] == "SUCCESS"
 
 
 # -- options retry (D-I5) -----------------------------------------------------------------
