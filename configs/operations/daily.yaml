@@ -11,7 +11,7 @@ pipeline_backoff_minutes: 15
 notification_attempts: 3
 log_max_bytes: 5000000
 log_backups: 3
-session_jobs: [premarket, preopen, open30, open60, weekly]
+session_jobs: [premarket, preopen, open30, open60, weekly, info]
 intraday_config_path: configs/sources/intraday.yaml
 ranking:
   mode: validated

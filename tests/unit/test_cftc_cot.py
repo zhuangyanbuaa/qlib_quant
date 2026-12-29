@@ -120,7 +120,7 @@ def test_cli_fetches_and_resumes(tmp_path, monkeypatch) -> None:
     calls = []
     monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(
-        "quant_system.cli.build_cftc_cot_adapter",
+        "quant_system.operations.info_sources.build_cftc_cot_adapter",
         lambda settings, config: real_build(settings, config, transport=fixture_transport(calls)),
     )
     get_settings.cache_clear()
