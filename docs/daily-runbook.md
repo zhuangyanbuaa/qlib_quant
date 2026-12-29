@@ -143,7 +143,9 @@ What it shows:
 - `2x 杠杆 (2x Overlay)`: concrete 2x products plus generic risk-on leverage watch rows;
 - `持仓 (Portfolio)`: manual position checks;
 - `报告 (Reports)`: generated Markdown artifacts;
-- `数据检查 (Data Health)`: report metadata and quality context.
+- `财经日历 (Calendar)`: macro releases, FOMC, earnings and other events plus Federal Register documents (display only);
+- `行业 (Industry)`: semiconductor-industry data (display only);
+- `数据检查 (Data Health)`: information refresh status (信息刷新), report metadata and quality context.
 
 Stop it with `Ctrl-C` in the terminal where Streamlit is running.
 
@@ -271,6 +273,111 @@ uv run quant paper positions
 
 Manual fills and paper fills are separate SQLite tables. Paper results are for
 workflow calibration only.
+
+## Scheduled information refresh, calendar and industry data
+
+This data is display only: no strategy, rule, gate or backtest reads these information tables
+and boards. The one exception is the daily prices filled in by the `board_prices` step, which go
+into the ordinary daily price layer, the same as `data update-prices`.
+
+### Update an existing machine
+
+```bash
+git switch dev
+git pull --ff-only
+uv sync
+```
+
+`uv sync` installs the new `openpyxl` dependency. The launchd job definition is unchanged, so
+the automation does not need reinstalling; the next tick reads the new
+`configs/operations/daily.yaml`.
+
+### The scheduled `info` job
+
+- When: from 60 minutes after the actual close (usually 06:00 Tokyo the next day during US
+  daylight saving time) until 90 minutes before the next session opens. Like the other
+  scheduled jobs, it does not run unless Telegram is configured.
+- Two phases, each a child process: `fetch` (at most 50 minutes, leaving 10 for the boards),
+  then `boards` (at most 10 minutes). The boards phase still runs after a failed or timed-out
+  fetch.
+- Fetched: earnings calendar, option snapshot (holdings and semiconductor leaders; option
+  history cannot be backfilled), board prices, FRED release dates, Federal Register, CFTC COT,
+  FRED observations (last session of the week only) and the four automatic industry sources.
+  Boards: sentiment, options, calendar, industry.
+- Retries: at most 2 attempts, 15 minutes apart. Fetch steps already SUCCESS / SKIPPED are not
+  fetched again; boards are always rebuilt.
+- It sends no Telegram messages. Within a tick, `info` waits while the daily report can still
+  retry (without spending an attempt), and messages already queued are sent before it starts.
+
+### Run by hand and check status
+
+```bash
+uv run quant automation info-refresh
+uv run quant automation info-refresh --phase fetch
+uv run quant automation info-refresh --phase boards
+uv run quant automation status
+```
+
+Without `--phase` both phases run. Only the latest completed session can be refreshed
+(`--session YYYY-MM-DD` names it; any other date is rejected). The exit code is 1 unless the
+result is `SUCCESS`. `info_refresh` in the `status` output gives the latest refresh's `session`,
+`status` and `failed_steps`; the dashboard's 信息刷新 block under 数据检查 (Data Health) shows the
+same (that tab appears only when a daily report exists).
+
+| Status | Meaning | What to do |
+| --- | --- | --- |
+| `FAILED` | Some steps did not finish (including `NOT_STARTED` at the deadline) | The scheduled job retries while it has attempts left; a manual rerun fetches only unfinished steps |
+| `DEGRADED` | Steps still unfinished after the last scheduled attempt; no more automatic retries | Check `failed_steps` and rerun by hand before the next session closes |
+| `SKIPPED` (single step) | Missing setting, no symbols, or not the last session of the week (FRED observations); not a failure | Usually nothing; add the setting if you want the data |
+| `SKIPPED_BUSY` | Another refresh (or, in `tick` output, another scheduler process) is running | Wait for it to finish, then run again |
+
+A `SKIPPED` step is not fetched again for the same session: a newly added setting takes effect
+from the next session's refresh.
+
+### Optional settings
+
+Set them in the local `.env`, never committed:
+
+| Setting | When missing |
+| --- | --- |
+| `QUANT_FRED_API_KEY` | Both FRED steps (release dates, observations) are `SKIPPED` |
+| `QUANT_ALPHA_VANTAGE_API_KEY` | Earnings calendar is `SKIPPED` |
+| `QUANT_SEC_USER_AGENT` (app name plus a real contact email) | SEC industry data (capex, RPO) is `SKIPPED` |
+
+### Calendar and industry tabs
+
+Open the dashboard with `streamlit run apps/decision_dashboard.py`:
+
+- 财经日历 (Calendar): pick a data session and a window (3 sessions / 1 week / 1 month); shows
+  each event's local date and time, Tokyo time, missing sources and recent Federal Register
+  documents.
+- 行业 (Industry): tables grouped into demand, supply, data centers and power, with a line
+  chart for series that have at least 3 points.
+
+### Industry data
+
+Four automatic sources: TWSE (TSMC monthly revenue), US Census (data center construction
+spending), Epoch AI (data center power and site count; CC-BY, credit Epoch AI) and SEC XBRL
+(quarterly capex for Microsoft, Google, Amazon, Meta and Oracle; RPO for Microsoft, Google and
+Oracle). Amazon's capex is broader: it includes software and other intangibles. DRAM spot
+prices and the H100 rental index are external links on the Industry tab only; no values are
+stored.
+
+The other series (capex guidance, GE Vernova, Taiwan export orders, Korea first-20-days chip
+exports, worldwide semiconductor sales) are entered by an agent. Run `/industry-update` in
+Claude Code (see `.claude/skills/industry-update/SKILL.md`), or run by hand:
+
+```bash
+uv run quant industry due
+uv run quant data import-industry --file <file.json>
+uv run quant industry board
+```
+
+`due` lists series never entered or stale, with their allowed source hosts. `import-industry`
+validates the whole file: exit code 1 (`INVALID`) and 2 (`NEEDS_REVIEW`, with `needs_review`
+entries) write nothing. Use `--confirm <series_id>:<period_end>` (repeatable) only for entries
+the user has explicitly accepted, one by one. Run `industry board` afterwards to rebuild the
+board.
 
 ## Weekly review
 

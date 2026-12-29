@@ -93,6 +93,7 @@ Bot 创建与 API 说明见 [Telegram 官方教程](https://core.telegram.org/bo
 | T+30 门禁 | 开盘 +30 分钟 | 23:00 |
 | T+60 门禁 | 开盘 +60 分钟 | 23:30 |
 | 周度复盘 | 本 ISO 周最后一个交易日实际收盘 +60 分钟 | 通常周六 06:00 |
+| 信息刷新（`info`，见下文） | 实际收盘 +60 分钟 | 次日 06:00（正常收盘） |
 
 标准时期间上述正常开盘示例晚一小时；提前收盘的日报/周报时间跟随实际收盘。
 周五休市时周报锚定当周最后一个真实交易日。盘前刷新重用 canonical pipeline，
@@ -531,7 +532,9 @@ dashboard 会展示：
 - `2x 杠杆`：具体 2x 产品和 generic risk-on leverage watch；
 - `持仓`：人工持仓检查；
 - `报告`：当天生成的 Markdown 报告；
-- `数据检查`：报告元数据和数据质量上下文。
+- `财经日历`：宏观数据、FOMC、财报等事件和联邦公报文件（仅显示）；
+- `行业`：半导体行业数据（仅显示）；
+- `数据检查`：「信息刷新」状态、报告元数据和数据质量上下文。
 
 停止 dashboard：
 
@@ -684,6 +687,98 @@ uv run quant paper positions
 ```
 
 人工成交和 paper fills 是分开的 SQLite 表。paper 结果只用于校准流程，不代表真实交易。
+
+## 定时信息刷新、财经日历与行业数据
+
+这部分数据只供显示：没有任何策略、规则、门禁或回测读取这些信息表和看板。唯一例外是刷新时
+补齐的日线价格（`board_prices` 步骤），它写入普通日线数据层，和 `data update-prices` 相同。
+
+### 更新已有机器
+
+```bash
+git switch dev
+git pull --ff-only
+uv sync
+```
+
+`uv sync` 安装新依赖 `openpyxl`。launchd 任务定义没有变化，自动任务无需重装；下一次
+tick 会读取新的 `configs/operations/daily.yaml`。
+
+### `info` 自动作业
+
+- 时间：实际收盘 +60 分钟起（夏令时期间通常为东京次日 06:00），到下一交易日开盘 -90 分钟
+  截止。和其他自动任务一样，未配置 Telegram 时不运行。
+- 两个阶段，各是一个子进程：`fetch` 抓取（最长 50 分钟，并给看板留 10 分钟），然后
+  `boards` 生成看板（最长 10 分钟）。抓取失败或超时被终止，看板阶段仍会运行。
+- 抓取内容：财报日历、期权快照（持仓和半导体龙头，期权历史无法补抓）、看板价格、FRED 发布日、
+  联邦公报、CFTC COT、FRED 观测值（只在本周最后一个交易日）和四个行业自动源。看板：市场情绪、
+  期权、财经日历、行业。
+- 重试：最多尝试 2 次，间隔 15 分钟。已是 SUCCESS / SKIPPED 的抓取步骤不重抓，看板总是重建。
+- 不发送 Telegram 消息。同一次 tick 里，日报任务还有重试机会时 `info` 先等待（不消耗尝试次数）；
+  开始运行前会先把已排队的消息发出。
+
+### 手动运行和查看状态
+
+```bash
+uv run quant automation info-refresh
+uv run quant automation info-refresh --phase fetch
+uv run quant automation info-refresh --phase boards
+uv run quant automation status
+```
+
+不带 `--phase` 时两个阶段都运行。只能刷新最近一个已完成交易日（可用 `--session YYYY-MM-DD`
+写明，其他日期会被拒绝）。结果不是 `SUCCESS` 时退出码为 1。`status` 输出里的
+`info_refresh` 给出最近一次刷新的 `session`、`status` 和 `failed_steps`；看板「数据检查」里的
+「信息刷新」显示同样内容（该标签页要有日报才出现）。
+
+| 状态 | 含义 | 怎么做 |
+| --- | --- | --- |
+| `FAILED` | 有步骤未完成（含到截止时间未开始的 `NOT_STARTED`） | 自动任务还有次数时会重试；也可手动重跑，只重抓未完成的步骤 |
+| `DEGRADED` | 最后一次自动尝试后仍有步骤未完成，不再自动重试 | 查看 `failed_steps`，在下一个交易日收盘前手动重跑 |
+| `SKIPPED`（单个步骤） | 缺配置、没有可查代码，或今天不是本周最后交易日（FRED 观测值）；不算失败 | 通常不用处理；需要该数据时补配置 |
+| `SKIPPED_BUSY` | 另一个刷新（或 `tick` 输出里：另一个调度进程）正在运行 | 等它结束再运行 |
+
+`SKIPPED` 的步骤对同一交易日不会重抓：补好配置后，从下一个交易日的刷新起生效。
+
+### 可选配置
+
+写在本地 `.env`，不提交到 Git：
+
+| 配置项 | 缺少时 |
+| --- | --- |
+| `QUANT_FRED_API_KEY` | FRED 发布日和观测值两步 `SKIPPED` |
+| `QUANT_ALPHA_VANTAGE_API_KEY` | 财报日历 `SKIPPED` |
+| `QUANT_SEC_USER_AGENT`（应用标识加真实联系邮箱） | SEC 行业数据（资本开支、RPO）`SKIPPED` |
+
+### 财经日历和行业页
+
+`streamlit run apps/decision_dashboard.py` 打开看板：
+
+- 「财经日历」：可选数据日和时间范围（3 个交易日 / 1 周 / 1 个月），显示事件的当地日期时间、
+  东京时间、缺失数据源和最近的联邦公报文件。
+- 「行业」：按需求、供给、数据中心、电力分组显示表格，3 个以上数据点的序列有折线图。
+
+### 行业数据
+
+四个自动源：TWSE（台积电月营收）、美国 Census（数据中心建设支出）、Epoch AI（数据中心用电
+功率和站点数；使用时须按 CC-BY 署名 Epoch AI）、SEC XBRL（微软、谷歌、亚马逊、Meta、甲骨文
+的单季资本开支，以及微软、谷歌、甲骨文的 RPO）。亚马逊的资本开支口径更宽，包含软件及其他
+无形资产。DRAM 现货价和 H100 租金指数只在「行业」页提供外部链接，不录入数值。
+
+其他序列（资本开支指引、GE Vernova、台湾外销订单、韩国前 20 天芯片出口、全球半导体销售额）
+靠代理录入。可在 Claude Code 中运行 `/industry-update`
+（见 `.claude/skills/industry-update/SKILL.md`），或手动执行：
+
+```bash
+uv run quant industry due
+uv run quant data import-industry --file <json文件>
+uv run quant industry board
+```
+
+`due` 列出从未录入或已过期的序列及允许的来源域名。`import-industry` 整份文件一起校验：
+退出码 1（`INVALID`）和 2（`NEEDS_REVIEW`，有 `needs_review` 条目）都不写入任何内容。
+`--confirm <series_id>:<period_end>`（可重复）只能用于用户已逐条明确同意的条目。导入后运行
+`industry board` 重建看板。
 
 ## 每周复盘
 
