@@ -27,7 +27,7 @@ def fred_transport(url, params, timeout):
 
 def write_fred(repo: ParquetRepository, fetched: datetime = WRITTEN) -> None:
     config = load_macro_source_settings(PROJECT_ROOT / "configs" / "sources" / "macro.yaml")
-    release = release_configs(config.series)[0]
+    release = next(r for r in release_configs(config.series) if r.release_id == 10)
     run_id = uuid4()
     adapter = FredAdapter(api_key="k", page_limit=2, transport=fred_transport)
     snapshot = adapter.fetch_release_dates(release, fetched_at_utc=fetched, run_id=run_id)
