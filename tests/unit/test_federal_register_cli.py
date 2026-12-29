@@ -20,7 +20,7 @@ def test_federal_register_cli_writes_each_query_and_resumes(tmp_path, monkeypatc
 
     monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(
-        "quant_system.cli.build_federal_register_adapter",
+        "quant_system.operations.info_sources.build_federal_register_adapter",
         lambda settings, config: real_build(settings, config, transport=transport),
     )
     get_settings.cache_clear()
@@ -58,7 +58,7 @@ def test_federal_register_cli_stops_on_first_failure(tmp_path, monkeypatch) -> N
 
     monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(
-        "quant_system.cli.build_federal_register_adapter",
+        "quant_system.operations.info_sources.build_federal_register_adapter",
         lambda settings, config: real_build(settings, config, transport=failing),
     )
     get_settings.cache_clear()

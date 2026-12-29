@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 from typer.testing import CliRunner
 
-import quant_system.cli as cli_module
+import quant_system.operations.info_sources as info_sources_module
 from quant_system.cli import app
 from quant_system.ingestion.budgets import SQLiteDailyCallBudget
 from quant_system.ingestion.options import (
@@ -405,10 +405,10 @@ runner = CliRunner()
 def test_cli_snapshot_writes_raw_parquet(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path))
     get_settings.cache_clear()
-    monkeypatch.setattr(cli_module, "_options_symbols", lambda settings, as_of: ("NVDA",))
-    original = cli_module.build_options_adapter
+    monkeypatch.setattr(info_sources_module, "_options_symbols", lambda settings, as_of: ("NVDA",))
+    original = info_sources_module.build_options_adapter
     monkeypatch.setattr(
-        cli_module,
+        info_sources_module,
         "build_options_adapter",
         lambda settings, config: original(
             settings, config,

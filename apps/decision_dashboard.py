@@ -23,6 +23,7 @@ if str(SRC_ROOT) not in sys.path:
 
 from quant_system.decision.journal import reconstruct_open_positions  # noqa: E402
 from quant_system.domain.clocks import NyseSessionClock  # noqa: E402
+from quant_system.operations.info_refresh import info_refresh_status  # noqa: E402
 from quant_system.settings import get_settings  # noqa: E402
 from quant_system.storage.duckdb import DuckDBAnalytics  # noqa: E402
 from quant_system.storage.parquet import ParquetRepository  # noqa: E402
@@ -659,6 +660,13 @@ def _render_data_health(
     data_root: Path,
 ) -> None:
     st.header("Data Health")
+    info = info_refresh_status(data_root)
+    if info is not None:
+        st.subheader("info_refresh")
+        st.dataframe(
+            pd.DataFrame([info | {"failed_steps": ", ".join(info["failed_steps"])}]),
+            width="stretch",
+        )
     if premarket is not None:
         st.json(premarket.get("metadata", {}))
     if positions is not None:

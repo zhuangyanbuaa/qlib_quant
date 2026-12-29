@@ -1,0 +1,425 @@
+"""D-I2..D-I9: information refresh window, child processes, step state and retry contract."""
+
+import sys
+import time
+from datetime import UTC, date, datetime, timedelta
+from functools import partial
+from uuid import uuid4
+
+import pytest
+from test_options_adapter import FETCH, SESSION, FakeTicker, make_adapter
+from typer.testing import CliRunner
+
+import quant_system.operations.info_refresh as info_refresh
+import quant_system.operations.info_sources as info_sources
+from quant_system.cli import app
+from quant_system.operations.info_refresh import (
+    STEPS,
+    info_refresh_status,
+    run_info_phase,
+    run_process,
+)
+from quant_system.operations.registry import PipelineRegistry, pipeline_lock
+from quant_system.operations.scheduling import DailySchedule, ScheduleState, load_schedule
+from quant_system.operations.session_jobs import (
+    run_session_job,
+    session_windows,
+    tick_session_jobs,
+)
+from quant_system.settings import PROJECT_ROOT, Settings, get_settings
+from quant_system.storage.parquet import ParquetRepository
+
+SIGNAL = date(2026, 10, 13)  # Tuesday
+NOW = datetime(2026, 10, 13, 21, 30, tzinfo=UTC)
+DEADLINE = datetime(2026, 10, 14, 12, 0, tzinfo=UTC)
+CONFIG = DailySchedule(session_jobs=("info",))
+KEY = f"daily|session|info|{SIGNAL}"
+FETCH_NAMES = [s.name for s in STEPS if s.phase == "fetch"]
+BOARD_NAMES = [s.name for s in STEPS if s.phase == "boards"]
+
+
+def settings(tmp_path, **extra):
+    return Settings(
+        _env_file=None,
+        data_dir=tmp_path,
+        telegram_bot_token="123456:" + ("fixture_token_" * 3),
+        telegram_chat_id="42",
+        fred_api_key=None,
+        alpha_vantage_api_key=None,
+        **extra,
+    )
+
+
+class Notifier:
+    def __init__(self):
+        self.calls = []
+
+    def send(self, chat, text):
+        self.calls.append(text)
+        return len(self.calls)
+
+
+@pytest.fixture
+def sources(monkeypatch):
+    """Replace every source; ``failing`` names the ones that report FAILED."""
+    calls, failing = [], set()
+
+    def fake(name):
+        def run(settings, **kwargs):
+            calls.append(name)
+            return {"status": "FAILED" if name in failing else "SUCCESS", "failed": []}
+
+        return run
+
+    for name in [*FETCH_NAMES, *BOARD_NAMES]:
+        monkeypatch.setattr(info_sources, name, fake(name))
+    return calls, failing
+
+
+class InProcess:
+    """Stands in for the child process; ``kill`` phases time out without doing anything."""
+
+    def __init__(self, settings, now=NOW, kill=()):
+        self.settings, self.now, self.kill, self.calls = settings, now, kill, []
+
+    def __call__(self, argv, timeout):
+        options = dict(zip(argv[5::2], argv[6::2], strict=True))
+        phase = options["--phase"]
+        self.calls.append((phase, timeout))
+        if phase in self.kill:
+            return None
+        run_info_phase(
+            self.settings,
+            session=date.fromisoformat(options["--session"]),
+            phase=phase,
+            deadline=datetime.fromisoformat(options["--deadline"]),
+            clock=lambda: self.now,
+        )
+        return 0
+
+
+def tick(current, spawn, now=NOW, config=CONFIG, client=None, executor=None):
+    return tick_session_jobs(
+        current,
+        config,
+        now_utc=now,
+        executor=executor or partial(run_session_job, spawn=spawn),
+        client=client or Notifier(),
+    )
+
+
+def schedule_rows(current, query):
+    state = ScheduleState(current.resolved_data_dir / "db/operations.sqlite")
+    try:
+        return [tuple(row) for row in state.db.execute(query)]
+    finally:
+        state.close()
+
+
+def job(current):
+    return schedule_rows(current, "SELECT status,attempts FROM scheduled_daily_runs")
+
+
+def steps_of(current, session=SIGNAL):
+    registry = PipelineRegistry(current.resolved_data_dir / "db/operations.sqlite")
+    try:
+        run_id = registry.start(f"info|{session}")["run_id"]
+        return {row["step"]: row["status"] for row in registry.stages(run_id)}
+    finally:
+        registry.close()
+
+
+def test_window_ordering_and_shipped_config():
+    rows = session_windows(DailySchedule(session_jobs=("info", "weekly")), NOW)
+    info = next(w for w in rows if w["kind"] == "info" and w["signal_session"] == SIGNAL)
+    assert info["due"] == datetime(2026, 10, 13, 21, tzinfo=UTC)
+    assert info["deadline"] == DEADLINE
+    friday = [w["kind"] for w in rows if w["signal_session"] == date(2026, 10, 16)]
+    assert friday == ["weekly", "info"]
+    shipped = load_schedule(PROJECT_ROOT / "configs/operations/daily.yaml")
+    assert "info" in shipped.session_jobs
+
+
+def test_child_timeouts_and_argv_carry_no_secrets(tmp_path, sources):
+    current = settings(tmp_path)
+    spawn = InProcess(current)
+    result = tick(current, spawn)
+    assert result["jobs"][0]["result_status"] == "SUCCESS"
+    assert spawn.calls == [("fetch", 3000.0), ("boards", 600.0)]
+    assert job(current) == [("DONE", 1)]
+
+    late = InProcess(settings(tmp_path / "late"), now=DEADLINE - timedelta(minutes=9))
+    tick(late.settings, late, now=DEADLINE - timedelta(minutes=9))
+    assert late.calls == [("boards", 540.0)]
+
+
+def test_child_uses_current_interpreter(tmp_path, sources):
+    seen = []
+    tick(settings(tmp_path), lambda argv, timeout: seen.append(argv))
+    assert seen[0][:5] == [sys.executable, "-m", "quant_system", "automation", "info-refresh"]
+
+
+def test_sleeping_child_is_killed_and_premarket_still_runs(tmp_path):
+    assert run_process([sys.executable, "-c", "pass"], 30) == 0
+    started = time.monotonic()
+
+    def sleeper(argv, timeout):
+        return run_process([sys.executable, "-c", "import time; time.sleep(60)"], 0.2)
+
+    current = settings(tmp_path)
+    config = DailySchedule(session_jobs=("info", "premarket"))
+    first = tick(current, sleeper, config=config)
+    assert time.monotonic() - started < 30
+    assert first["jobs"][0]["status"] == "FAILED"
+    premarket = []
+
+    def executor(current, config, window, **kwargs):
+        premarket.append(window["kind"])
+        return {"status": "SKIPPED"}
+
+    due = datetime(2026, 10, 14, 12, 30, tzinfo=UTC)
+    second = tick(current, sleeper, now=due, config=config, executor=executor)
+    assert second["status"] == "COMPLETED" and premarket == ["premarket"]
+
+
+def test_deadline_marks_remaining_steps_not_started(tmp_path, sources):
+    current = settings(tmp_path)
+    result = run_info_phase(current, session=SIGNAL, deadline=NOW, clock=lambda: NOW)
+    assert result["status"] == "FAILED" and sources[0] == []
+    assert set(steps_of(current).values()) == {"NOT_STARTED"}
+    assert run_info_phase(current, session=SIGNAL)["status"] == "SUCCESS"
+
+
+def test_step_failure_is_isolated_and_only_unfinished_fetches_rerun(tmp_path, sources):
+    calls, failing = sources
+    current = settings(tmp_path)
+    failing.add("federal_register")
+    assert run_info_phase(current, session=SIGNAL)["status"] == "FAILED"
+    assert info_refresh_status(current.resolved_data_dir) == {
+        "session": "2026-10-13",
+        "status": "FAILED",
+        "failed_steps": ["federal_register"],
+    }
+    assert "events_calendar" in calls and "fred_observations" not in calls
+    calls.clear()
+    failing.clear()
+    assert run_info_phase(current, session=SIGNAL)["status"] == "SUCCESS"
+    assert calls == ["federal_register", *BOARD_NAMES]
+
+
+@pytest.mark.parametrize(
+    "session,expected",
+    [(date(2026, 10, 15), False), (date(2026, 10, 16), True), (date(2026, 7, 2), True)],
+)
+def test_fred_observations_only_last_session_of_week(tmp_path, sources, session, expected):
+    current = settings(tmp_path)
+    run_info_phase(current, session=session, phase="fetch")
+    assert ("fred_observations" in sources[0]) is expected
+    assert steps_of(current, session)["fred_observations"] == (
+        "SUCCESS" if expected else "SKIPPED"
+    )
+
+
+def test_missing_api_keys_are_skipped_not_failed(tmp_path):
+    current = settings(tmp_path)
+    for name in ("earnings_calendar", "fred_release_dates", "fred_observations"):
+        result = getattr(info_sources, name)(current)
+        assert result["status"] == "SKIPPED" and result["reason"].endswith("_key_missing")
+    steps = tuple(s for s in STEPS if s.name in {"earnings_calendar", "fred_release_dates"})
+    assert run_info_phase(current, session=SIGNAL, steps=steps)["status"] == "SUCCESS"
+
+
+def test_busy_pipeline_lock_fails_step_and_is_retryable(tmp_path, sources):
+    current = settings(tmp_path)
+    with pipeline_lock(current.resolved_data_dir):
+        assert run_info_phase(current, session=SIGNAL)["status"] == "FAILED"
+    assert sources[0] == []
+    assert run_info_phase(current, session=SIGNAL)["status"] == "SUCCESS"
+
+
+def test_concurrent_phase_leaves_step_state_alone(tmp_path, sources):
+    current = settings(tmp_path)
+    run_info_phase(current, session=SIGNAL)
+    before = steps_of(current)
+    with info_refresh._info_lock(current.resolved_data_dir):
+        assert run_info_phase(current, session=SIGNAL)["status"] == "SKIPPED_BUSY"
+    assert steps_of(current) == before
+
+
+def test_fetch_killed_twice_still_writes_boards(tmp_path):
+    current = settings(tmp_path)
+    for attempt, now in enumerate((NOW, NOW + timedelta(minutes=16)), 1):
+        spawn = InProcess(current, now=now, kill=("fetch",))
+        result = tick(current, spawn, now=now)
+        assert result["jobs"][0]["attempts"] == attempt
+    reports = current.resolved_data_dir / "reports"
+    for path in (
+        reports / "sentiment" / str(SIGNAL) / "board.json",
+        reports / "options" / str(SIGNAL) / "options.json",
+        reports / "events" / str(SIGNAL) / "calendar.json",
+    ):
+        assert (NOW + timedelta(minutes=16)).isoformat() in path.read_text()
+    board = (reports / "sentiment" / str(SIGNAL) / "board.json").read_text()
+    calendar = (reports / "events" / str(SIGNAL) / "calendar.json").read_text()
+    assert '"missing"' in board and '"missing_sources": [\n' in calendar
+    assert result["status"] == "COMPLETED" and job(current) == [("DONE", 2)]
+
+
+def test_board_success_of_earlier_attempt_does_not_hide_a_killed_rebuild(tmp_path, sources):
+    sources[1].add("cftc_cot")
+    current = settings(tmp_path)
+    tick(current, InProcess(current))
+    later = NOW + timedelta(minutes=16)
+    time.sleep(0.01)
+    tick(current, InProcess(current, now=later, kill=("boards",)), now=later)
+    failed = info_refresh_status(current.resolved_data_dir)
+    assert failed["status"] == "DEGRADED"
+    result = schedule_rows(current, "SELECT result_json FROM scheduled_daily_runs")[0][0]
+    assert all(name in result for name in BOARD_NAMES)
+
+
+def test_two_failed_attempts_finish_done_and_never_page(tmp_path, sources):
+    sources[1].add("board_prices")
+    current = settings(tmp_path)
+    notifier = Notifier()
+    first = tick(current, InProcess(current), client=notifier)
+    assert first["status"] == "FAILED" and job(current) == [("FAILED", 1)]
+    later = NOW + timedelta(minutes=16)
+    second = tick(current, InProcess(current, now=later), now=later, client=notifier)
+    assert second["status"] == "COMPLETED" and job(current) == [("DONE", 2)]
+    assert second["jobs"][0]["result_status"] == "DEGRADED"
+    assert tick(current, InProcess(current), now=later, client=notifier)["status"] == "COMPLETED"
+    assert not notifier.calls
+    assert schedule_rows(current, "SELECT * FROM telegram_outbox") == []
+
+
+def test_runner_exception_on_final_attempt_is_degraded(tmp_path):
+    def broken(current, config, window, **kwargs):
+        raise RuntimeError("boom")
+
+    current = settings(tmp_path)
+    tick(current, None, executor=broken)
+    result = tick(current, None, executor=broken, now=NOW + timedelta(minutes=16))
+    assert result["status"] == "COMPLETED"
+    assert result["jobs"][0]["result_status"] == "DEGRADED"
+
+
+@pytest.mark.parametrize("attempts", [1, 2])
+def test_recover_is_silent_and_closes_spent_jobs(tmp_path, attempts):
+    current = settings(tmp_path)
+    state = ScheduleState(current.resolved_data_dir / "db/operations.sqlite")
+    state.job(KEY, str(SIGNAL), NOW)
+    for _ in range(attempts):
+        state.reserve(KEY, NOW)
+    state.close()
+    calls, notifier = [], Notifier()
+
+    def executor(*args, **kwargs):
+        calls.append(args[2]["final_attempt"])
+        return {"status": "SUCCESS"}
+
+    tick(current, None, executor=executor, client=notifier)
+    assert not notifier.calls
+    assert schedule_rows(current, "SELECT * FROM telegram_outbox") == []
+    if attempts == 1:  # attempts left: recovered as FAILED and retried
+        assert calls == [True] and job(current) == [("DONE", 2)]
+    else:
+        assert calls == [] and job(current) == [("DONE", 2)]
+        result = schedule_rows(current, "SELECT result_json FROM scheduled_daily_runs")[0][0]
+        assert '"DEGRADED"' in result and "InterruptedPipeline" in result
+        assert info_refresh_status(current.resolved_data_dir)["status"] == "DEGRADED"
+
+
+# -- options retry (D-I5) -----------------------------------------------------------------
+
+OPTIONS_STEPS = tuple(s for s in STEPS if s.name == "options_snapshot")
+
+
+def options_fixture(monkeypatch, failing):
+    fetched = []
+
+    def build(current, config):
+        def factory(symbol, session):
+            fetched.append(symbol)
+            return FakeTicker(symbol, session, fail="options" if symbol in failing else None)
+
+        return make_adapter(factory)
+
+    monkeypatch.setattr(info_sources, "build_options_adapter", build)
+    monkeypatch.setattr(info_sources, "_options_symbols", lambda current, as_of: ("NVDA", "MU"))
+    return fetched
+
+
+def run_options(current, minutes=0):
+    return run_info_phase(
+        current,
+        session=SESSION,
+        clock=lambda: FETCH + timedelta(minutes=minutes),
+        steps=OPTIONS_STEPS,
+    )
+
+
+def stored_ok(current):
+    from quant_system.storage.duckdb import DuckDBAnalytics
+
+    repo = ParquetRepository(current.resolved_data_dir)
+    path = current.resolved_data_dir / "db" / "test.duckdb"
+    with DuckDBAnalytics(path, repo.daily_prices_root) as db:
+        db.refresh_macro_views()
+        return set(db.query_option_quotes(cutoff_utc=FETCH + timedelta(hours=1))["symbol"])
+
+
+def test_options_retry_fetches_failed_symbols_only(tmp_path, monkeypatch):
+    failing = {"MU"}
+    fetched = options_fixture(monkeypatch, failing)
+    current = settings(tmp_path)
+    assert run_options(current)["status"] == "FAILED"
+    assert fetched == ["NVDA", "MU"]
+    fetched.clear()
+    failing.clear()
+    assert run_options(current, minutes=15)["status"] == "SUCCESS"
+    assert fetched == ["MU"] and stored_ok(current) == {"NVDA", "MU"}
+
+
+def test_options_killed_after_raw_write_does_not_refetch(tmp_path, monkeypatch):
+    fetched = options_fixture(monkeypatch, set())
+    current = settings(tmp_path)
+    info_sources.options_snapshot(current, now_utc=FETCH, symbols=("NVDA",))
+    registry = PipelineRegistry(current.resolved_data_dir / "db/operations.sqlite")
+    registry.begin_step(registry.start(f"info|{SESSION}")["run_id"], "options_snapshot")
+    registry.close()
+    fetched.clear()
+    assert run_options(current, minutes=15)["status"] == "SUCCESS"
+    assert fetched == ["MU"]
+
+
+def test_options_budget_skips_do_not_fail_the_step(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        info_sources,
+        "options_snapshot",
+        lambda current, **kwargs: {"status": "SUCCESS", "failed": [], "not_attempted": ["MU"]},
+    )
+    assert run_options(settings(tmp_path))["status"] == "SUCCESS"
+
+
+# -- manual command (D-I9) ----------------------------------------------------------------
+
+
+def test_cli_accepts_only_latest_completed_session(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / str(uuid4())))
+    monkeypatch.setattr(
+        "quant_system.cli.run_info_phase",
+        lambda current, **kwargs: seen.append(kwargs) or {"status": "SUCCESS"},
+    )
+    latest = info_refresh.latest_session(datetime.now(UTC))
+    get_settings.cache_clear()
+    try:
+        runner = CliRunner()
+        old = runner.invoke(app, ["automation", "info-refresh", "--session", "2026-01-05"])
+        assert old.exit_code != 0 and "latest completed session" in old.output and not seen
+        good = runner.invoke(app, ["automation", "info-refresh", "--session", str(latest)])
+        assert good.exit_code == 0, good.output
+        assert seen[0]["session"] == latest and seen[0]["phase"] is None
+    finally:
+        get_settings.cache_clear()
