@@ -371,18 +371,23 @@ def board_price_symbols() -> tuple[str, ...]:
     )
 
 
-def board_prices(settings, *, now_utc: datetime | None = None) -> dict[str, Any]:
+def board_prices(
+    settings, *, now_utc: datetime | None = None, symbols: tuple[str, ...] | None = None
+) -> dict[str, Any]:
     """Update board symbols in the canonical daily-price layer (no core symbols)."""
     config = load_price_source_settings(PRICES_CONFIG_PATH).model_copy(
         update={"core_symbols": ()}
     )
     service = build_price_service(settings, config, ParquetRepository(settings.resolved_data_dir))
     report, path = service.run(
-        board_price_symbols(), now_utc=now_utc or datetime.now(UTC), run_id=uuid4()
+        symbols or board_price_symbols(), now_utc=now_utc or datetime.now(UTC), run_id=uuid4()
     )
-    report_status = report.to_dict().get("status")
+    payload = report.to_dict()
+    report_status = payload.get("status")
+    failed = sorted(payload.get("failed_symbols") or ())
     return {
-        "status": "FAILED" if report_status in {"BLOCKED", "FAILED"} else "SUCCESS",
+        "status": "FAILED" if failed or report_status in {"BLOCKED", "FAILED"} else "SUCCESS",
+        "failed": failed,
         "report_status": report_status,
         "report_path": str(path),
     }

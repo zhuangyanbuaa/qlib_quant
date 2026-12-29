@@ -110,6 +110,7 @@ from quant_system.operations.info_refresh import (
     info_refresh_status,
     latest_session,
     run_info_phase,
+    start_watchdog,
 )
 from quant_system.operations.info_sources import (
     CFTC_COT_CONFIG_PATH,
@@ -298,8 +299,11 @@ def automation_info_refresh(
         str | None, typer.Option("--phase", help="fetch or boards; default both.")
     ] = None,
     deadline: Annotated[str | None, typer.Option("--deadline", hidden=True)] = None,
+    parent_pid: Annotated[int | None, typer.Option("--parent-pid", hidden=True)] = None,
+    max_seconds: Annotated[float | None, typer.Option("--max-seconds", hidden=True)] = None,
 ):
     """Refresh macro, calendar, sentiment and option data and rebuild the boards."""
+    start_watchdog(parent_pid, max_seconds)
     latest = latest_session(datetime.now(UTC))
     if session is not None:
         try:
