@@ -43,6 +43,8 @@ class DuckDBAnalytics:
         self.earnings_calendar_upcoming_root = raw_root / "earnings_calendar_upcoming"
         self.option_quotes_root = raw_root / "option_quotes"
         self.option_fetch_runs_root = raw_root / "option_fetch_runs"
+        self.industry_observations_root = raw_root / "industry_observations"
+        self.industry_fetch_runs_root = raw_root / "industry_fetch_runs"
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = duckdb.connect(str(self.database_path))
 
@@ -170,6 +172,67 @@ class DuckDBAnalytics:
             self.connection.execute(
                 f"CREATE OR REPLACE VIEW {view} AS SELECT * EXCLUDE (filename) FROM raw_{view}"
             )
+
+    def refresh_industry_views(self) -> None:
+        """Register industry views on their own; display only, no other view depends on them."""
+        sources = (
+            ("raw_industry_observations", self.industry_observations_root,
+             "CAST(NULL AS VARCHAR) AS series_id, CAST(NULL AS DATE) AS period_start, "
+             "CAST(NULL AS DATE) AS period_end, CAST(NULL AS VARCHAR) AS period_type, "
+             "CAST(NULL AS DOUBLE) AS value, CAST(NULL AS VARCHAR) AS units, "
+             "CAST(NULL AS VARCHAR) AS entry_method, CAST(NULL AS VARCHAR) AS source_url, "
+             "CAST(NULL AS VARCHAR) AS source_locator, CAST(NULL AS DATE) AS published_date,"),
+            ("raw_industry_fetch_runs", self.industry_fetch_runs_root,
+             "CAST(NULL AS VARCHAR) AS status, CAST(NULL AS BIGINT) AS rows_seen, "
+             "CAST(NULL AS BIGINT) AS rows_written,"),
+        )  # fmt: skip
+        for view, root, columns in sources:
+            if list(root.rglob("*.parquet")):
+                self._create_raw_view_from_parquet(view, root)
+            else:
+                self.connection.execute(
+                    f"CREATE OR REPLACE VIEW {view} AS SELECT {columns} "
+                    "CAST(NULL AS VARCHAR) AS source, CAST(NULL AS VARCHAR) AS source_version, "
+                    "CAST(NULL AS TIMESTAMPTZ) AS fetched_at_utc, "
+                    "CAST(NULL AS TIMESTAMPTZ) AS available_at_utc, "
+                    "CAST(NULL AS VARCHAR) AS ingestion_run_id, CAST(NULL AS BOOLEAN) AS is_stale, "
+                    "CAST([] AS VARCHAR[]) AS quality_flags, CAST(NULL AS VARCHAR) AS filename "
+                    "WHERE false"
+                )
+        for view in ("industry_observations", "industry_fetch_runs"):
+            self.connection.execute(
+                f"CREATE OR REPLACE VIEW {view} AS SELECT * EXCLUDE (filename) FROM raw_{view}"
+            )
+
+    def query_industry_observations(
+        self, *, cutoff_utc: datetime, series_ids: tuple[str, ...] | None = None
+    ) -> pd.DataFrame:
+        """Per (series_id, period_end), the latest fetched row of a successful run (D-I13).
+
+        Rows whose run has no success marker at the cutoff are invisible.
+        Requires ``refresh_industry_views()``.
+        """
+        cutoff = self._utc_cutoff(cutoff_utc)
+        parameters: list[object] = [cutoff] * 4
+        series_filter = ""
+        if series_ids is not None:
+            series_filter = "AND series_id IN (SELECT unnest(?::VARCHAR[]))"
+            parameters.append(list(series_ids))
+        return self.connection.execute(
+            f"""
+            SELECT * EXCLUDE (_row_number, filename) FROM (
+                SELECT *, row_number() OVER (
+                    PARTITION BY series_id, period_end
+                    ORDER BY fetched_at_utc DESC, filename DESC
+                ) AS _row_number FROM raw_industry_observations
+                WHERE ingestion_run_id IN (
+                    SELECT ingestion_run_id FROM raw_industry_fetch_runs
+                    WHERE status = 'success' AND fetched_at_utc <= ? AND available_at_utc <= ?
+                ) AND fetched_at_utc <= ? AND available_at_utc <= ? {series_filter}
+            ) WHERE _row_number = 1 ORDER BY series_id, period_end
+            """,
+            parameters,
+        ).fetchdf()
 
     def query_federal_register_documents(
         self, *, cutoff_utc: datetime, published_since: date | None = None

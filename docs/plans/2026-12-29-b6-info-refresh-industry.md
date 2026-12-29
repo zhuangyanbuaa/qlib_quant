@@ -155,6 +155,23 @@ Display and forward log only: no rule, gate, backtest or Track A module reads an
 - D-I19 Isolation: `MACRO_NAMES` in `tests/unit/test_layer_boundaries.py` gains the new tables, readers,
   writers, adapters, `board.industry` and `info_sources`.
 
+## Amendments before step 3 (2026-12-29)
+
+These override D-I15 and D-I16 where they differ.
+
+- WSTS: no adapter. The site forbids reproduction without written permission and grants no exception
+  for personal use. Instead one agent series, `semi_sales_3mma` (worldwide monthly sales, 3-month
+  moving average), is entered from the public SIA press release (`www.semiconductors.org`).
+- `sec_xbrl` tags, confirmed through the companyconcept API: capex is
+  `PaymentsToAcquirePropertyPlantAndEquipment` for MSFT, GOOGL, META, ORCL and
+  `PaymentsToAcquireProductiveAssets` for AMZN (broader: includes software and other intangibles; the
+  registry says so). RPO is `RevenueRemainingPerformanceObligation` for MSFT, GOOGL, ORCL only: AMZN
+  facts under it stop in 2020 and META has none, so neither has an RPO series.
+- SEC allows at most 10 requests per second; the adapter stays at or below 2.
+- No stored series for the H100 rental index or the DRAM spot quote: Silicon Data's terms forbid keeping
+  site contents in a database, and TrendForce's forbid reproduction, without written consent. The
+  Industry tab links to both pages instead.
+
 ## Review log
 
 Round 1 (gpt-6.1-sol, 5 findings, 4 accepted): child process with hard timeout (D-I2); interrupted final
