@@ -136,6 +136,9 @@ def test_loader_requires_release_name_and_real_names(tmp_path: Path) -> None:
         54: "Personal Income and Outlays",
         50: "Employment Situation",
         18: "H.15 Selected Interest Rates",
+        46: "Producer Price Index",
+        9: "Advance Monthly Sales for Retail and Food Services",
+        229: "Construction Spending",
     }
     text = Path("configs/sources/macro.yaml").read_text(encoding="utf-8")
     broken = tmp_path / "macro.yaml"

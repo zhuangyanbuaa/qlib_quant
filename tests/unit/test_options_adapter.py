@@ -9,7 +9,7 @@ import pytest
 from price_universe_helpers import fetched_symbols
 from typer.testing import CliRunner
 
-import quant_system.cli as cli_module
+import quant_system.operations.info_sources as info_sources_module
 from quant_system.cli import app
 from quant_system.ingestion.budgets import SQLiteDailyCallBudget
 from quant_system.ingestion.options import (
@@ -406,10 +406,10 @@ runner = CliRunner()
 def test_cli_snapshot_writes_raw_parquet(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path))
     get_settings.cache_clear()
-    monkeypatch.setattr(cli_module, "_options_symbols", lambda settings: ("NVDA",))
-    original = cli_module.build_options_adapter
+    monkeypatch.setattr(info_sources_module, "_options_symbols", lambda settings: ("NVDA",))
+    original = info_sources_module.build_options_adapter
     monkeypatch.setattr(
-        cli_module,
+        info_sources_module,
         "build_options_adapter",
         lambda settings, config: original(
             settings, config,
@@ -430,20 +430,20 @@ def test_cli_snapshot_writes_raw_parquet(tmp_path, monkeypatch) -> None:
     assert repo.read_option_fetch_runs().num_rows == 1
 
 
-def test_cli_snapshot_symbols_keep_holdings_when_leaders_fail(tmp_path, monkeypatch) -> None:
+def test_snapshot_symbols_keep_holdings_when_leaders_fail(tmp_path, monkeypatch) -> None:
     settings = type("S", (), {"resolved_data_dir": tmp_path})()
     with OperationsRegistry(tmp_path / "db" / "operations.sqlite") as store:
         store.record_manual_fill(
             symbol="ZZZ", side="BUY", quantity=1, price=10.0, fill_time_utc=FETCH
         )
-    symbols = cli_module._options_symbols(settings)
+    symbols = info_sources_module._options_symbols(settings)
     assert symbols[:2] == ("ZZZ", "NVDA") and len(symbols) == 9  # holding first, then 8 semis
 
     def broken():
         raise ValueError("bad leaders file")
 
-    monkeypatch.setattr(cli_module, "load_rotation_leaders_config", broken)
-    assert cli_module._options_symbols(settings) == ("ZZZ",)
+    monkeypatch.setattr(info_sources_module, "load_rotation_leaders_config", broken)
+    assert info_sources_module._options_symbols(settings) == ("ZZZ",)
 
 
 def test_models_reject_unavailable_mismatch() -> None:

@@ -16,6 +16,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
@@ -46,6 +47,7 @@ from quant_system.decision.labels import (  # noqa: E402
 )
 from quant_system.decision.tier_forward import tier_forward_summary  # noqa: E402
 from quant_system.domain.clocks import NyseSessionClock  # noqa: E402
+from quant_system.operations.info_refresh import info_refresh_status  # noqa: E402
 from quant_system.settings import get_settings  # noqa: E402
 from quant_system.storage.duckdb import DuckDBAnalytics  # noqa: E402
 from quant_system.storage.parquet import ParquetRepository  # noqa: E402
@@ -94,6 +96,17 @@ def _count_chart(values: pd.Series, x_label: str) -> None:
     counts = values.value_counts().rename(index=lambda code: TEXT.get(code, code))
     st.bar_chart(counts, x_label=x_label, y_label="数量")
 
+CALENDAR_WINDOWS = {"3 个交易日": "next_3_sessions", "1 周": "1_week", "1 个月": "1_month"}
+CALENDAR_KINDS = {
+    "macro_release": "宏观数据", "fomc": "FOMC", "manual": "手动事件", "earnings": "财报",
+    "federal_register": "联邦公报", "option_expiration": "期权到期",
+}  # fmt: skip
+CALENDAR_COLUMNS = {
+    "local_date": "当地日期", "local_time": "当地时间", "timezone": "时区",
+    "tokyo_time": "东京时间", "kind": "类别", "title": "标题", "implied_move": "隐含波动幅度",
+    "stale": "状态",
+}
+
 
 def main() -> None:
     st.set_page_config(page_title="美股每日看板", layout="wide")
@@ -108,8 +121,12 @@ def main() -> None:
     if not dates:
         st.info("还没有日报。请先运行 `quant decision premarket`。")
         _render_live_journal(data_root)
-        renderers = {"sentiment": _render_sentiment, "options": _render_options}
-        titles = {"sentiment": "市场情绪", "options": "期权"}
+        renderers = {
+            "sentiment": _render_sentiment,
+            "options": _render_options,
+            "calendar": _render_calendar,
+        }
+        titles = {"sentiment": "市场情绪", "options": "期权", "calendar": "财经日历"}
         names = [n for n in renderers if views[n]]
         if names:
             for name, tab in zip(names, st.tabs([titles[n] for n in names]), strict=True):
@@ -138,6 +155,7 @@ def main() -> None:
         tab_data,
         tab_sentiment,
         tab_options,
+        tab_calendar,
         tab_watchlist,
     ) = st.tabs(
         [
@@ -152,6 +170,7 @@ def main() -> None:
             "数据检查",
             "市场情绪",
             "期权",
+            "财经日历",
             "自选",
         ]
     )
@@ -190,6 +209,8 @@ def main() -> None:
         _render_options(data_root)
     with tab_watchlist:
         _render_watchlist(watchlist, index_report)
+    with tab_calendar:
+        _render_calendar(data_root)
 
 
 def _options_sessions(data_root: Path) -> list[str]:
@@ -212,11 +233,22 @@ def _sentiment_sessions(data_root: Path) -> list[str]:
     )
 
 
+def _calendar_sessions(data_root: Path) -> list[str]:
+    root = data_root / "reports" / "events"
+    if not root.exists():
+        return []
+    return sorted(
+        (path.name for path in root.iterdir() if (path / "calendar.json").is_file()),
+        reverse=True,
+    )
+
+
 def available_views(data_root: Path) -> dict[str, Any]:
     """Which views have files: daily and sentiment are gated independently (D-S7)."""
     daily = _available_report_dates(data_root / "reports" / "daily")
     sentiment = _sentiment_sessions(data_root)
     options = _options_sessions(data_root)
+    calendar = _calendar_sessions(data_root)
     return {
         "daily": bool(daily),
         "sentiment": bool(sentiment),
@@ -224,6 +256,8 @@ def available_views(data_root: Path) -> dict[str, Any]:
         "sentiment_sessions": sentiment,
         "options": bool(options),
         "options_sessions": options,
+        "calendar": bool(calendar),
+        "calendar_sessions": calendar,
     }
 
 
@@ -291,6 +325,76 @@ def options_to_rows(report: dict[str, Any]) -> list[dict[str, Any]]:
         }
         for item in report.get("rows", [])
     ]
+
+
+def calendar_to_rows(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Format calendar.json event rows for display; pure, reads nothing."""
+    rows: list[dict[str, Any]] = []
+    for item in events:
+        start = item.get("start_utc")
+        tokyo = datetime.fromisoformat(start).astimezone(ZoneInfo("Asia/Tokyo")) if start else None
+        move = item.get("implied_move_pct")  # a fraction: straddle mid / underlying
+        rows.append(
+            {
+                "local_date": item.get("local_date"),
+                "local_time": item.get("local_time") or "",
+                "timezone": item.get("timezone"),
+                "tokyo_time": tokyo.strftime("%Y-%m-%d %H:%M") if tokyo else "",
+                "kind": CALENDAR_KINDS.get(item.get("kind"), item.get("kind")),
+                "title": item.get("title"),
+                "implied_move": "" if move is None else f"{move:.1%}",
+                "stale": "过期" if item.get("stale") else "",
+                "link": item.get("url"),
+            }
+        )
+    return rows
+
+
+def _calendar_table(rows: list[dict[str, Any]], empty_message: str) -> None:
+    if not rows:
+        st.info(empty_message)
+        return
+    st.dataframe(
+        pd.DataFrame(rows),
+        width="stretch",
+        hide_index=True,
+        column_config=CALENDAR_COLUMNS | {"link": st.column_config.LinkColumn("链接")},
+    )
+
+
+def _render_calendar(data_root: Path) -> None:
+    st.header("财经日历")
+    sessions = _calendar_sessions(data_root)
+    if not sessions:
+        st.info("还没有财经日历。请先运行 `quant events calendar`。")
+        return
+    selected = st.selectbox("日历数据日", sessions, index=0, key="calendar_session")
+    chosen = st.radio("时间范围", list(CALENDAR_WINDOWS), horizontal=True, key="calendar_window")
+    path = data_root / "reports" / "events" / selected / "calendar.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        cutoff = payload["cutoff_utc"]
+        window = payload["windows"][CALENDAR_WINDOWS[chosen]]
+        events = calendar_to_rows(window["rows"])
+        documents = calendar_to_rows(payload["recent_federal_register"]["rows"])
+        missing = [str(item) for item in payload["missing_sources"]]
+        warnings = [str(item) for item in payload["warnings"]]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        st.error(f"无法读取 {path}：{type(error).__name__}: {error}")
+        return
+    st.caption(f"数据截止 {cutoff}；仅供显示，没有策略或规则读取它。")
+    if missing:
+        st.warning(f"缺失的数据源：{'、'.join(missing)}")
+    for warning in warnings:
+        st.warning(warning)
+    st.subheader(f"事件（{window.get('start')} 至 {window.get('end')}）")
+    _calendar_table(events, "这个时间范围内没有事件。")
+    st.subheader("最近的联邦公报文件")
+    columns = ("local_date", "title", "stale", "link")
+    _calendar_table(
+        [{key: row[key] for key in columns} for row in documents],
+        "最近没有联邦公报文件。",
+    )
 
 
 def _render_options(data_root: Path) -> None:
@@ -953,9 +1057,7 @@ def _render_news(
             placeholder="请选择",
         )
         if selected_severities:
-            article_frame = article_frame.loc[
-                article_frame["severity"].isin(selected_severities)
-            ]
+            article_frame = article_frame.loc[article_frame["severity"].isin(selected_severities)]
         display_columns = [
             column
             for column in (
@@ -1051,6 +1153,16 @@ def _render_data_health(
     data_root: Path,
 ) -> None:
     st.header("数据检查")
+    info = info_refresh_status(data_root)
+    if info is not None:
+        st.subheader("信息刷新")
+        _table(
+            [info | {
+                "status": label(info["status"]),
+                "failed_steps": "、".join(info["failed_steps"]),
+            }],
+            hide_index=True,
+        )
     if premarket is not None:
         _render_metadata("盘前报告信息", premarket.get("metadata", {}))
     if positions is not None:
@@ -1240,8 +1352,7 @@ def _symbols_for_news(
     if premarket is not None:
         symbols.extend(row.get("symbol", "") for row in premarket.get("candidates", []))
         symbols.extend(
-            row.get("symbol", "")
-            for row in premarket.get("calibration_candidate_tiers", [])[:20]
+            row.get("symbol", "") for row in premarket.get("calibration_candidate_tiers", [])[:20]
         )
     if leverage is not None:
         symbols.extend(
@@ -1254,8 +1365,7 @@ def _symbols_for_news(
     if index_report is not None:
         symbols.extend(row.get("symbol", "") for row in index_report.get("top_research", []))
         symbols.extend(
-            row.get("underlying_symbol", "")
-            for row in index_report.get("leverage_attention", [])
+            row.get("underlying_symbol", "") for row in index_report.get("leverage_attention", [])
         )
         symbols.extend(row.get("symbol", "") for row in index_report.get("position_actions", []))
     normalized = [

@@ -6,7 +6,7 @@ timeout_seconds: 30
 page_limit: 100000
 retry:
   attempts: 2
-verified_at: 2026-12-20
+verified_at: 2026-12-29
 source_urls:
   - https://fred.stlouisfed.org/docs/api/fred/series_observations.html
   - https://fred.stlouisfed.org/docs/api/fred/realtime_period.html
@@ -14,6 +14,12 @@ source_urls:
   - https://www.bls.gov/schedule/news_release/
   - https://www.bea.gov/news/schedule
   - https://www.federalreserve.gov/releases/h15/
+  - https://fred.stlouisfed.org/series/PPIFIS
+  - https://fred.stlouisfed.org/series/RSAFS
+  - https://fred.stlouisfed.org/series/TTLCONS
+  - https://www.bls.gov/schedule/news_release/ppi.htm
+  - https://www.census.gov/retail/release_schedule.html
+  - https://www.census.gov/construction/c30/release.html
 # release_id verified on fred.stlouisfed.org/series/<series_id>. Historical PCE release
 # time varied; 08:30 is used and every row is flagged `inferred` anyway.
 series:
@@ -23,3 +29,8 @@ series:
   - {series_id: PAYEMS, release_id: 50, release_name: "Employment Situation", local_time: "08:30", timezone: America/New_York, units: "Thousands of Persons", stale_after_days: 45}
   - {series_id: UNRATE, release_id: 50, release_name: "Employment Situation", local_time: "08:30", timezone: America/New_York, units: "Percent", stale_after_days: 45}
   - {series_id: DFII10, release_id: 18, release_name: "H.15 Selected Interest Rates", local_time: "16:15", timezone: America/New_York, units: "Percent", stale_after_days: 7}
+  - {series_id: PPIFIS, release_id: 46, release_name: "Producer Price Index", local_time: "08:30", timezone: America/New_York, units: "Index Nov 2009=100", stale_after_days: 45}
+  - {series_id: RSAFS, release_id: 9, release_name: "Advance Monthly Sales for Retail and Food Services", local_time: "08:30", timezone: America/New_York, units: "Millions of Dollars", stale_after_days: 45}
+  # stale_after_days counts from the latest release, not the reference month, so the longer
+  # publication lag of construction spending does not change it.
+  - {series_id: TTLCONS, release_id: 229, release_name: "Construction Spending", local_time: "10:00", timezone: America/New_York, units: "Millions of Dollars", stale_after_days: 45}

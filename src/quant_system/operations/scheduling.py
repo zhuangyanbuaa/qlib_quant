@@ -36,7 +36,9 @@ class DailySchedule(BaseModel):
     log_max_bytes: int = Field(default=5_000_000, ge=1000)
     log_backups: int = Field(default=3, ge=1, le=10)
     ranking: DailyRankingPolicy = DailyRankingPolicy()
-    session_jobs: tuple[Literal["premarket", "preopen", "open30", "open60", "weekly"], ...] = ()
+    session_jobs: tuple[
+        Literal["premarket", "preopen", "open30", "open60", "weekly", "info"], ...
+    ] = ()
     intraday_config_path: Path = PROJECT_ROOT / "configs/sources/intraday.yaml"
     digest_config_path: Path = PROJECT_ROOT / "configs/reports/daily_digest.yaml"
     market_context_config_path: Path = PROJECT_ROOT / "configs/sources/market_context.yaml"

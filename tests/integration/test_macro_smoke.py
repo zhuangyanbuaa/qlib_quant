@@ -60,7 +60,7 @@ def test_macro_smoke_end_to_end(tmp_path, monkeypatch) -> None:
 
 def test_release_dates_and_manual_events_smoke(tmp_path, monkeypatch) -> None:
     config = load_macro_source_settings(PROJECT_ROOT / "configs" / "sources" / "macro.yaml")
-    release = release_configs(config.series)[0]
+    release = next(r for r in release_configs(config.series) if r.release_id == 10)
 
     def transport(url, params, timeout):
         assert url.endswith("/fred/release/dates")
