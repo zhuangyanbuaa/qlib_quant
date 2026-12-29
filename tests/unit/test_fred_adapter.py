@@ -92,7 +92,7 @@ def test_source_metadata() -> None:
 def test_macro_yaml_records_verified_values() -> None:
     config = load_macro_source_settings(PROJECT_ROOT / "configs" / "sources" / "macro.yaml")
     assert (config.calls_per_minute, config.daily_call_budget) == (60, 200)
-    assert config.verified_at == date(2026, 12, 20) and config.source_urls
+    assert config.verified_at == date(2026, 12, 29) and config.source_urls
     releases = {s.series_id: (s.release_id, s.local_time) for s in config.series}
     assert releases == {
         "GDP": (53, time(8, 30)),
@@ -101,6 +101,9 @@ def test_macro_yaml_records_verified_values() -> None:
         "PAYEMS": (50, time(8, 30)),
         "UNRATE": (50, time(8, 30)),
         "DFII10": (18, time(16, 15)),
+        "PPIFIS": (46, time(8, 30)),
+        "RSAFS": (9, time(8, 30)),
+        "TTLCONS": (229, time(10, 0)),
     }
     assert {s.timezone for s in config.series} == {"America/New_York"}
 

@@ -12,6 +12,7 @@ import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
@@ -29,6 +30,8 @@ from quant_system.storage.duckdb import DuckDBAnalytics  # noqa: E402
 from quant_system.storage.parquet import ParquetRepository  # noqa: E402
 from quant_system.storage.sqlite import OperationsRegistry  # noqa: E402
 
+CALENDAR_WINDOWS = {"3 sessions": "next_3_sessions", "1 week": "1_week", "1 month": "1_month"}
+
 
 def main() -> None:
     st.set_page_config(page_title="Qlib Quant Daily Workbench", layout="wide")
@@ -43,7 +46,11 @@ def main() -> None:
     if not dates:
         st.info("No daily reports found yet. Run `quant decision premarket` first.")
         _render_live_journal(data_root)
-        renderers = {"Sentiment": _render_sentiment, "Options": _render_options}
+        renderers = {
+            "Sentiment": _render_sentiment,
+            "Options": _render_options,
+            "Calendar": _render_calendar,
+        }
         names = [n for n in renderers if views[n.lower()]]
         if names:
             for name, tab in zip(names, st.tabs(names), strict=True):
@@ -70,6 +77,7 @@ def main() -> None:
         tab_data,
         tab_sentiment,
         tab_options,
+        tab_calendar,
     ) = st.tabs(
         [
             "Today",
@@ -82,6 +90,7 @@ def main() -> None:
             "Data Health",
             "Sentiment",
             "Options",
+            "Calendar",
         ]
     )
     with tab_today:
@@ -112,6 +121,8 @@ def main() -> None:
         _render_sentiment(data_root)
     with tab_options:
         _render_options(data_root)
+    with tab_calendar:
+        _render_calendar(data_root)
 
 
 def _options_sessions(data_root: Path) -> list[str]:
@@ -134,11 +145,22 @@ def _sentiment_sessions(data_root: Path) -> list[str]:
     )
 
 
+def _calendar_sessions(data_root: Path) -> list[str]:
+    root = data_root / "reports" / "events"
+    if not root.exists():
+        return []
+    return sorted(
+        (path.name for path in root.iterdir() if (path / "calendar.json").is_file()),
+        reverse=True,
+    )
+
+
 def available_views(data_root: Path) -> dict[str, Any]:
     """Which views have files: daily and sentiment are gated independently (D-S7)."""
     daily = _available_report_dates(data_root / "reports" / "daily")
     sentiment = _sentiment_sessions(data_root)
     options = _options_sessions(data_root)
+    calendar = _calendar_sessions(data_root)
     return {
         "daily": bool(daily),
         "sentiment": bool(sentiment),
@@ -146,6 +168,8 @@ def available_views(data_root: Path) -> dict[str, Any]:
         "sentiment_sessions": sentiment,
         "options": bool(options),
         "options_sessions": options,
+        "calendar": bool(calendar),
+        "calendar_sessions": calendar,
     }
 
 
@@ -213,6 +237,76 @@ def options_to_rows(report: dict[str, Any]) -> list[dict[str, Any]]:
         }
         for item in report.get("rows", [])
     ]
+
+
+def calendar_to_rows(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Format calendar.json event rows for display; pure, reads nothing."""
+    rows: list[dict[str, Any]] = []
+    for item in events:
+        start = item.get("start_utc")
+        tokyo = datetime.fromisoformat(start).astimezone(ZoneInfo("Asia/Tokyo")) if start else None
+        move = item.get("implied_move_pct")  # a fraction: straddle mid / underlying
+        rows.append(
+            {
+                "local_date": item.get("local_date"),
+                "local_time": item.get("local_time") or "",
+                "timezone": item.get("timezone"),
+                "tokyo_time": tokyo.strftime("%Y-%m-%d %H:%M") if tokyo else "",
+                "kind": item.get("kind"),
+                "title": item.get("title"),
+                "implied_move": "" if move is None else f"{move:.1%}",
+                "stale": "STALE" if item.get("stale") else "",
+                "link": item.get("url"),
+            }
+        )
+    return rows
+
+
+def _calendar_table(rows: list[dict[str, Any]], empty_message: str) -> None:
+    if not rows:
+        st.info(empty_message)
+        return
+    st.dataframe(
+        pd.DataFrame(rows),
+        width="stretch",
+        hide_index=True,
+        column_config={"link": st.column_config.LinkColumn("link")},
+    )
+
+
+def _render_calendar(data_root: Path) -> None:
+    st.header("Calendar")
+    sessions = _calendar_sessions(data_root)
+    if not sessions:
+        st.info("No calendar yet. Run `quant events calendar` first.")
+        return
+    selected = st.selectbox("Calendar session", sessions, index=0, key="calendar_session")
+    label = st.radio("Window", list(CALENDAR_WINDOWS), horizontal=True, key="calendar_window")
+    path = data_root / "reports" / "events" / selected / "calendar.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        cutoff = payload["cutoff_utc"]
+        window = payload["windows"][CALENDAR_WINDOWS[label]]
+        events = calendar_to_rows(window["rows"])
+        documents = calendar_to_rows(payload["recent_federal_register"]["rows"])
+        missing = [str(item) for item in payload["missing_sources"]]
+        warnings = [str(item) for item in payload["warnings"]]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        st.error(f"Cannot read {path}: {type(error).__name__}: {error}")
+        return
+    st.caption(f"Cutoff {cutoff}; display only, not used by any strategy or rule.")
+    if missing:
+        st.warning(f"Missing sources: {', '.join(missing)}")
+    for warning in warnings:
+        st.warning(warning)
+    st.subheader(f"Events {window.get('start')} to {window.get('end')}")
+    _calendar_table(events, "No events in this window.")
+    st.subheader("Recent Federal Register documents")
+    columns = ("local_date", "title", "stale", "link")
+    _calendar_table(
+        [{key: row[key] for key in columns} for row in documents],
+        "No recent Federal Register documents.",
+    )
 
 
 def _render_options(data_root: Path) -> None:
@@ -563,9 +657,7 @@ def _render_news(
             default=severities,
         )
         if selected_severities:
-            article_frame = article_frame.loc[
-                article_frame["severity"].isin(selected_severities)
-            ]
+            article_frame = article_frame.loc[article_frame["severity"].isin(selected_severities)]
         display_columns = [
             column
             for column in (
@@ -705,8 +797,7 @@ def _symbols_for_news(
     if premarket is not None:
         symbols.extend(row.get("symbol", "") for row in premarket.get("candidates", []))
         symbols.extend(
-            row.get("symbol", "")
-            for row in premarket.get("calibration_candidate_tiers", [])[:20]
+            row.get("symbol", "") for row in premarket.get("calibration_candidate_tiers", [])[:20]
         )
     if leverage is not None:
         symbols.extend(
@@ -719,8 +810,7 @@ def _symbols_for_news(
     if index_report is not None:
         symbols.extend(row.get("symbol", "") for row in index_report.get("top_research", []))
         symbols.extend(
-            row.get("underlying_symbol", "")
-            for row in index_report.get("leverage_attention", [])
+            row.get("underlying_symbol", "") for row in index_report.get("leverage_attention", [])
         )
         symbols.extend(row.get("symbol", "") for row in index_report.get("position_actions", []))
     normalized = [
