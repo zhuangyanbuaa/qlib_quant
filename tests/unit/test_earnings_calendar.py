@@ -222,7 +222,7 @@ def test_earnings_calendar_cli_writes_snapshot_and_second_call_is_refused(
     monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("QUANT_ALPHA_VANTAGE_API_KEY", "test-key")
     monkeypatch.setattr(
-        "quant_system.cli.build_earnings_calendar_adapter",
+        "quant_system.operations.info_sources.build_earnings_calendar_adapter",
         lambda settings, config: build_earnings_calendar_adapter(
             settings, config, transport=transport
         ),
@@ -249,7 +249,8 @@ def test_earnings_calendar_cli_without_key_makes_no_call(tmp_path, monkeypatch) 
     monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("QUANT_ALPHA_VANTAGE_API_KEY", "demo")
     monkeypatch.setattr(
-        "quant_system.cli.build_earnings_calendar_adapter", lambda *a, **k: calls.append(1)
+        "quant_system.operations.info_sources.build_earnings_calendar_adapter",
+        lambda *a, **k: calls.append(1),
     )
     get_settings.cache_clear()
     try:

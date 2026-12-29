@@ -16,7 +16,7 @@ def test_fred_backfill_without_key_fails_clearly_without_calls(tmp_path, monkeyp
     get_settings.cache_clear()
     calls = []
     monkeypatch.setattr(
-        "quant_system.cli.build_fred_adapter", lambda *a, **k: calls.append(1)
+        "quant_system.operations.info_sources.build_fred_adapter", lambda *a, **k: calls.append(1)
     )
     monkeypatch.setattr(get_settings(), "fred_api_key", None)
     try:
@@ -37,7 +37,7 @@ def test_fred_backfill_writes_vintages_and_macro_latest_reads_them(tmp_path, mon
     monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("QUANT_FRED_API_KEY", "test-key")
     monkeypatch.setattr(
-        "quant_system.cli.build_fred_adapter",
+        "quant_system.operations.info_sources.build_fred_adapter",
         lambda settings, config: real_build(settings, config, transport=transport),
     )
     get_settings.cache_clear()
@@ -74,7 +74,10 @@ def test_fred_backfill_stops_after_provider_error(tmp_path, monkeypatch) -> None
 
     monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("QUANT_FRED_API_KEY", "test-key")
-    monkeypatch.setattr("quant_system.cli.build_fred_adapter", lambda settings, config: Failing())
+    monkeypatch.setattr(
+        "quant_system.operations.info_sources.build_fred_adapter",
+        lambda settings, config: Failing(),
+    )
     get_settings.cache_clear()
     try:
         result = runner.invoke(app, ["data", "fred-backfill"])
