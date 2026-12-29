@@ -45,6 +45,8 @@ from quant_system.storage.schemas import (
     EARNINGS_CALENDAR_UPCOMING_SCHEMA,
     EARNINGS_SCHEDULE_SCHEMA,
     FEDERAL_REGISTER_DOCUMENT_SCHEMA,
+    INDUSTRY_FETCH_RUN_SCHEMA,
+    INDUSTRY_OBSERVATION_SCHEMA,
     INTRADAY_SNAPSHOT_SCHEMA,
     MACRO_OBSERVATION_SCHEMA,
     MACRO_RELEASE_DATE_SCHEMA,
@@ -59,6 +61,8 @@ from quant_system.storage.schemas import (
     REFERENCE_CIK_SCHEMA,
     SECURITY_LIFECYCLE_SCHEMA,
     SURVEY_OBSERVATION_SCHEMA,
+    IndustryFetchRun,
+    IndustryObservation,
 )
 
 _SAFE_BATCH_ID = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -136,6 +140,8 @@ class ParquetRepository:
         )
         self.option_quotes_root = self.data_root / "raw" / "option_quotes"
         self.option_fetch_runs_root = self.data_root / "raw" / "option_fetch_runs"
+        self.industry_observations_root = self.data_root / "raw" / "industry_observations"
+        self.industry_fetch_runs_root = self.data_root / "raw" / "industry_fetch_runs"
 
     def write_market_observations(
         self, records: Iterable[MarketObservation], *, run_id: UUID, batch_id: str = "context"
@@ -319,6 +325,31 @@ class ParquetRepository:
 
     def read_option_fetch_runs(self) -> pa.Table:
         return self._read_table(self.option_fetch_runs_root, OPTION_FETCH_RUN_SCHEMA)
+
+    def write_industry_observations(
+        self, records: Iterable[IndustryObservation], *, run_id: UUID, batch_id: str = "industry"
+    ) -> list[Path]:
+        """Append industry values; write these before the run marker."""
+        return self._write_simple(
+            records, IndustryObservation, run_id=run_id, batch_id=batch_id,
+            root=self.industry_observations_root, schema=INDUSTRY_OBSERVATION_SCHEMA,
+            name="industry-observation",
+        )  # fmt: skip
+
+    def write_industry_fetch_runs(
+        self, records: Iterable[IndustryFetchRun], *, run_id: UUID, batch_id: str = "industry"
+    ) -> list[Path]:
+        return self._write_simple(
+            records, IndustryFetchRun, run_id=run_id, batch_id=batch_id,
+            root=self.industry_fetch_runs_root, schema=INDUSTRY_FETCH_RUN_SCHEMA,
+            name="industry-fetch-run",
+        )  # fmt: skip
+
+    def read_industry_observations(self) -> pa.Table:
+        return self._read_table(self.industry_observations_root, INDUSTRY_OBSERVATION_SCHEMA)
+
+    def read_industry_fetch_runs(self) -> pa.Table:
+        return self._read_table(self.industry_fetch_runs_root, INDUSTRY_FETCH_RUN_SCHEMA)
 
     def write_manual_events(
         self, records: Iterable[ManualEvent], *, run_id: UUID, batch_id: str = "manual"

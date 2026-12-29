@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -27,11 +28,16 @@ from quant_system.ingestion.factory import (
     build_earnings_calendar_adapter,
     build_federal_register_adapter,
     build_fred_adapter,
+    build_guard,
     build_options_adapter,
     build_price_service,
 )
 from quant_system.ingestion.federal_register import load_federal_register_settings, resume_since
 from quant_system.ingestion.fred import load_macro_source_settings, release_configs
+from quant_system.ingestion.industry.base import Fetcher
+from quant_system.ingestion.industry.base import Transport as IndustryTransport
+from quant_system.ingestion.industry.registry import load_industry_registry
+from quant_system.ingestion.industry.service import run_source
 from quant_system.ingestion.options import load_options_settings
 from quant_system.ingestion.reliability import RequestBudgetExceeded
 from quant_system.logging import get_logger
@@ -52,6 +58,7 @@ EARNINGS_CALENDAR_CONFIG_PATH = SOURCES_DIR / "earnings_calendar.yaml"
 CFTC_COT_CONFIG_PATH = SOURCES_DIR / "cftc_cot.yaml"
 OPTIONS_CONFIG_PATH = SOURCES_DIR / "options.yaml"
 PRICES_CONFIG_PATH = SOURCES_DIR / "prices.yaml"
+INDUSTRY_CONFIG_PATH = SOURCES_DIR / "industry.yaml"
 NY = ZoneInfo("America/New_York")
 logger = get_logger(__name__)
 
@@ -462,3 +469,32 @@ def events_calendar(settings, *, now_utc: datetime | None = None) -> dict[str, A
         "json": str(json_path),
         "ics": str(ics_path),
     }
+
+
+def industry_fetch(
+    settings,
+    source: str,
+    *,
+    now_utc: datetime | None = None,
+    config_path: Path = INDUSTRY_CONFIG_PATH,
+    transport: IndustryTransport | None = None,
+) -> dict[str, Any]:
+    """Append new or changed values of one industry source (twse, census, epoch, sec_xbrl)."""
+    registry = load_industry_registry(config_path)
+    registry.for_source(source)  # unknown source raises before any call
+    if source == "sec_xbrl" and not settings.sec_contact_configured:
+        return {"status": "SKIPPED", "reason": "sec_user_agent_missing"}
+    limits = registry.providers[source]
+    guard = build_guard(settings, SimpleNamespace(name=f"industry_{source}"), limits)
+    repository = ParquetRepository(settings.resolved_data_dir)
+    with _analytics(settings, repository) as analytics:
+        return run_source(
+            source,
+            registry=registry,
+            fetcher=Fetcher(limits, guard=guard, transport=transport),
+            repository=repository,
+            analytics=analytics,
+            now_utc=now_utc or datetime.now(UTC),
+            run_id=uuid4(),
+            user_agent=settings.sec_user_agent if source == "sec_xbrl" else "",
+        )

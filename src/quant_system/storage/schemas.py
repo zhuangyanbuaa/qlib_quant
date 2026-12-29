@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import date
+from typing import Annotated, Literal
+
 import pyarrow as pa
+from pydantic import Field, model_validator
+
+from quant_system.domain.models import IngestionMetadata
 
 SCHEMA_VERSION = "1"
 
@@ -317,4 +323,64 @@ SURVEY_OBSERVATION_SCHEMA = pa.schema(
         *INGESTION_FIELDS,
     ],
     metadata={b"schema_name": b"survey_observations", b"schema_version": b"1"},
+)
+
+
+class IndustryObservation(IngestionMetadata):
+    """One semiconductor-industry value (raw/industry_observations); display only.
+
+    Availability is the fetch / entry time; values are never backdated (D-I13).
+    """
+
+    series_id: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")]
+    period_start: date | None = None
+    period_end: date
+    period_type: Literal["month", "quarter", "year", "instant"]
+    value: Annotated[float, Field(allow_inf_nan=False)]
+    units: Annotated[str, Field(min_length=1)]
+    entry_method: Literal["api", "agent"]
+    source_url: Annotated[str, Field(pattern=r"^https://")]
+    source_locator: Annotated[str, Field(min_length=1, max_length=200)]
+    published_date: date | None = None
+
+    @model_validator(mode="after")
+    def available_when_fetched(self) -> IndustryObservation:
+        if self.available_at_utc != self.fetched_at_utc:
+            raise ValueError("industry availability must equal fetch time")
+        return self
+
+
+class IndustryFetchRun(IngestionMetadata):
+    """Marker of one source check, written last; rows are visible only through ``success``."""
+
+    status: Literal["success", "failed"]
+    rows_seen: Annotated[int, Field(ge=0)]
+    rows_written: Annotated[int, Field(ge=0)]
+
+
+INDUSTRY_OBSERVATION_SCHEMA = pa.schema(
+    [
+        pa.field("series_id", pa.string(), nullable=False),
+        pa.field("period_start", pa.date32(), nullable=True),
+        pa.field("period_end", pa.date32(), nullable=False),
+        pa.field("period_type", pa.string(), nullable=False),
+        pa.field("value", pa.float64(), nullable=False),
+        pa.field("units", pa.string(), nullable=False),
+        pa.field("entry_method", pa.string(), nullable=False),
+        pa.field("source_url", pa.string(), nullable=False),
+        pa.field("source_locator", pa.string(), nullable=False),
+        pa.field("published_date", pa.date32(), nullable=True),
+        *INGESTION_FIELDS,
+    ],
+    metadata={b"schema_name": b"industry_observations", b"schema_version": b"1"},
+)
+
+INDUSTRY_FETCH_RUN_SCHEMA = pa.schema(
+    [
+        pa.field("status", pa.string(), nullable=False),
+        pa.field("rows_seen", pa.int64(), nullable=False),
+        pa.field("rows_written", pa.int64(), nullable=False),
+        *INGESTION_FIELDS,
+    ],
+    metadata={b"schema_name": b"industry_fetch_runs", b"schema_version": b"1"},
 )

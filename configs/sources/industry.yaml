@@ -1,0 +1,313 @@
+# Semiconductor-industry series registry (Track B6). Display only; no rule may read it.
+# Unknown series are rejected. Hosts of agent series were checked by web search on 2026-12-29.
+# stale_after_days counts from period_end.
+providers:
+  twse:
+    calls_per_minute: 6
+    daily_call_budget: 10
+    min_interval_seconds: 0
+    timeout_seconds: 30
+    max_response_bytes: 5000000
+    retry:
+      attempts: 2
+  census:
+    calls_per_minute: 6
+    daily_call_budget: 10
+    min_interval_seconds: 0
+    timeout_seconds: 30
+    max_response_bytes: 5000000
+    retry:
+      attempts: 2
+  epoch:
+    calls_per_minute: 6
+    daily_call_budget: 10
+    min_interval_seconds: 0
+    timeout_seconds: 30
+    max_response_bytes: 5000000
+    retry:
+      attempts: 2
+  sec_xbrl:
+    calls_per_minute: 60
+    daily_call_budget: 40
+    min_interval_seconds: 0.5
+    timeout_seconds: 30
+    max_response_bytes: 2000000
+    retry:
+      attempts: 2
+series:
+  - series_id: tsmc_monthly_revenue
+    entry_method: api
+    source: twse
+    units: thousand_twd
+    period_type: month
+    bounds: {min: 1, max: 5000000000}
+    max_change_pct: 80
+    stale_after_days: 50
+    allowed_hosts: [openapi.twse.com.tw]
+    revisable: true
+  - series_id: census_data_center_construction
+    entry_method: api
+    source: census
+    units: usd_millions_saar
+    period_type: month
+    bounds: {min: 0, max: 2000000}
+    max_change_pct: 40
+    stale_after_days: 75
+    allowed_hosts: [www.census.gov]
+    revisable: true
+  - series_id: epoch_data_center_power_mw
+    entry_method: api
+    source: epoch
+    units: MW
+    period_type: instant
+    bounds: {min: 0, max: 1000000}
+    max_change_pct: 100
+    stale_after_days: 14
+    allowed_hosts: [epoch.ai]
+    revisable: true
+    attribution: "Epoch AI data centers database (CC-BY)"
+  - series_id: epoch_data_center_sites
+    entry_method: api
+    source: epoch
+    units: count
+    period_type: instant
+    bounds: {min: 1, max: 100000}
+    max_change_pct: 100
+    stale_after_days: 14
+    allowed_hosts: [epoch.ai]
+    revisable: true
+    attribution: "Epoch AI data centers database (CC-BY)"
+  - series_id: capex_msft
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: quarter
+    bounds: {min: 0, max: 1000000000000}
+    max_change_pct: 100
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 789019
+    tags: [PaymentsToAcquirePropertyPlantAndEquipment]
+  - series_id: capex_googl
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: quarter
+    bounds: {min: 0, max: 1000000000000}
+    max_change_pct: 100
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 1652044
+    tags: [PaymentsToAcquirePropertyPlantAndEquipment]
+  - series_id: capex_amzn
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: quarter
+    bounds: {min: 0, max: 1000000000000}
+    max_change_pct: 100
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 1018724
+    tags: [PaymentsToAcquireProductiveAssets]
+    note: "Broader than the other companies: includes software and other intangible assets."
+  - series_id: capex_meta
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: quarter
+    bounds: {min: 0, max: 1000000000000}
+    max_change_pct: 100
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 1326801
+    tags: [PaymentsToAcquirePropertyPlantAndEquipment]
+  - series_id: capex_orcl
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: quarter
+    bounds: {min: 0, max: 1000000000000}
+    max_change_pct: 100
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 1341439
+    tags: [PaymentsToAcquirePropertyPlantAndEquipment]
+  - series_id: rpo_msft
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: instant
+    bounds: {min: 0, max: 10000000000000}
+    max_change_pct: 150
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 789019
+    tags: [RevenueRemainingPerformanceObligation]
+  - series_id: rpo_googl
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: instant
+    bounds: {min: 0, max: 10000000000000}
+    max_change_pct: 150
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 1652044
+    tags: [RevenueRemainingPerformanceObligation]
+  - series_id: rpo_orcl
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: instant
+    bounds: {min: 0, max: 10000000000000}
+    max_change_pct: 150
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 1341439
+    tags: [RevenueRemainingPerformanceObligation]
+  - series_id: capex_guidance_low_msft
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [www.microsoft.com]
+    revisable: true
+  - series_id: capex_guidance_high_msft
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [www.microsoft.com]
+    revisable: true
+  - series_id: capex_guidance_low_googl
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [abc.xyz]
+    revisable: true
+  - series_id: capex_guidance_high_googl
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [abc.xyz]
+    revisable: true
+  - series_id: capex_guidance_low_amzn
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [ir.aboutamazon.com]
+    revisable: true
+  - series_id: capex_guidance_high_amzn
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [ir.aboutamazon.com]
+    revisable: true
+  - series_id: capex_guidance_low_meta
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [investor.atmeta.com]
+    revisable: true
+  - series_id: capex_guidance_high_meta
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [investor.atmeta.com]
+    revisable: true
+  - series_id: capex_guidance_low_orcl
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [investor.oracle.com]
+    revisable: true
+  - series_id: capex_guidance_high_orcl
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [investor.oracle.com]
+    revisable: true
+  - series_id: gev_gas_backlog_gw
+    entry_method: agent
+    units: GW
+    period_type: instant
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 120
+    allowed_hosts: [www.gevernova.com]
+    revisable: false
+  - series_id: gev_gas_slot_reservation_gw
+    entry_method: agent
+    units: GW
+    period_type: instant
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 120
+    allowed_hosts: [www.gevernova.com]
+    revisable: false
+  - series_id: taiwan_export_orders
+    entry_method: agent
+    units: usd_billions
+    period_type: month
+    bounds: {min: 1, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 60
+    allowed_hosts: [www.moea.gov.tw]
+    revisable: true
+  - series_id: korea_chip_exports_20d
+    entry_method: agent
+    units: usd_billions
+    period_type: month
+    bounds: {min: 0.1, max: 500}
+    max_change_pct: 60
+    stale_after_days: 45
+    allowed_hosts: [www.customs.go.kr]
+    revisable: true
+    note: "First 20 days of the month, cumulative; period_end is the 20th."
+  - series_id: semi_sales_3mma
+    entry_method: agent
+    units: usd_billions
+    period_type: month
+    bounds: {min: 1, max: 1000}
+    max_change_pct: 25
+    stale_after_days: 75
+    allowed_hosts: [www.semiconductors.org]
+    revisable: true
+    note: "Worldwide monthly sales, 3-month moving average, from the SIA press release."

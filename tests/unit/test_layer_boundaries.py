@@ -164,6 +164,18 @@ MACRO_NAMES = (
     "write_option_fetch_runs",
     "read_option_fetch_runs",
     "quant_system.ingestion.options",
+    # B6 (D-I19): industry data and the shared fetch bodies
+    "industry_observations",
+    "industry_fetch_runs",
+    "refresh_industry_views",
+    "query_industry_observations",
+    "write_industry_observations",
+    "read_industry_observations",
+    "write_industry_fetch_runs",
+    "read_industry_fetch_runs",
+    "ingestion.industry",
+    "board.industry",
+    "info_sources",
 )
 
 
