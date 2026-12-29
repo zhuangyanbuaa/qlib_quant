@@ -41,6 +41,10 @@ class SeriesConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     series_id: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
+    name: str = Field(min_length=1)  # Chinese display name
+    group: Literal["demand", "supply", "data_center", "power"]
+    period_end_day: int | None = Field(default=None, ge=1, le=28)  # month series; else month end
+    allow_future: bool = False  # guidance for a period that has not ended
     entry_method: Literal["api", "agent"]
     source: ApiSource | None = None
     units: str = Field(min_length=1)

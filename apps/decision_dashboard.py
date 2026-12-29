@@ -106,6 +106,21 @@ CALENDAR_COLUMNS = {
     "tokyo_time": "东京时间", "kind": "类别", "title": "标题", "implied_move": "隐含波动幅度",
     "stale": "状态",
 }
+INDUSTRY_GROUPS = {"demand": "需求", "supply": "供给", "data_center": "数据中心", "power": "电力"}
+# stored units -> (divisor, display unit)
+INDUSTRY_UNITS = {
+    "usd": (1e9, "十亿美元"),
+    "usd_billions": (1, "十亿美元"),
+    "usd_millions_saar": (1e3, "十亿美元（年化）"),
+    "thousand_twd": (1e6, "十亿新台币"),
+    "MW": (1e3, "GW"),
+    "GW": (1, "GW"),
+    "count": (1, "个"),
+}
+INDUSTRY_LINKS = (
+    "[TrendForce DRAM 现货页](<https://www.trendforce.com/price/dram/dram_spot>)",
+    "[Silicon Data H100 指数页](<https://www.silicondata.com/products/silicon-index/h100>)",
+)
 
 
 def main() -> None:
@@ -125,8 +140,11 @@ def main() -> None:
             "sentiment": _render_sentiment,
             "options": _render_options,
             "calendar": _render_calendar,
+            "industry": _render_industry,
         }
-        titles = {"sentiment": "市场情绪", "options": "期权", "calendar": "财经日历"}
+        titles = {
+            "sentiment": "市场情绪", "options": "期权", "calendar": "财经日历", "industry": "行业",
+        }  # fmt: skip
         names = [n for n in renderers if views[n]]
         if names:
             for name, tab in zip(names, st.tabs([titles[n] for n in names]), strict=True):
@@ -156,6 +174,7 @@ def main() -> None:
         tab_sentiment,
         tab_options,
         tab_calendar,
+        tab_industry,
         tab_watchlist,
     ) = st.tabs(
         [
@@ -171,6 +190,7 @@ def main() -> None:
             "市场情绪",
             "期权",
             "财经日历",
+            "行业",
             "自选",
         ]
     )
@@ -211,6 +231,18 @@ def main() -> None:
         _render_watchlist(watchlist, index_report)
     with tab_calendar:
         _render_calendar(data_root)
+    with tab_industry:
+        _render_industry(data_root)
+
+
+def _industry_sessions(data_root: Path) -> list[str]:
+    root = data_root / "reports" / "industry"
+    if not root.exists():
+        return []
+    return sorted(
+        (path.name for path in root.iterdir() if (path / "industry.json").is_file()),
+        reverse=True,
+    )
 
 
 def _options_sessions(data_root: Path) -> list[str]:
@@ -249,7 +281,10 @@ def available_views(data_root: Path) -> dict[str, Any]:
     sentiment = _sentiment_sessions(data_root)
     options = _options_sessions(data_root)
     calendar = _calendar_sessions(data_root)
+    industry = _industry_sessions(data_root)
     return {
+        "industry": bool(industry),
+        "industry_sessions": industry,
         "daily": bool(daily),
         "sentiment": bool(sentiment),
         "daily_dates": daily,
@@ -395,6 +430,91 @@ def _render_calendar(data_root: Path) -> None:
         [{key: row[key] for key in columns} for row in documents],
         "最近没有联邦公报文件。",
     )
+
+
+def industry_to_rows(series: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Format industry.json series for display; a series without data shows no number."""
+
+    def scaled(item: dict[str, Any], key: str, form: str = "{:,.2f}") -> str:
+        value = item.get(key)
+        if value is None:
+            return ""
+        divisor = INDUSTRY_UNITS.get(item["units"], (1, ""))[0]
+        return form.format(value / divisor)
+
+    rows = []
+    for item in series:
+        yoy = item.get("year_on_year")
+        checked = item.get("last_checked_utc") or ""
+        missing = item.get("value") is None
+        rows.append(
+            {
+                "指标": item["name"],
+                "最新值": "缺失" if missing else scaled(item, "value"),
+                "单位": INDUSTRY_UNITS.get(item["units"], (1, item["units"]))[1],
+                "期间截止": item.get("period_end") or "",
+                "前值": scaled(item, "previous_value"),
+                "变化": scaled(item, "change", "{:+,.2f}"),
+                "同比": "" if yoy is None else f"{yoy:+.1%}",
+                "发布日": item.get("published_date") or "",
+                "最近检查（UTC）": checked[:16].replace("T", " "),
+                "状态": "缺失" if missing else "过期" if item.get("stale") else "",
+                "录入方式": "代理录入" if item.get("entry_method") == "agent" else "接口",
+                "来源": item.get("source_url"),
+                "说明": "；".join(filter(None, (item.get("attribution"), item.get("note")))),
+            }
+        )
+    return rows
+
+
+def _industry_chart(item: dict[str, Any]) -> pd.DataFrame:
+    divisor, unit = INDUSTRY_UNITS.get(item["units"], (1, item["units"]))
+    return pd.DataFrame(
+        {unit: [point["value"] / divisor for point in item["points"]]},
+        index=pd.to_datetime([point["period_end"] for point in item["points"]]),
+    )
+
+
+def _render_industry(data_root: Path) -> None:
+    st.header("行业")
+    st.markdown(f"仅供显示，以下只是外部链接，本看板不保存其内容：{'，'.join(INDUSTRY_LINKS)}")
+    sessions = _industry_sessions(data_root)
+    if not sessions:
+        st.info("还没有行业看板。请先运行 `quant industry board`。")
+        return
+    selected = st.selectbox("行业数据日", sessions, index=0, key="industry_session")
+    path = data_root / "reports" / "industry" / selected / "industry.json"
+    try:
+        board = json.loads(path.read_text(encoding="utf-8"))
+        cutoff = board["cutoff_utc"]
+        groups = []
+        for key, title in INDUSTRY_GROUPS.items():
+            series = [item for item in board["series"] if item["group"] == key]
+            charts = [
+                (item["name"], _industry_chart(item))
+                for item in series
+                if len(item["points"]) >= 3
+            ]
+            groups.append((title, industry_to_rows(series), charts))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        st.error(f"无法读取 {path}：{type(error).__name__}: {error}")
+        return
+    st.caption(f"数据截止 {cutoff}；仅供显示，没有策略或规则读取它。")
+    for title, rows, charts in groups:
+        st.subheader(title)
+        if not rows:
+            continue
+        st.dataframe(
+            pd.DataFrame(rows),
+            width="stretch",
+            hide_index=True,
+            column_config={"来源": st.column_config.LinkColumn("来源")},
+        )
+        for start in range(0, len(charts), 3):
+            row = charts[start : start + 3]
+            for (name, frame), column in zip(row, st.columns(3), strict=False):
+                column.caption(f"{name}（{frame.columns[0]}）")
+                column.line_chart(frame)
 
 
 def _render_options(data_root: Path) -> None:

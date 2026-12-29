@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "unit"))
 from federal_register_helpers import page_payload
 from test_daily_pipeline import Service, context
 from test_earnings_calendar import TextTransport
+from test_industry_smoke import industry_transport
 from test_options_adapter import make_adapter
 from test_sentiment_board import write_prices
 
@@ -20,6 +21,7 @@ import quant_system.operations.info_sources as info_sources
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.domain.models import DailyPrice
 from quant_system.ingestion import factory
+from quant_system.ingestion.industry import base as industry_base
 from quant_system.operations.info_refresh import info_refresh_status, run_info_phase
 from quant_system.operations.pipeline import run_daily_pipeline
 from quant_system.settings import Settings
@@ -47,8 +49,9 @@ def test_info_refresh_end_to_end(tmp_path, monkeypatch) -> None:
     write_prices(tmp_path)
     settings = Settings(
         _env_file=None, data_dir=tmp_path, fred_api_key="test-key",
-        alpha_vantage_api_key="test-key",
+        alpha_vantage_api_key="test-key", sec_user_agent="test-client ops@test.invalid",
     )  # fmt: skip
+    monkeypatch.setattr(industry_base, "http_get", industry_transport)
     for name, transport in {
         "build_fred_adapter": fred_transport,
         "build_federal_register_adapter": lambda url, params, timeout: page_payload(),
@@ -92,6 +95,8 @@ def test_info_refresh_end_to_end(tmp_path, monkeypatch) -> None:
     assert [r["symbol"] for r in options["rows"]] == ["NVDA"]
     assert options["rows"][0]["atm_iv"] is not None
     assert calendar["windows"]["1_month"]["rows"]
+    industry = json.loads((reports / "industry" / str(SESSION) / "industry.json").read_text())
+    assert "tsmc_monthly_revenue" not in industry["missing"]
     assert info_refresh_status(tmp_path) == {
         "session": str(SESSION),
         "status": "SUCCESS",

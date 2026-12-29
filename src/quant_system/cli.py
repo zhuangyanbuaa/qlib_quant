@@ -217,6 +217,10 @@ events_app = typer.Typer(help="Display-only event calendar (B1).", no_args_is_he
 app.add_typer(events_app, name="events")
 sentiment_app = typer.Typer(help="Display-only sentiment board (B3).", no_args_is_help=True)
 app.add_typer(sentiment_app, name="sentiment")
+industry_app = typer.Typer(
+    help="Display-only semiconductor-industry board (B6).", no_args_is_help=True
+)
+app.add_typer(industry_app, name="industry")
 
 DAILY_SCHEDULE_PATH = PROJECT_ROOT / "configs/operations/daily.yaml"
 
@@ -1180,6 +1184,51 @@ def data_import_survey(
             indent=2,
         )
     )
+
+
+@data_app.command("import-industry")
+def data_import_industry(
+    file: Annotated[Path, typer.Option("--file", exists=True, dir_okay=False)],
+    confirm: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--confirm",
+            help="<series_id>:<period_end> the user explicitly accepted; repeatable.",
+        ),
+    ] = None,
+) -> None:
+    """Append agent-entered industry values; nothing is written unless the whole file passes.
+
+    Exit 1 for an invalid file, 2 when entries need the user's review.
+    """
+    result = info_sources.industry_import(
+        get_settings(), file.read_text(encoding="utf-8"), confirm=tuple(confirm or ())
+    )
+    typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
+    if result["status"] != "SUCCESS":
+        raise typer.Exit(2 if result["status"] == "NEEDS_REVIEW" else 1)
+
+
+@industry_app.command("due")
+def industry_due() -> None:
+    """List agent series that are stale or were never entered, with their source hosts."""
+    result = info_sources.industry_due(get_settings())
+    result.pop("status")
+    typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+@industry_app.command("board")
+def industry_board(
+    as_of: Annotated[
+        str | None,
+        typer.Option("--as-of", help="ISO UTC cutoff (Z allowed). Default: now."),
+    ] = None,
+) -> None:
+    """Write reports/industry/<session>/industry.json (display only; no rule reads it)."""
+    cutoff_utc = _parse_cli_datetime(as_of) if as_of else _utc_now()
+    result = info_sources.industry_board(get_settings(), now_utc=cutoff_utc)
+    result.pop("status")
+    typer.echo(json.dumps(result, indent=2))
 
 
 @data_app.command("earnings-calendar")

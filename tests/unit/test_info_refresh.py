@@ -18,6 +18,7 @@ from typer.testing import CliRunner
 import quant_system.operations.info_refresh as info_refresh
 import quant_system.operations.info_sources as info_sources
 from quant_system.cli import app
+from quant_system.domain.models import DailyPrice
 from quant_system.operations.info_refresh import (
     STEPS,
     info_refresh_status,
@@ -348,6 +349,67 @@ def test_status_lists_board_steps_of_a_killed_final_rebuild(tmp_path, sources):
     assert status["status"] == "DEGRADED" and status["failed_steps"] == BOARD_NAMES
 
 
+def test_recover_lists_boards_not_rebuilt_by_the_interrupted_attempt(tmp_path, sources):
+    sources[1].add("cftc_cot")
+    current = settings(tmp_path)
+    tick(current, InProcess(current))
+    sources[1].clear()
+    later = NOW + timedelta(minutes=16)
+    fetch = InProcess(current, now=later)
+
+    def dies_before_boards(argv, timeout):
+        if argv[argv.index("--phase") + 1] == "boards":
+            raise SystemExit("tick died")
+        return fetch(argv, timeout)
+
+    with pytest.raises(SystemExit):
+        tick(current, dies_before_boards, now=later)
+    tick(current, None, now=later + timedelta(minutes=1))
+    status = info_refresh_status(current.resolved_data_dir)
+    assert status["status"] == "DEGRADED" and status["failed_steps"] == BOARD_NAMES
+
+
+def test_queued_messages_are_sent_before_info_starts(tmp_path):
+    current = settings(tmp_path)
+    notifier, sent_before_info = Notifier(), []
+
+    def executor(current, config, window, **kwargs):
+        if window["kind"] == "info":
+            sent_before_info.append(len(notifier.calls))
+        return {"status": "SUCCESS", "summary": {}}
+
+    friday = datetime(2026, 10, 16, 21, 30, tzinfo=UTC)
+    config = DailySchedule(session_jobs=("info", "weekly"))
+    tick(current, None, now=friday, config=config, client=notifier, executor=executor)
+    assert sent_before_info == [1] and len(notifier.calls) == 1
+
+
+@pytest.mark.parametrize("daily,attempts,waits", [
+    ("FAILED", 1, True), ("FAILED", 2, False), ("DONE", 1, False),
+])  # fmt: skip
+def test_info_waits_while_the_daily_report_can_still_retry(tmp_path, daily, attempts, waits):
+    current = settings(tmp_path)
+    key = f"daily|after_close|True|{SIGNAL}"
+    state = ScheduleState(current.resolved_data_dir / "db/operations.sqlite")
+    state.job(key, str(SIGNAL), NOW)
+    for _ in range(attempts):
+        state.reserve(key, NOW)
+    state.finish(key, daily, {"status": daily})
+    state.close()
+    calls = []
+
+    def executor(current, config, window, **kwargs):
+        calls.append(window["attempt"])
+        return {"status": "SUCCESS"}
+
+    tick(current, None, executor=executor)
+    assert calls == ([] if waits else [1])
+    info_attempts = schedule_rows(
+        current, f"SELECT attempts FROM scheduled_daily_runs WHERE job_key='{KEY}'"
+    )
+    assert sum(row[0] for row in info_attempts) == (0 if waits else 1)
+
+
 # -- child lifetime (D-I2) ----------------------------------------------------------------
 
 # the real info-refresh command, with the phase replaced by "hold the lock and hang"
@@ -375,12 +437,14 @@ cli.app(sys.argv[2:])
 TICK_PARENT = """
 import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 from quant_system.operations import info_refresh
 
 root, child = sys.argv[1], sys.argv[2]
 now = datetime.now(UTC)
 info_refresh.run_info_job(
-    None,
+    SimpleNamespace(resolved_data_dir=Path(root)),
     {"signal_session": info_refresh.latest_session(now), "deadline": now + timedelta(hours=2)},
     spawn=lambda argv, timeout: info_refresh.run_process(
         [argv[0], "-c", child, root, *argv[3:]], timeout
@@ -483,6 +547,31 @@ def test_board_prices_retry_fetches_failed_symbols_only(tmp_path, monkeypatch):
 def test_board_prices_degraded_without_failed_symbols_succeeds(tmp_path, monkeypatch):
     price_fixture(monkeypatch, [{"status": "DEGRADED", "failed_symbols": {}}])
     assert info_sources.board_prices(settings(tmp_path))["status"] == "SUCCESS"
+
+
+def test_board_prices_skips_symbols_already_current(tmp_path, monkeypatch):
+    requested = price_fixture(monkeypatch, [{"status": "SUCCESS", "failed_symbols": {}}])
+    current = settings(tmp_path)
+    repo = ParquetRepository(current.resolved_data_dir)
+    stored = info_sources.board_price_symbols()
+    good, flagged = stored[:-2], stored[-2]
+    run_id = uuid4()
+    bar = datetime.combine(SIGNAL, datetime.min.time(), tzinfo=UTC).replace(hour=21)
+    records = [
+        DailyPrice(
+            symbol=symbol, timestamp_utc=bar, session_date_ny=SIGNAL, open=10, high=11, low=9,
+            close=10, volume=1, adjusted=True, source="fixture", source_version="v1",
+            fetched_at_utc=bar, available_at_utc=bar, ingestion_run_id=run_id,
+            quality_flags=("quality_blocked",) if symbol == flagged else (),
+        )
+        for symbol in (*good, flagged)
+    ]
+    repo.write_daily_prices(records, run_id=run_id)
+    assert info_sources.board_prices(current, now_utc=NOW)["status"] == "SUCCESS"
+    assert requested == [stored[-2:]]  # the flagged bar and the absent symbol
+    requested.clear()
+    result = info_sources.board_prices(current, now_utc=NOW, symbols=good)
+    assert (result["status"], result["failed"], requested) == ("SUCCESS", [], [])
 
 
 # -- options retry (D-I5) -----------------------------------------------------------------
