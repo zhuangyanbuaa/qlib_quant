@@ -55,6 +55,11 @@ def _source(name: str) -> Callable[[InfoContext], dict[str, Any]]:
     return lambda context: getattr(info_sources, name)(context.settings, now_utc=context.clock())
 
 
+def _industry(name: str) -> Callable[[InfoContext], dict[str, Any]]:
+    # the clock itself: availability is stamped after the responses arrive
+    return lambda context: getattr(info_sources, name)(context.settings, clock=context.clock)
+
+
 def _options_snapshot(context: InfoContext) -> dict[str, Any]:
     symbols = None
     if context.attempted:  # never re-fetch a symbol already stored for this session
@@ -93,10 +98,10 @@ STEPS: tuple[InfoStep, ...] = (
     InfoStep("federal_register", "fetch", _source("federal_register")),
     InfoStep("cftc_cot", "fetch", _source("cftc_cot")),
     InfoStep("fred_observations", "fetch", _fred_observations),
-    InfoStep("industry_twse", "fetch", _source("industry_twse")),
-    InfoStep("industry_census", "fetch", _source("industry_census")),
-    InfoStep("industry_epoch", "fetch", _source("industry_epoch")),
-    InfoStep("industry_sec_xbrl", "fetch", _source("industry_sec_xbrl")),
+    InfoStep("industry_twse", "fetch", _industry("industry_twse")),
+    InfoStep("industry_census", "fetch", _industry("industry_census")),
+    InfoStep("industry_epoch", "fetch", _industry("industry_epoch")),
+    InfoStep("industry_sec_xbrl", "fetch", _industry("industry_sec_xbrl")),
     InfoStep("sentiment_board", "boards", _source("sentiment_board")),
     InfoStep("options_board", "boards", _source("options_board")),
     InfoStep("events_calendar", "boards", _source("events_calendar")),

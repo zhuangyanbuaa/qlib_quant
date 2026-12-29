@@ -6,6 +6,7 @@ are the payload the matching CLI command prints. Display only: no rule or gate r
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +18,6 @@ from quant_system.board import industry as industry_board_module
 from quant_system.board import options as options_board_module
 from quant_system.board import sentiment as sentiment_board_module
 from quant_system.decision.journal import reconstruct_open_positions
-from quant_system.domain.clocks import NyseSessionClock
 from quant_system.events.calendar import StaleConfig, build_calendar, write_calendar
 from quant_system.events.fomc import load_fomc_calendar
 from quant_system.ingestion.base import ProviderError
@@ -44,7 +44,6 @@ from quant_system.ingestion.industry.service import run_source
 from quant_system.ingestion.options import load_options_settings
 from quant_system.ingestion.reliability import RequestBudgetExceeded
 from quant_system.logging import get_logger
-from quant_system.quality.prices import price_quality_mask
 from quant_system.settings import PROJECT_ROOT
 from quant_system.storage.duckdb import DuckDBAnalytics
 from quant_system.storage.parquet import ParquetRepository
@@ -382,41 +381,20 @@ def board_price_symbols() -> tuple[str, ...]:
     )
 
 
-def _without_session_bar(
-    settings, repository, symbols: tuple[str, ...], now: datetime
-) -> tuple[str, ...]:
-    session = NyseSessionClock().latest_completed_session(now)
-    with _analytics(settings, repository) as analytics:
-        analytics.refresh_views()
-        frame = analytics.connection.execute(
-            "SELECT * FROM daily_prices WHERE symbol IN (SELECT unnest(?::VARCHAR[])) "
-            "AND session_date_ny = ? AND available_at_utc <= ?",
-            [list(symbols), session, now],
-        ).fetchdf()
-    current = set(frame.loc[price_quality_mask(frame), "symbol"])
-    return tuple(symbol for symbol in symbols if symbol not in current)
-
-
 def board_prices(
     settings, *, now_utc: datetime | None = None, symbols: tuple[str, ...] | None = None
 ) -> dict[str, Any]:
     """Update board symbols in the canonical daily-price layer (no core symbols).
 
-    Symbols that already have a valid bar for the signal session are not fetched again.
+    The price service skips current symbols and repairs split history itself.
     """
     now = now_utc or datetime.now(UTC)
     repository = ParquetRepository(settings.resolved_data_dir)
-    missing = _without_session_bar(settings, repository, symbols or board_price_symbols(), now)
-    if not missing:
-        return {
-            "status": "SUCCESS", "failed": [], "reason": "all_current",
-            "report_status": None, "report_path": None,
-        }  # fmt: skip
     config = load_price_source_settings(PRICES_CONFIG_PATH).model_copy(
         update={"core_symbols": ()}
     )
     service = build_price_service(settings, config, repository)
-    report, path = service.run(missing, now_utc=now, run_id=uuid4())
+    report, path = service.run(symbols or board_price_symbols(), now_utc=now, run_id=uuid4())
     payload = report.to_dict()
     report_status = payload.get("status")
     failed = sorted(payload.get("failed_symbols") or ())
@@ -504,6 +482,7 @@ def industry_fetch(
     source: str,
     *,
     now_utc: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
     config_path: Path = INDUSTRY_CONFIG_PATH,
     transport: IndustryTransport | None = None,
 ) -> dict[str, Any]:
@@ -522,26 +501,26 @@ def industry_fetch(
             fetcher=Fetcher(limits, guard=guard, transport=transport),
             repository=repository,
             analytics=analytics,
-            now_utc=now_utc or datetime.now(UTC),
+            clock=clock or (lambda: now_utc or datetime.now(UTC)),
             run_id=uuid4(),
             user_agent=settings.sec_user_agent if source == "sec_xbrl" else "",
         )
 
 
-def industry_twse(settings, *, now_utc: datetime | None = None) -> dict[str, Any]:
-    return industry_fetch(settings, "twse", now_utc=now_utc)
+def industry_twse(settings, *, clock: Callable[[], datetime] | None = None) -> dict[str, Any]:
+    return industry_fetch(settings, "twse", clock=clock)
 
 
-def industry_census(settings, *, now_utc: datetime | None = None) -> dict[str, Any]:
-    return industry_fetch(settings, "census", now_utc=now_utc)
+def industry_census(settings, *, clock: Callable[[], datetime] | None = None) -> dict[str, Any]:
+    return industry_fetch(settings, "census", clock=clock)
 
 
-def industry_epoch(settings, *, now_utc: datetime | None = None) -> dict[str, Any]:
-    return industry_fetch(settings, "epoch", now_utc=now_utc)
+def industry_epoch(settings, *, clock: Callable[[], datetime] | None = None) -> dict[str, Any]:
+    return industry_fetch(settings, "epoch", clock=clock)
 
 
-def industry_sec_xbrl(settings, *, now_utc: datetime | None = None) -> dict[str, Any]:
-    return industry_fetch(settings, "sec_xbrl", now_utc=now_utc)
+def industry_sec_xbrl(settings, *, clock: Callable[[], datetime] | None = None) -> dict[str, Any]:
+    return industry_fetch(settings, "sec_xbrl", clock=clock)
 
 
 def industry_import(

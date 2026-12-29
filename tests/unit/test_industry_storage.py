@@ -182,6 +182,27 @@ def test_sec_skips_without_contact_and_reads_all_series(tmp_path):
     assert not {"rpo_amzn", "rpo_meta"} & stored
 
 
+@pytest.mark.parametrize("good", [True, False])
+def test_availability_is_the_time_after_the_responses(tmp_path, good):
+    current, cutoffs = [NOW], []
+    respond = twse_transport() if good else lambda *args: b"junk"
+
+    def transport(*args):
+        cutoffs.append(current[0])
+        current[0] += timedelta(minutes=1)
+        return respond(*args)
+
+    result = info_sources.industry_fetch(
+        settings(tmp_path), "twse", clock=lambda: current[0], transport=transport
+    )
+    assert result["status"] == ("SUCCESS" if good else "FAILED")
+    repository = ParquetRepository(tmp_path)
+    (run,) = repository.read_industry_fetch_runs().to_pylist()
+    assert run["fetched_at_utc"] == run["available_at_utc"] == current[0]
+    assert read(tmp_path, cutoffs[0]).empty
+    assert len(read(tmp_path, current[0])) == (3 if good else 0)
+
+
 def test_unknown_source_raises(tmp_path):
     with pytest.raises(ValueError):
         fetch(tmp_path, "wsts", NOW, lambda *a: b"")

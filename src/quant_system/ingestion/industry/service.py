@@ -121,12 +121,15 @@ def run_source(
     fetcher: Fetcher,
     repository: ParquetRepository,
     analytics: DuckDBAnalytics,
-    now_utc: datetime,
+    clock: Callable[[], datetime],
     run_id: UUID,
     user_agent: str = "",
 ) -> dict[str, Any]:
-    """Return status SUCCESS / FAILED. Every check leaves a marker; failures write no rows."""
-    now = now_utc.astimezone(UTC)
+    """Return status SUCCESS / FAILED. Every check leaves a marker; failures write no rows.
+
+    Rows and markers carry the time after all responses arrived, never the request time.
+    """
+    started = clock().astimezone(UTC)
     series = registry.for_source(source)
     result: dict[str, Any] = {
         "status": "SUCCESS", "source": source, "rows_seen": 0, "rows_written": 0,
@@ -134,7 +137,10 @@ def run_source(
     }  # fmt: skip
     rows: list[IndustryObservation] = []
     try:
-        fetched = _fetcher_for(source, series, fetcher, repository, now, user_agent)()
+        try:
+            fetched = _fetcher_for(source, series, fetcher, repository, started, user_agent)()
+        finally:
+            now = clock().astimezone(UTC)
         result["rows_seen"] = fetched.rows_seen
         rows = _changed_rows(
             fetched.points, source=source, registry=registry, analytics=analytics,
