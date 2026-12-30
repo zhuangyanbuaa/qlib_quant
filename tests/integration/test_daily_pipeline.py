@@ -3,11 +3,16 @@ import sqlite3
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 import yaml
 from test_price_decision_cutoff import seed_smoke_prices
+from test_price_update_service import FakeProvider
+from test_price_update_service import service as price_update_service
 
+from quant_system.domain.models import DailyPrice
+from quant_system.ingestion.base import ProviderBar, ProviderBatchResult
 from quant_system.operations.pipeline import run_daily_pipeline
 from quant_system.operations.registry import PipelineBusy, pipeline_lock
 from quant_system.settings import Settings
@@ -595,3 +600,89 @@ def test_portfolio_risk_stage_never_counts_and_stores_no_amounts(
     assert str(cash) not in json.dumps(stage)
     assert stage["status"] == ("SUCCESS" if cash else "BLOCKED"), stage
     assert Path(stage["artifact"]).name == "portfolio_risk.json"
+
+
+def test_split_refresh_in_a_live_run_is_visible_to_portfolio_risk(
+    tmp_path, monkeypatch, healthy_context
+):
+    monkeypatch.setenv("QUANT_PORTFOLIO_CASH", "1000")
+    monkeypatch.setenv("QUANT_PORTFOLIO_CASH_AS_OF", "2026-06-30")
+    settings, kwargs = context(tmp_path)
+    kwargs.pop("now_utc")
+    repo = ParquetRepository(settings.resolved_data_dir)
+    stored = repo.read_daily_prices().to_pylist()
+    bars = sorted(
+        (row for row in stored if row["symbol"] == "AAPL"), key=lambda r: r["session_date_ny"]
+    )
+    split_session = bars[-2]["session_date_ny"]
+
+    def halved(row):
+        return {name: row[name] / 2 for name in ("open", "high", "low", "close")}
+
+    # The split bar and everything after it are already on the new basis; history is not.
+    run_id = uuid4()
+    repo.write_daily_prices(
+        [
+            DailyPrice(
+                **row
+                | halved(row)
+                | {
+                    "split_factor": 2.0 if row["session_date_ny"] == split_session else 1.0,
+                    "fetched_at_utc": row["fetched_at_utc"] + timedelta(minutes=1),
+                    "ingestion_run_id": run_id,
+                }
+            )
+            for row in bars[-2:]
+        ],
+        run_id=run_id,
+        batch_id="split",
+    )
+    with OperationsRegistry(settings.resolved_data_dir / "db/operations.sqlite") as registry:
+        registry.record_manual_fill(
+            symbol="AAPL",
+            side="BUY",
+            quantity=1,
+            price=91.0,
+            fill_time_utc=datetime(2026, 6, 30, 15, tzinfo=UTC),
+        )
+    refreshed = tuple(
+        ProviderBar(
+            symbol="AAPL",
+            session_date=row["session_date_ny"],
+            volume=1_000_000,
+            adjusted=True,
+            **halved(row),
+        )
+        for row in bars
+    )
+    started = datetime(2026, 7, 1, 12, tzinfo=UTC)
+
+    class Ticking(datetime):
+        current = started
+
+        @classmethod
+        def now(cls, tz=None):
+            cls.current += timedelta(seconds=1)
+            return cls.current
+
+    for module in ("operations.pipeline", "ingestion.prices"):
+        monkeypatch.setattr(f"quant_system.{module}.datetime", Ticking)
+    prices = price_update_service(
+        tmp_path,
+        repo,
+        FakeProvider(ProviderBatchResult(bars=refreshed)),
+        core_symbols=("QQQ", "SPY"),
+    )
+
+    result = run_daily_pipeline(settings, price_service=prices, manual_news=True, **kwargs)
+
+    assert len(prices.provider.calls) == 1  # only the split refresh
+    stage = result["stages"]["portfolio_risk"]["result"]
+    assert stage["status"] == "SUCCESS", stage
+    revisions = [
+        row
+        for row in repo.read_daily_prices().to_pylist()
+        if "provider_revision" in row["quality_flags"]
+    ]
+    assert len(revisions) == len(bars) - 2
+    assert all(row["available_at_utc"] > started + timedelta(seconds=1) for row in revisions)

@@ -551,6 +551,26 @@ def test_board_prices_degraded_without_failed_symbols_succeeds(tmp_path, monkeyp
     assert info_sources.board_prices(settings(tmp_path))["status"] == "SUCCESS"
 
 
+def test_board_prices_receive_the_job_clock(tmp_path, monkeypatch):
+    seen = []
+
+    class Prices:
+        def run(self, symbols, **kwargs):
+            seen.append(kwargs)
+            return SimpleNamespace(to_dict=lambda: {"status": "SUCCESS"}), "quality.json"
+
+    monkeypatch.setattr(info_sources, "build_price_service", lambda s, c, r: Prices())
+
+    def clock():
+        return NOW
+
+    steps = tuple(s for s in STEPS if s.name == "board_prices")
+    run_info_phase(settings(tmp_path), session=SIGNAL, clock=clock, steps=steps)
+    assert seen[0]["clock"] is clock
+    info_sources.board_prices(settings(tmp_path), now_utc=NOW)
+    assert seen[1]["clock"]() == NOW
+
+
 def provider_fixture(monkeypatch):
     """The real price service over a provider that records calls and returns nothing."""
     calls = []

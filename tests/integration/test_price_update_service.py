@@ -2,8 +2,10 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
+import pandas as pd
 import pytest
 
+from quant_system.backtest.workflow import load_feature_history
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.domain.models import DailyPrice
 from quant_system.domain.securities import SecurityLifecycleEvent
@@ -674,3 +676,119 @@ def test_backfill_flag_and_adapter_5_source_version_together(tmp_path) -> None:
         ).fetchall()
     assert rows and all(v.endswith("/adapter-5") for v, _ in rows)
     assert all("historical_backfill" in flags for _, flags in rows)
+
+
+class Arrival:
+    """A clock that only moves while the provider call is in flight."""
+
+    def __init__(self, start: datetime, arrives: datetime) -> None:
+        self.now, self.arrives = start, arrives
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+class SlowProvider(FakeProvider):
+    def __init__(self, result, clock: Arrival) -> None:
+        super().__init__(result)
+        self.clock = clock
+
+    def fetch_daily(self, symbols, *, start, end_exclusive):
+        self.clock.now = self.clock.arrives
+        return super().fetch_daily(symbols, start=start, end_exclusive=end_exclusive)
+
+
+def test_revision_is_available_only_from_the_time_it_arrived(tmp_path) -> None:
+    repository = ParquetRepository(tmp_path)
+    old, new = date(2026, 6, 26), date(2026, 6, 29)
+    seed_price(repository, "AAPL", old)
+    arrives = NOW + timedelta(minutes=2)
+    clock = Arrival(NOW, arrives)
+    provider = SlowProvider(
+        ProviderBatchResult(
+            bars=(provider_bar("AAPL", old, 110.0), provider_bar("AAPL", new, 111.0))
+        ),
+        clock,
+    )
+
+    report, _ = service(tmp_path, repository, provider, core_symbols=()).run(
+        ("AAPL",), now_utc=NOW, clock=clock
+    )
+
+    assert report.started_at_utc == NOW and report.rows_written == 2
+    with DuckDBAnalytics(tmp_path / "db" / "a.duckdb", repository.daily_prices_root) as analytics:
+        analytics.refresh_views()
+
+        def closes(cutoff):
+            frame = analytics.query_price_versions(
+                ("AAPL",), start_date=old, end_date=old, cutoff_utc=cutoff
+            )
+            return frame["close"].tolist()
+
+        assert closes(NOW + timedelta(minutes=1)) == [101.0]
+        assert closes(arrives) == [101.0, 110.0]
+        written = analytics.query_price_versions(
+            ("AAPL",), start_date=old, end_date=new, cutoff_utc=arrives
+        )
+    written = written[written["source"] == "fake"].set_index("session_date_ny")
+    assert (written["fetched_at_utc"] == arrives).all()
+    # A normal new bar keeps its nominal availability.
+    nominal = NyseSessionClock().available_at_utc(new)
+    assert written["available_at_utc"].max() == arrives
+    assert written["available_at_utc"].min() == nominal
+
+
+def _winter_features(root, start: datetime, arrives: datetime, end: date):
+    """Revise the session before `end` in a run that starts and arrives at the given times."""
+    repository = ParquetRepository(root)
+    sessions = (date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 7), date(2026, 1, 8))
+    for symbol in ("AAPL", "QQQ", "SPY"):
+        for session in sessions:
+            seed_price(repository, symbol, session)
+    clock = Arrival(start, arrives)
+    provider = SlowProvider(
+        ProviderBatchResult(bars=(provider_bar("AAPL", date(2026, 1, 7), 110.0),)), clock
+    )
+    service(root, repository, provider, core_symbols=()).run(
+        ("AAPL",), now_utc=start, clock=clock, full_refresh=True
+    )
+    frame = load_feature_history(
+        repository=repository,
+        database_path=root / "db" / "features.duckdb",
+        symbols=("AAPL",),
+        benchmark_symbol="QQQ",
+        start=sessions[0],
+        end=end,
+    )
+    return frame.drop(
+        columns=["fetched_at_utc", "available_at_utc", "ingestion_run_id", "filename"],
+        errors="ignore",
+    ).reset_index(drop=True)
+
+
+def _previous_close(frame) -> float:
+    """The revised 01-07 close as the 01-08 decision sees it."""
+    day = frame["session_date_ny"].astype(str).str.startswith("2026-01-08")
+    return float(frame.loc[day & (frame["symbol"] == "AAPL"), "previous_close"].iloc[0])
+
+
+def test_scan_is_unchanged_unless_a_cutoff_lies_between_start_and_arrival(tmp_path) -> None:
+    end = date(2026, 1, 8)
+    cutoff = datetime(2026, 1, 8, 21, 30, tzinfo=UTC)
+    assert NyseSessionClock().available_at_utc(end) == cutoff
+    two = timedelta(minutes=2)
+    # Normal run at close + 60: stamping on arrival changes nothing.
+    start = cutoff + timedelta(minutes=30)
+    at_start = _winter_features(tmp_path / "a", start, start, end)
+    on_arrival = _winter_features(tmp_path / "b", start, start + two, end)
+    pd.testing.assert_frame_equal(at_start, on_arrival)
+    # Both times before the cutoff: the revision is visible either way.
+    start = cutoff - timedelta(minutes=10)
+    at_start = _winter_features(tmp_path / "c", start, start, end)
+    on_arrival = _winter_features(tmp_path / "d", start, start + two, end)
+    pd.testing.assert_frame_equal(at_start, on_arrival)
+    assert _previous_close(on_arrival) == 110.0
+    # Started 21:29, arrived 21:31: the 21:30 scan must read the old version.
+    start, arrives = cutoff - timedelta(minutes=1), cutoff + timedelta(minutes=1)
+    assert _previous_close(_winter_features(tmp_path / "e", start, start, end)) == 110.0
+    assert _previous_close(_winter_features(tmp_path / "f", start, arrives, end)) == 101.0

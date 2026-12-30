@@ -381,3 +381,21 @@ def test_invalid_end_rejected_before_any_fetch(tmp_path, end, match) -> None:
     with pytest.raises(ValueError, match=match):
         create_price_snapshot(svc, ALL, start=START, end=end, now_utc=NOW, run_id=RUN)
     assert not svc.provider.calls
+
+
+def test_bars_and_manifest_carry_the_arrival_time(tmp_path) -> None:
+    _repository, svc = make(tmp_path)
+    arrives = NOW + timedelta(minutes=2)
+    now = [NOW]
+    fetch = svc.provider.fetch_daily
+
+    def slow(*args, **kwargs):
+        now[0] = arrives
+        return fetch(*args, **kwargs)
+
+    svc.provider.fetch_daily = slow
+    _d, manifest = create_price_snapshot(
+        svc, ALL, start=START, now_utc=NOW, run_id=RUN, clock=lambda: now[0]
+    )
+    assert manifest["fetched_at"] == arrives.isoformat()
+    assert (read(tmp_path)["fetched_at_utc"] == pd.Timestamp(arrives)).all()

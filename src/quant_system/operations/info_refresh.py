@@ -80,6 +80,7 @@ def _board_prices(context: InfoContext) -> dict[str, Any]:
         context.settings,
         now_utc=context.clock(),
         symbols=tuple(context.previous.get("failed") or ()) or None,  # retry failures only
+        clock=context.clock,
     )
 
 
