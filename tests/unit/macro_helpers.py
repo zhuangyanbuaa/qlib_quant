@@ -43,5 +43,5 @@ def make_adapter(transport=None, **kwargs) -> FredAdapter:
 
 def fetch(fetched_at, transport=None, series=CPI):
     run_id = uuid4()
-    result = make_adapter(transport).fetch_series(series, fetched_at_utc=fetched_at, run_id=run_id)
+    result = make_adapter(transport).fetch_series(series, clock=lambda: fetched_at, run_id=run_id)
     return run_id, result

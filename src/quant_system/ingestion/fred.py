@@ -33,9 +33,9 @@ from quant_system.ingestion.reliability import ProviderGuard
 FRED_BASE_URL = "https://api.stlouisfed.org/fred"
 SERIES_OBSERVATIONS_PATH = "/series/observations"
 FRED_SOURCE = "fred"
-FRED_SOURCE_VERSION = "fred-alfred-v1"
+FRED_SOURCE_VERSION = "fred-alfred-v2"
 RELEASE_DATES_PATH = "/release/dates"
-FRED_RELEASE_SOURCE_VERSION = "fred-release-dates-v1"
+FRED_RELEASE_SOURCE_VERSION = "fred-release-dates-v2"
 RELEASE_DATES_MAX_LIMIT = 10000
 REALTIME_START_ALL = "1776-07-04"
 REALTIME_END_OPEN = "9999-12-31"
@@ -181,13 +181,10 @@ class FredAdapter:
         self,
         series: MacroSeriesConfig,
         *,
-        fetched_at_utc: datetime,
+        clock: Callable[[], datetime],
         run_id: UUID,
     ) -> FredFetchResult:
         """Fetch every page, then build records; raises before returning partial data."""
-        if fetched_at_utc.utcoffset() is None:
-            raise ValueError("fetched_at_utc must be timezone-aware")
-        fetched_at_utc = fetched_at_utc.astimezone(UTC)
         rows: list[dict[str, object]] = []
         offset = 0
         pages = 0
@@ -214,19 +211,17 @@ class FredAdapter:
                 break
             if not isinstance(count, int) and len(page) < self.page_limit:
                 break
+        fetched_at_utc = clock().astimezone(UTC)  # after the last page arrived
         return self._build(series, rows, fetched_at_utc, run_id, pages)
 
     def fetch_release_dates(
         self,
         release: MacroReleaseConfig,
         *,
-        fetched_at_utc: datetime,
+        clock: Callable[[], datetime],
         run_id: UUID,
     ) -> FredReleaseSnapshot:
         """Fetch every page of a release's dates, then build the snapshot (all or nothing)."""
-        if fetched_at_utc.utcoffset() is None:
-            raise ValueError("fetched_at_utc must be timezone-aware")
-        fetched_at_utc = fetched_at_utc.astimezone(UTC)
         limit = min(self.page_limit, RELEASE_DATES_MAX_LIMIT)
         rows: list[dict[str, object]] = []
         offset = 0
@@ -255,6 +250,7 @@ class FredAdapter:
                 break
             if not isinstance(count, int) and len(page) < limit:
                 break
+        fetched_at_utc = clock().astimezone(UTC)  # after the last page arrived
         flags = ("inferred",)
         dates: dict[date, MacroReleaseDate] = {}
         for row in rows:

@@ -38,7 +38,7 @@ def test_request_shape_and_paging() -> None:
     calls = []
     adapter = CftcCotAdapter(page_limit=3, transport=fixture_transport(calls))
     pages = list(
-        adapter.iter_pages(since=date(2016, 12, 20), fetched_at_utc=FETCHED, run_id=uuid4())
+        adapter.iter_pages(since=date(2016, 12, 20), clock=lambda: FETCHED, run_id=uuid4())
     )
     assert [len(p.observations) for p in pages] == [9, 3]  # 3 rows x 3 series, then 1 row
     url, first = calls[0]
@@ -53,7 +53,7 @@ def test_request_shape_and_paging() -> None:
 
 def test_series_values_and_metadata() -> None:
     adapter = CftcCotAdapter(transport=fixture_transport([]))
-    (page,) = adapter.iter_pages(since=date(2026, 1, 1), fetched_at_utc=FETCHED, run_id=uuid4())
+    (page,) = adapter.iter_pages(since=date(2026, 1, 1), clock=lambda: FETCHED, run_id=uuid4())
     got = {(o.series_id, o.observation_date): o for o in page.observations}
     d = date(2026, 12, 15)
     assert got["COT_ES_LEV_NET", d].value == -80000
@@ -64,19 +64,19 @@ def test_series_values_and_metadata() -> None:
     assert got["COT_VIX_AM_NET", d].value == 22000
     assert len(got) == 12
     sample = got["COT_ES_LEV_NET", d]
-    assert (sample.source, sample.source_version) == ("cftc", "cftc-cot-tff-v1")
+    assert (sample.source, sample.source_version) == ("cftc", "cftc-cot-tff-v2")
     assert sample.available_at_utc == sample.fetched_at_utc == FETCHED
 
 
 def test_future_report_date_skipped_and_bad_row_rejected() -> None:
     future = dict(FIXTURE[0], report_date_as_yyyy_mm_dd="2026-12-22T00:00:00.000")
     adapter = CftcCotAdapter(transport=lambda *a: [future, FIXTURE[1]])
-    (page,) = adapter.iter_pages(since=date(2026, 1, 1), fetched_at_utc=FETCHED, run_id=uuid4())
+    (page,) = adapter.iter_pages(since=date(2026, 1, 1), clock=lambda: FETCHED, run_id=uuid4())
     assert page.skipped_future == 1 and len(page.observations) == 3
     broken = {k: v for k, v in FIXTURE[0].items() if k != "open_interest_all"}
     with pytest.raises(ProviderError):
         list(CftcCotAdapter(transport=lambda *a: [broken]).iter_pages(
-            since=date(2026, 1, 1), fetched_at_utc=FETCHED, run_id=uuid4()))
+            since=date(2026, 1, 1), clock=lambda: FETCHED, run_id=uuid4()))
 
 
 def test_resume_and_config() -> None:
@@ -93,7 +93,7 @@ def _store(tmp_path, fetched):
     repo = ParquetRepository(tmp_path / "data")
     adapter = CftcCotAdapter(transport=fixture_transport([]))
     run_id = uuid4()
-    for page in adapter.iter_pages(since=date(2026, 1, 1), fetched_at_utc=fetched, run_id=run_id):
+    for page in adapter.iter_pages(since=date(2026, 1, 1), clock=lambda: fetched, run_id=run_id):
         repo.write_survey_observations(page.observations, run_id=run_id, batch_id=f"p{page.page}")
     return repo
 

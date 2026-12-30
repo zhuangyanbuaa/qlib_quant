@@ -30,7 +30,7 @@ from quant_system.ingestion.config import RetrySettings
 from quant_system.ingestion.reliability import ProviderGuard
 
 COT_SOURCE = "cftc"
-COT_SOURCE_VERSION = "cftc-cot-tff-v1"
+COT_SOURCE_VERSION = "cftc-cot-tff-v2"
 COT_URL = "https://publicreporting.cftc.gov/resource/gpe5-46if.json"
 COT_CONTRACTS = {"13874A": "ES", "1170E1": "VIX"}
 DATE_FIELD = "report_date_as_yyyy_mm_dd"
@@ -109,12 +109,9 @@ class CftcCotAdapter:
         self._transport = transport or _json_get
 
     def iter_pages(
-        self, *, since: date, fetched_at_utc: datetime, run_id: UUID
+        self, *, since: date, clock: Callable[[], datetime], run_id: UUID
     ) -> Iterator[CotPage]:
         """Yield parsed pages; raises on the first failure (earlier pages stay valid)."""
-        if fetched_at_utc.utcoffset() is None:
-            raise ValueError("fetched_at_utc must be timezone-aware")
-        fetched_at_utc = fetched_at_utc.astimezone(UTC)
         codes = ", ".join(f"'{code}'" for code in COT_CONTRACTS)
         where = (
             f"{CODE_FIELD} in ({codes}) AND "
@@ -130,6 +127,7 @@ class CftcCotAdapter:
                 "$offset": str(offset),
             }
             rows = self._request(params)
+            fetched_at_utc = clock().astimezone(UTC)  # when this page arrived
             page_number += 1
             observations: list[SurveyObservation] = []
             skipped = 0

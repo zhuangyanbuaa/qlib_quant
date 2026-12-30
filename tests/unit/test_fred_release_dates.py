@@ -35,7 +35,7 @@ PAGED = {0: "release_dates_page1.json", 2: "release_dates_page2.json"}
 
 def snapshot(transport, fetched_at):
     adapter = FredAdapter(api_key="k", page_limit=2, transport=transport)
-    return adapter.fetch_release_dates(RELEASE, fetched_at_utc=fetched_at, run_id=uuid4())
+    return adapter.fetch_release_dates(RELEASE, clock=lambda: fetched_at, run_id=uuid4())
 
 
 def test_request_path_params_and_pagination() -> None:
@@ -52,7 +52,7 @@ def test_request_path_params_and_pagination() -> None:
         date(2027, 1, 10), date(2027, 2, 10), date(2027, 3, 10)
     ]
     assert result.fetch.row_count == 3 and result.pages == 2
-    assert result.dates[0].source_version == "fred-release-dates-v1"
+    assert result.dates[0].source_version == "fred-release-dates-v2"
     assert result.dates[0].available_at_utc == T1
 
 

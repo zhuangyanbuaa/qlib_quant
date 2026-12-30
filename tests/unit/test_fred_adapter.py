@@ -85,7 +85,7 @@ def test_adapter_requires_a_key() -> None:
 def test_source_metadata() -> None:
     _, result = fetch(LATE)
     assert {(o.source, o.source_version) for o in result.observations} == {
-        ("fred", "fred-alfred-v1")
+        ("fred", "fred-alfred-v2")
     }
 
 

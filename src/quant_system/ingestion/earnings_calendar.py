@@ -32,7 +32,7 @@ from quant_system.ingestion.config import RetrySettings
 from quant_system.ingestion.reliability import ProviderGuard, RequestBudgetExceeded
 
 AV_SOURCE = "alpha_vantage"
-AV_EARNINGS_SOURCE_VERSION = "av-earnings-calendar-v1"
+AV_EARNINGS_SOURCE_VERSION = "av-earnings-calendar-v2"
 AV_ENDPOINT = "https://www.alphavantage.co/query"
 REQUIRED_COLUMNS = ("symbol", "reportDate")
 
@@ -118,12 +118,9 @@ class EarningsCalendarAdapter:
         self._transport = transport or _text_get
 
     def fetch_upcoming(
-        self, symbols: Iterable[str], *, fetched_at_utc: datetime, run_id: UUID
+        self, symbols: Iterable[str], *, clock: Callable[[], datetime], run_id: UUID
     ) -> EarningsSnapshot:
         """One request without a symbol; rows are filtered to ``symbols`` afterwards."""
-        if fetched_at_utc.utcoffset() is None:
-            raise ValueError("fetched_at_utc must be timezone-aware")
-        fetched_at_utc = fetched_at_utc.astimezone(UTC)
         wanted = {symbol.strip().upper() for symbol in symbols if symbol.strip()}
         params = {
             "function": "EARNINGS_CALENDAR",
@@ -135,6 +132,7 @@ class EarningsCalendarAdapter:
             return self._transport(AV_ENDPOINT, params, self.timeout_seconds)
 
         text = self.guard.call(call) if self.guard else call()
+        fetched_at_utc = clock().astimezone(UTC)  # when the response arrived
         provider_rows = _parse_csv(text)
         rows: dict[tuple[str, date], UpcomingEarnings] = {}
         for raw in provider_rows:

@@ -55,7 +55,7 @@ def _source(name: str) -> Callable[[InfoContext], dict[str, Any]]:
     return lambda context: getattr(info_sources, name)(context.settings, now_utc=context.clock())
 
 
-def _industry(name: str) -> Callable[[InfoContext], dict[str, Any]]:
+def _fetch(name: str) -> Callable[[InfoContext], dict[str, Any]]:
     # the clock itself: availability is stamped after the responses arrive
     return lambda context: getattr(info_sources, name)(context.settings, clock=context.clock)
 
@@ -70,9 +70,7 @@ def _options_snapshot(context: InfoContext) -> dict[str, Any]:
         )
         if not symbols:
             return {"status": "SUCCESS", "reason": "nothing_to_retry", "failed": []}
-    return info_sources.options_snapshot(
-        context.settings, now_utc=context.clock(), symbols=symbols
-    )
+    return info_sources.options_snapshot(context.settings, clock=context.clock, symbols=symbols)
 
 
 def _board_prices(context: InfoContext) -> dict[str, Any]:
@@ -88,21 +86,21 @@ def _fred_observations(context: InfoContext) -> dict[str, Any]:
     following = NyseSessionClock().next_session(context.session)
     if following.isocalendar()[:2] == context.session.isocalendar()[:2]:
         return {"status": "SKIPPED", "reason": "not_last_session_of_week"}
-    return info_sources.fred_observations(context.settings, now_utc=context.clock())
+    return info_sources.fred_observations(context.settings, clock=context.clock)
 
 
 STEPS: tuple[InfoStep, ...] = (
-    InfoStep("earnings_calendar", "fetch", _source("earnings_calendar")),
+    InfoStep("earnings_calendar", "fetch", _fetch("earnings_calendar")),
     InfoStep("options_snapshot", "fetch", _options_snapshot),
     InfoStep("board_prices", "fetch", _board_prices),
-    InfoStep("fred_release_dates", "fetch", _source("fred_release_dates")),
-    InfoStep("federal_register", "fetch", _source("federal_register")),
-    InfoStep("cftc_cot", "fetch", _source("cftc_cot")),
+    InfoStep("fred_release_dates", "fetch", _fetch("fred_release_dates")),
+    InfoStep("federal_register", "fetch", _fetch("federal_register")),
+    InfoStep("cftc_cot", "fetch", _fetch("cftc_cot")),
     InfoStep("fred_observations", "fetch", _fred_observations),
-    InfoStep("industry_twse", "fetch", _industry("industry_twse")),
-    InfoStep("industry_census", "fetch", _industry("industry_census")),
-    InfoStep("industry_epoch", "fetch", _industry("industry_epoch")),
-    InfoStep("industry_sec_xbrl", "fetch", _industry("industry_sec_xbrl")),
+    InfoStep("industry_twse", "fetch", _fetch("industry_twse")),
+    InfoStep("industry_census", "fetch", _fetch("industry_census")),
+    InfoStep("industry_epoch", "fetch", _fetch("industry_epoch")),
+    InfoStep("industry_sec_xbrl", "fetch", _fetch("industry_sec_xbrl")),
     InfoStep("sentiment_board", "boards", _source("sentiment_board")),
     InfoStep("options_board", "boards", _source("options_board")),
     InfoStep("events_calendar", "boards", _source("events_calendar")),

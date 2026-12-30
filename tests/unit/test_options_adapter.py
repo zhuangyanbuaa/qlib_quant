@@ -113,7 +113,11 @@ def make_adapter(factory=None, guard=None, settings=None, **kwargs):
 
 def run(adapter, symbols=("NVDA",), fetched=FETCH, earnings=None):
     return adapter.fetch_snapshot(
-        symbols, fetched_at_utc=fetched, run_id=uuid4(), earnings_dates=earnings
+        symbols,
+        started_at_utc=fetched,
+        clock=lambda: fetched,
+        run_id=uuid4(),
+        earnings_dates=earnings,
     )
 
 
@@ -133,7 +137,7 @@ def test_config_and_source_version() -> None:
     from importlib.metadata import version
 
     adapter = make_adapter()
-    assert adapter.version == f"yfinance-{version('yfinance')}/options-1"
+    assert adapter.version == f"yfinance-{version('yfinance')}/options-2"
     assert adapter.name == "yahoo_options"
     assert {"^VVIX", "^SKEW"} <= fetched_symbols()
 
@@ -331,7 +335,7 @@ def _read(tmp_path, cutoff, symbols=None):
 
 def snapshot_at(adapter, fetched, run_id, **kwargs):
     return adapter.fetch_snapshot(
-        ("NVDA",), fetched_at_utc=fetched, run_id=run_id, **kwargs
+        ("NVDA",), started_at_utc=fetched, clock=lambda: fetched, run_id=run_id, **kwargs
     )
 
 
@@ -381,7 +385,7 @@ def test_reader_excludes_intraday_rows_and_keeps_friday(tmp_path) -> None:
 def test_reader_symbol_filter_and_available_at(tmp_path) -> None:
     run_id = uuid4()
     snap = make_adapter().fetch_snapshot(
-        ("NVDA", "MU"), fetched_at_utc=FETCH, run_id=run_id
+        ("NVDA", "MU"), started_at_utc=FETCH, clock=lambda: FETCH, run_id=run_id
     )
     _store(tmp_path, snap, run_id)
     frame_ = _read(tmp_path, FETCH, symbols=("MU",))
