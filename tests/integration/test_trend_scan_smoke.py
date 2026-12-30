@@ -121,6 +121,72 @@ def _researched(result):
     return [s for group in result["research"] for s in group["symbols"]]
 
 
+def stepped(symbol, *steps):
+    """Flat bars at 100; each step is (sessions before the last one, price from then on)."""
+    n = len(SESSIONS)
+    out = []
+    for i, b in enumerate(b for b in bars() if b.symbol == "AAA"):
+        c = float(([100] + [price for back, price in steps if i >= n - 1 - back])[-1])
+        out.append(replace(b, symbol=symbol, open=c, high=c + 0.3, low=c - 0.3, close=c))
+    return out
+
+
+def ago(back):
+    return SESSIONS[-1 - back].date().isoformat()
+
+
+@pytest.mark.parametrize(
+    ("steps", "back"),
+    [
+        ([(5, 300)], 5),  # 3 times, with no split record
+        ([(6, 300), (4, 100)], 4),  # two bad days: the recovery is the latest break
+        ([(5, 181)], 5),
+        ([(5, 100 / 1.81)], 5),
+        ([(250, 300)], 250),  # the earliest pair inside the last 252 rows
+        ([(5, 179)], None),
+        ([(5, 100 / 1.79)], None),
+        ([(251, 300)], None),  # one row earlier
+    ],
+    ids=["3x", "two_bad_days", "up_1.81", "down_1.81", "first_pair", "up_1.79", "down_1.79",
+         "before_window"],
+)  # fmt: skip
+def test_price_break_drops_only_that_stock(tmp_path, steps, back) -> None:
+    env = store(tmp_path, [*bars(), *stepped("BBB", *steps)])
+    result = scan(env, END, symbols=("AAA", "BBB"))
+    assert result["status"] == "COMPLETED" and "AAA" in _researched(result)
+    want = {} if back is None else {"BBB": [f"price_break:BBB:{ago(back)}"]}
+    assert result["dropped"] == want
+
+
+def test_zero_price_bar_is_not_a_price_break(triggered, monkeypatch) -> None:
+    def with_zero_bar(**kwargs):  # ingestion rejects a zero price, so it is put in after the load
+        features = load_feature_history(**kwargs)
+        day = features["session_date_ny"] == pd.Timestamp(SESSIONS[-6])
+        bad = day & features["symbol"].isin(("AAA", "QQQ"))
+        features.loc[bad, ["open", "high", "low", "close"]] = 0.0
+        return features
+
+    monkeypatch.setattr(trend_scan, "load_feature_history", with_zero_bar)
+    result = scan(triggered[0], END, symbols=("AAA",))
+    assert result["status"] == "COMPLETED" and result["dropped"] == {}
+
+
+def test_sector_etf_price_break_drops_its_stocks(tmp_path) -> None:
+    nvda = [replace(b, symbol="NVDA") for b in bars() if b.symbol == "AAA"]  # signal ETF: SOXX
+    env = store(tmp_path, [*bars(), *nvda, *stepped("SOXX", (5, 300))])
+    result = scan(env, END, symbols=("AAA", "NVDA"))
+    assert result["status"] == "COMPLETED"
+    assert result["dropped"] == {"NVDA": [f"price_break:SOXX:{ago(5)}"]}
+
+
+def test_index_price_break_blocks_the_scan(tmp_path) -> None:
+    rows = [b for b in bars() if b.symbol != "QQQ"]
+    result = scan(store(tmp_path, [*rows, *stepped("QQQ", (5, 300))]), END)
+    assert result["status"] == "BLOCKED"
+    assert result["blocked_reasons"] == [f"price_break:QQQ:{ago(5)}"]
+    assert not result["entries"] and not result["research"]
+
+
 def signals(path):
     with OperationsRegistry(path) as registry:
         return registry.signal_log(strategy="trend_pullback")

@@ -17,8 +17,9 @@ from quant_system.backtest.workflow import load_feature_history
 from quant_system.decision.labels import INDEX_PRODUCTS
 from quant_system.decision.panic_scan import _mixed_basis, _num, _valid_today, daily_stock_themes
 from quant_system.decision.portfolio_risk import leverage_map, load_risk_limits
+from quant_system.decision.watchlist import latest_price_break
 from quant_system.domain.clocks import NyseSessionClock
-from quant_system.quality.prices import PriceDataBlocked, critical_symbols
+from quant_system.quality.prices import PriceDataBlocked, critical_symbols, price_quality_mask
 from quant_system.settings import PROJECT_ROOT
 from quant_system.storage.sqlite import OperationsRegistry
 from quant_system.strategy import daily_loop
@@ -139,8 +140,16 @@ def run_trend_scan(
     # the whole loaded window (warmup included) feeds the indicators, so all of it must agree
     loaded = _clock.calendar.sessions_in_range(features["session_date_ny"].min(), as_of)
     mixed = _mixed_basis(features, as_of, lookback_sessions=len(loaded))
+    # shortcut: only an overnight 1.8x step in the last 252 rows is seen (not a 3:2 split), and a
+    # real one blocks the symbol until it leaves them; corporate-action data would be the upgrade.
+    usable = features[price_quality_mask(features)]  # loaded up to as_of only
+    breaks = {
+        symbol: f"price_break:{symbol}:{day}"
+        for symbol, rows in usable.sort_values("session_date_ny").groupby("symbol")
+        if (day := latest_price_break(rows))
+    }
     reasons = [f"critical_price_unavailable:{s}" for s in critical if not ok_today.get(s)]
-    reasons += [mixed[s] for s in critical if s in mixed]
+    reasons += [found[s] for found in (mixed, breaks) for s in critical if s in found]
     if reasons:
         scan["blocked_reasons"] = reasons
         return scan
@@ -148,7 +157,7 @@ def run_trend_scan(
     for symbol in universe:
         names = dict.fromkeys((symbol, signal_etf[symbol]))
         why = [f"price_unavailable:{n}" for n in names if not ok_today.get(n)]
-        why += [mixed[n] for n in names if n in mixed]
+        why += [found[n] for found in (mixed, breaks) for n in names if n in found]
         if why:
             scan["dropped"][symbol] = why
         else:
