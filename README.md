@@ -53,6 +53,13 @@ uv run ruff check .
 uv run quant --help
 ```
 
+GitHub Actions runs ruff and the full test suite on every pull request. To run ruff
+before each push as well, enable the hook once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
 ## Daily manual workflow
 
 After the initial data backfill, the normal daily entry point is:
