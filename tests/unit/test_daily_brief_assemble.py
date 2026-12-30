@@ -12,7 +12,10 @@ assemble = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(assemble)
 
 MD = "# Risk\n\n| a | b |\n1.5%\n"
-PREDS = [{"symbol": s, "claim": "up", "horizon": "5d"} for s in ("QQQ", "SPY", "SOXX")]
+CHECK = {"start": "2026-11-23", "end": "2026-11-27", "mode": "all", "conditions": [["<", 1.5]]}
+PREDS = [
+    {"symbol": s, "claim": "up", "horizon": "5d", "check": CHECK} for s in ("QQQ", "SPY", "SOXX")
+]
 
 
 def setup(tmp_path, preds=PREDS, md=MD, session="2026-11-20", run_id="r1"):
@@ -56,8 +59,10 @@ def test_normal_path_is_idempotent(tmp_path):
         "symbol",
         "claim",
         "horizon",
+        "check",
         "created_at",
     }
+    assert rows[0]["check"] == CHECK
     assert not (briefs / ".tmp" / "2026-11-20").exists()
 
 
@@ -76,6 +81,31 @@ def test_verify_detects_altered_missing_or_duplicated_line():
         PREDS + PREDS[:1],
         [{**PREDS[0], "claim": ""}, *PREDS[1:]],
         [{"symbol": "A"}, *PREDS[1:]],
+        [{k: v for k, v in PREDS[0].items() if k != "check"}, *PREDS[1:]],
+        *(
+            [{**PREDS[0], "check": {**CHECK, **bad}}, *PREDS[1:]]
+            for bad in (
+                {"start": "2026-11-20"},
+                {"start": "2026-11-26"},
+                {"end": "3000-01-03"},
+                {"end": 20261127},
+                {"end": "20261127"},
+                {"mode": "some"},
+                {"extra": 1},
+                {"conditions": []},
+                {"conditions": [["==", 1]]},
+                {"conditions": [["<", True]]},
+                {"conditions": [["<", float("nan")]]},
+                {"conditions": [["<", 0]]},
+            )
+        ),
+        [
+            {
+                **PREDS[0],
+                "check": {"end": "2026-11-27", "mode": "relative", "versus": "QQQ", "op": "<"},
+            },
+            *PREDS[1:],
+        ],
     ],
 )
 def test_bad_preds_write_nothing(tmp_path, preds):

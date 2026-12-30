@@ -1014,6 +1014,7 @@ T+30/T+60 盘中确认视为通过。因此执行保持 no-fill，完整策略�
 `QUANT_PORTFOLIO_CASH` 与 `QUANT_PORTFOLIO_CASH_AS_OF`，并在
 `configs/portfolio/risk_limits.yaml` 配置风险限额。输出 `data/reports/briefs/<session>.md` 和追加的
 `data/reports/briefs/predictions.jsonl`；数字只来自 `portfolio_risk.md`。
+用 `uv run python .claude/skills/daily-brief/score.py` 按本地价格核对到期预测（只读，不影响任何规则）。
 
 ## 组合回测 routed
 
