@@ -175,7 +175,7 @@ TEXT = {
     "trail": "移动止盈", "leveraged": "杠杆产品", "cash": "现金类",
     "failure_fraction_exceeded": "抓取失败比例超限", "critical_price_not_current": "关键价格不是最新",
     "critical_price_unreliable": "关键价格不可靠", "position_price_unreliable": "持仓价格不可靠",
-    "split_basis_mismatch": "拆股口径不一致", "portfolio_cash_not_configured": "未配置现金",
+    "split_basis_mismatch": "拆股口径不一致", "price_break": "价格断层", "portfolio_cash_not_configured": "未配置现金",
     "portfolio_cash_not_finite": "现金数值无效", "non_positive_equity": "权益不为正",
     "max_underlying_exposure_pct": "单一正股敞口上限", "max_leveraged_product_pct": "杠杆产品占比上限",
     "max_single_position_pct": "单一持仓占比上限", "min_cash_pct": "最低现金占比",

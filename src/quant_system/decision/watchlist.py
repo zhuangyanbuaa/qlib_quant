@@ -120,6 +120,14 @@ def build_watchlist_rows(
     return rows
 
 
+def latest_price_break(rows: pd.DataFrame) -> str | None:
+    """Date of the last overnight break in one symbol's usable bars, sorted by session."""
+    recent = rows.tail(252)  # the rows the averages and the 52-week high use
+    step = recent["open"].astype(float) / recent["close"].astype(float).shift(1)
+    breaks = recent.loc[(step >= PRICE_BREAK_RATIO) | (1 / step >= PRICE_BREAK_RATIO)]
+    return None if breaks.empty else breaks["session_date_ny"].iloc[-1].date().isoformat()
+
+
 def _symbol_states(
     prices: pd.DataFrame, *, as_of: date, clock: NyseSessionClock
 ) -> dict[str, dict[str, Any]]:
@@ -144,13 +152,8 @@ def _symbol_states(
         # Masked bars can leave a window spanning months, so its mean / max would be wrong.
         approximate = is_approximate(str(symbol))
         gapped = {n for n in GAP_WINDOWS if _window_gap(group, n, approximate, clock)}
-        recent = group.tail(252)  # the rows the averages and the 52-week high use
-        step = recent["open"].astype(float) / recent["close"].astype(float).shift(1)
-        breaks = recent.loc[(step >= PRICE_BREAK_RATIO) | (1 / step >= PRICE_BREAK_RATIO)]
         states[str(symbol).upper()] = {
-            "price_break": (
-                None if breaks.empty else breaks["session_date_ny"].iloc[-1].date().isoformat()
-            ),
+            "price_break": latest_price_break(group),
             "last_session": last_session,
             "lag": lag,
             "closes": group["close"].astype(float).to_list(),
