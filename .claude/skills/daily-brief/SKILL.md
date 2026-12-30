@@ -84,7 +84,15 @@ CNN 不允许程序读取（接口返回 HTTP 418），所以只从公开网页�
 - `s3.md`：`## 3. 新闻、基本面、宏观`，带来源（CNN 条目、固定三条，见步骤 3）
 - `s4.md`：`## 4. 情景分析`，含 3 条可验证预测
 - `s5.md`：`## 5. 数据冲突与不确定之处`
-- `preds.json`：恰好 3 条的数组，每项含非空字符串 `symbol`、`claim`、`horizon`
+- `preds.json`：恰好 3 条的数组，每项含非空字符串 `symbol`、`claim`、`horizon`，以及供程序核对的 `check`
+
+`check` 的两种写法（键不多不少；日期是 `YYYY-MM-DD` 的纽约交易日，`start` 和 `end` 都晚于底稿 `session`，`op` 只能是 `<` `<=` `>` `>=`，阈值是正数）：
+
+- 收盘价条件：`{"start": "2026-12-30", "end": "2027-01-06", "mode": "all", "conditions": [["<", 688.98]]}`。`all` 表示区间内每个交易日收盘都满足全部条件，`any` 表示至少一个交易日满足全部条件；单日预测写 `start` 等于 `end`，用 `all`。
+- 相对强弱：`{"end": "2027-01-08", "mode": "relative", "versus": "QQQ", "op": "<"}`。从 `session` 收盘到 `end` 收盘，`symbol` 的涨跌幅与 `versus`（不得等于 `symbol`）相比满足 `op`。
+
+`claim` 的文字必须和 `check` 意思一致，阈值取自底稿。
+`symbol` 和 `versus` 只能用底稿里的代码或 SPY/QQQ/SOXX，且写简报时窗口首个交易日必须还没开盘。
 
 然后运行（第 2 节由脚本原样拼接 `portfolio_risk.md` 并校验，随后追加预测到 `data/reports/briefs/predictions.jsonl`，该 session 已有预测则不追加，并删除 `.tmp/<session>/` 临时部分）：
 
@@ -92,8 +100,16 @@ CNN 不允许程序读取（接口返回 HTTP 418），所以只从公开网页�
 uv run python .claude/skills/daily-brief/assemble.py <步骤 2 的 portfolio_risk.json 路径>
 ```
 
-脚本退出码非 0（缺文件、preds 不合法、`VERIFY FAILED`）→ 报告错误并停止，不要手工修补数字。成功时打印简报路径、violations 数、追加的预测条数。
+如果错误是 `preds.json` 不合法，允许按错误信息重写 `preds.json` 并重跑一次（其他部分仍在 `.tmp`），再失败才停止。其他非 0 退出码（缺文件、`VERIFY FAILED`）→ 报告错误并停止，不要手工修补数字。成功时打印简报路径、violations 数、追加的预测条数。
+
+## 步骤 5：核对到期预测
+
+```bash
+uv run python .claude/skills/daily-brief/score.py
+```
+
+只读，用本地价格判定到期的预测。失败只报告，不影响已写好的简报。
 
 ## 结尾回报
 
-告诉调用者：简报路径、violations 条数、追加的预测条数（均取自脚本输出）。
+告诉调用者：简报路径、violations 条数、追加的预测条数，以及步骤 5 的汇总行（均取自脚本输出）。

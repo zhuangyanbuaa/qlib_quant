@@ -1,12 +1,16 @@
 """Assemble the daily brief, verify the risk worksheet is verbatim, append predictions."""
 
 import json
+import math
 import re
 import shutil
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
+from quant_system.domain.clocks import NyseSessionClock
+
+OPS = ("<", "<=", ">", ">=")
 BRIEFS = Path("data/reports/briefs")
 PARTS = ("s1.md", "s3.md", "s4.md", "s5.md", "preds.json")
 # The dashboard finds the news by these exact line starts.
@@ -18,7 +22,53 @@ def fail(message: str, code: int = 2) -> None:
     raise SystemExit(code)
 
 
-def validate_preds(path: Path) -> list[dict[str, str]]:
+def validate_check(check: object, *, session: str, symbol: str) -> None:
+    if not isinstance(check, dict) or check.get("mode") not in ("all", "any", "relative"):
+        raise ValueError("check must be an object with mode all, any or relative")
+    relative = check["mode"] == "relative"
+    keys = {"end", "mode", "versus", "op"} if relative else {"start", "end", "mode", "conditions"}
+    if set(check) != keys:
+        raise ValueError(f"check keys must be exactly {sorted(keys)}")
+    calendar = NyseSessionClock().calendar
+
+    def session_day(name: str, text: str) -> date:
+        day = date.fromisoformat(text)
+        # The calendar raises OverflowError, not ValueError, for far-off years.
+        in_range = calendar.first_session.date() <= day <= calendar.last_session.date()
+        if not in_range or not calendar.is_session(text):
+            raise ValueError(f"{name} {text} is not an NYSE session")
+        return day
+
+    days = {}
+    for key in keys & {"start", "end"}:
+        text = check[key]
+        if not isinstance(text, str) or date.fromisoformat(text).isoformat() != text:
+            raise ValueError(f"check {key} must be a YYYY-MM-DD string")
+        days[key] = session_day(f"check {key}", text)
+    base = session_day("session", session)
+    if relative:
+        versus = check["versus"]
+        if days["end"] <= base:
+            raise ValueError("check end must be after the session")
+        if not isinstance(versus, str) or not versus.strip() or versus == symbol:
+            raise ValueError("check versus must be another symbol")
+        if check["op"] not in OPS:
+            raise ValueError(f"check op must be one of {OPS}")
+        return
+    if not base < days["start"] <= days["end"]:
+        raise ValueError("check needs session < start <= end")
+    conditions = check["conditions"]
+    if not isinstance(conditions, list) or not conditions:
+        raise ValueError("check conditions must be a non-empty list")
+    for item in conditions:
+        if not isinstance(item, list) or len(item) != 2 or item[0] not in OPS:
+            raise ValueError(f"check condition must be [op, threshold] with op in {OPS}")
+        value = item[1]
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError("check threshold must be a finite positive number")
+
+
+def validate_preds(path: Path, session: str) -> list[dict]:
     try:
         preds = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as error:
@@ -30,6 +80,10 @@ def validate_preds(path: Path) -> list[dict[str, str]]:
             value = pred.get(key) if isinstance(pred, dict) else None
             if not isinstance(value, str) or not value.strip():
                 fail(f"preds.json entry needs non-empty string {key}")
+        try:
+            validate_check(pred.get("check"), session=session, symbol=pred["symbol"])
+        except ValueError as error:
+            fail(f"preds.json entry {pred['symbol']}: {error}")
     return preds
 
 
@@ -52,7 +106,7 @@ def assemble(json_path: Path, briefs: Path = BRIEFS) -> tuple[Path, int, int]:
     missing = [name for name in PARTS if not (parts_dir / name).is_file()]
     if missing:
         fail(f"missing parts in {parts_dir}: {', '.join(missing)}")
-    preds = validate_preds(parts_dir / "preds.json")
+    preds = validate_preds(parts_dir / "preds.json", session)
     s1, s3, s4, s5 = ((parts_dir / name).read_text(encoding="utf-8") for name in PARTS[:4])
     lines = s3.strip().splitlines()
     if not lines or not lines[0].startswith("## 3."):
@@ -92,6 +146,7 @@ def assemble(json_path: Path, briefs: Path = BRIEFS) -> tuple[Path, int, int]:
                 "symbol": pred["symbol"],
                 "claim": pred["claim"],
                 "horizon": pred["horizon"],
+                "check": pred["check"],
                 "created_at": now,
             }
             for pred in preds
