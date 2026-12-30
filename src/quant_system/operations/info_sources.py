@@ -382,7 +382,11 @@ def board_price_symbols() -> tuple[str, ...]:
 
 
 def board_prices(
-    settings, *, now_utc: datetime | None = None, symbols: tuple[str, ...] | None = None
+    settings,
+    *,
+    now_utc: datetime | None = None,
+    symbols: tuple[str, ...] | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     """Update board symbols in the canonical daily-price layer (no core symbols).
 
@@ -394,7 +398,11 @@ def board_prices(
         update={"core_symbols": ()}
     )
     service = build_price_service(settings, config, repository)
-    report, path = service.run(symbols or board_price_symbols(), now_utc=now, run_id=uuid4())
+    if clock is None:  # an injected time is a fixed clock
+        clock = (lambda: datetime.now(UTC)) if now_utc is None else (lambda: now)
+    report, path = service.run(
+        symbols or board_price_symbols(), now_utc=now, run_id=uuid4(), clock=clock
+    )
     payload = report.to_dict()
     report_status = payload.get("status")
     failed = sorted(payload.get("failed_symbols") or ())

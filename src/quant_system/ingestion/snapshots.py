@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -33,10 +34,12 @@ def create_price_snapshot(
     end: date | None = None,
     now_utc: datetime | None = None,
     run_id: UUID | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> tuple[Path, dict[str, object]]:
     """Reuse the update service's provider, guard and record rules; write every bar."""
     calls_before = service.guard.attempts_used
     started_at = service._normalize_now(now_utc)
+    arrival = service._arrival_clock(now_utc, clock)
     run_id = run_id or uuid4()
     requested = tuple(sorted({s.strip().upper() for s in symbols if s.strip()}))
     if not requested:
@@ -52,6 +55,7 @@ def create_price_snapshot(
         raise ValueError("start is later than end")
     batches = service._build_batches(requested, {}, dict.fromkeys(requested, start))
     results, failed = service._fetch_batches(batches, end)
+    fetched_at = arrival()
     warnings: dict[str, str] = {}
     empty: set[str] = set()
     bars = []
@@ -67,6 +71,7 @@ def create_price_snapshot(
         expected_session=end,
         resolver=LifecycleResolver.from_repository(service.repository),
         started_at=started_at,
+        fetched_at=fetched_at,
         run_id=run_id,
         warnings=warnings,
         rejected=rejected,
@@ -107,7 +112,7 @@ def create_price_snapshot(
         "end": end.isoformat(),
         "provider": service.provider.name,
         "provider_version": service.provider.version,
-        "fetched_at": started_at.astimezone(UTC).isoformat(),
+        "fetched_at": fetched_at.astimezone(UTC).isoformat(),
         "warnings": dict(sorted(warnings.items())),
         "failed_symbols": dict(sorted(failed.items())),
         "empty_symbols": sorted(empty),

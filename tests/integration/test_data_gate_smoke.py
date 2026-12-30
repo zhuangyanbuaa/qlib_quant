@@ -213,3 +213,24 @@ def test_incomplete_snapshot_is_blocked(tmp_path, monkeypatch, missing) -> None:
     payload = json.loads(result.output)
     assert payload["status"] == "BLOCKED" and missing in payload["blocked_reasons"][0]
     assert not (tmp_path / "reports" / "data_gate").exists()
+
+
+def test_gate_sees_raw_versions_fetched_while_the_snapshot_was_in_flight(
+    tmp_path, monkeypatch
+) -> None:
+    repository = ParquetRepository(tmp_path)
+    write_raw(repository, BARS, NOW + timedelta(minutes=1))
+    svc = service(tmp_path, repository, Provider(), core_symbols=("QQQ", "SPY"))
+    create_price_snapshot(
+        svc,
+        SYMBOLS,
+        start=SESSIONS[0],
+        now_utc=NOW,
+        run_id=RUN,
+        clock=lambda: NOW + timedelta(minutes=2),
+    )
+    result = invoke(tmp_path, monkeypatch)
+    assert result.exit_code == 0, result.output
+    out = tmp_path / "reports" / "data_gate" / str(RUN)
+    report = json.loads((out / "data_gate.json").read_text())
+    assert report["seam"]["closes"]["XLK"]["common_sessions"] == len(SESSIONS)

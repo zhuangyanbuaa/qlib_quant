@@ -142,6 +142,10 @@ def run_daily_pipeline(
     if now.tzinfo is None or now.utcoffset() is None or mode not in {"live", "replay"}:
         raise ValueError("an aware time and live/replay mode are required")
     now = now.astimezone(UTC)
+
+    def arrival_clock():  # an injected time is a fixed clock
+        return datetime.now(UTC) if now_utc is None else now
+
     clock = NyseSessionClock()
     session = signal_session or clock.latest_completed_session(now)
     if not clock.calendar.is_session(session):
@@ -342,7 +346,7 @@ def run_daily_pipeline(
                                 settings, price_config, repo
                             )
                             report, path = active_price_service.run(
-                                symbols, now_utc=now, run_id=uuid4()
+                                symbols, now_utc=now, run_id=uuid4(), clock=arrival_clock
                             )
                             return report.to_dict() | {"report_path": str(path)}
 
@@ -370,7 +374,10 @@ def run_daily_pipeline(
                                 # rather than resetting its rolling-minute allowance.
                                 service.guard = active_price_service.guard
                             report, path = service.run(
-                                optional_symbols, now_utc=now, run_id=uuid4()
+                                optional_symbols,
+                                now_utc=now,
+                                run_id=uuid4(),
+                                clock=arrival_clock,
                             )
                             return report.to_dict() | {"report_path": str(path)}
 
@@ -568,7 +575,8 @@ def run_daily_pipeline(
                                 strategy_config=strategy_config,
                                 portfolio_cash=settings.portfolio_cash,
                                 portfolio_cash_as_of=settings.portfolio_cash_as_of,
-                                now=now,
+                                # stage start: sees prices that arrived during this run
+                                now=arrival_clock(),
                             )
                             path, _ = write_portfolio_risk_report(
                                 report, report_root=settings.resolved_data_dir / "reports/daily"

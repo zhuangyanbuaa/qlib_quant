@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -81,9 +82,14 @@ class PriceUpdateService:
         run_id: UUID | None = None,
         full_refresh: bool = False,
         backfill_start: date | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> tuple[PriceUpdateReport, Path]:
-        """Execute one bounded update and return its persisted quality report."""
+        """Execute one bounded update and return its persisted quality report.
+
+        `now_utc` is the run start; `clock` gives the arrival time of fetched data.
+        """
         started_at = self._normalize_now(now_utc)
+        arrival = self._arrival_clock(now_utc, clock)
         run_id = run_id or uuid4()
         provider_calls_before = self.guard.attempts_used
         requested = tuple(
@@ -179,6 +185,7 @@ class PriceUpdateService:
             },
         )
         batch_results, failed = self._fetch_batches(batches, expected_session)
+        arrived_at = arrival()
 
         warnings: dict[str, str] = {}
         empty: set[str] = set()
@@ -191,19 +198,20 @@ class PriceUpdateService:
 
         rejected_lifecycle_rows: dict[str, int] = {}
 
-        def build(bars, batch_id: str) -> int:
+        def build(bars, batch_id: str, fetched_at: datetime) -> int:
             records = self._to_records(
                 bars,
                 requested=requested,
                 expected_session=expected_session,
                 resolver=resolver,
                 started_at=started_at,
+                fetched_at=fetched_at,
                 run_id=run_id,
                 warnings=warnings,
                 rejected=rejected_lifecycle_rows,
                 stored_earliest=stored_earliest,
             )
-            records = self._apply_write_rules(records, started_at)
+            records = self._apply_write_rules(records, fetched_at)
             if records:
                 written_files.extend(
                     self.repository.write_daily_prices(records, run_id=run_id, batch_id=batch_id)
@@ -211,7 +219,7 @@ class PriceUpdateService:
             return len(records)
 
         written_files: list[Path] = []
-        rows_written = build(provider_bars, "provider")
+        rows_written = build(provider_bars, "provider", arrived_at)
 
         pending = self._split_mismatches(requested, expected_session)
         if pending:
@@ -219,8 +227,9 @@ class PriceUpdateService:
             refresh_results, _failed = self._fetch_batches(
                 self._build_batches(tuple(sorted(pending)), {}, starts), expected_session
             )
+            refreshed_at = arrival()
             refresh_bars = [bar for _n, result in refresh_results for bar in result.bars]
-            rows_written += build(refresh_bars, "refresh")
+            rows_written += build(refresh_bars, "refresh", refreshed_at)
             # Failures stay out of `failed`: the next run's check re-detects and retries.
             for symbol in self._split_mismatches(tuple(pending), expected_session):
                 warnings[symbol] = ";".join(
@@ -342,7 +351,7 @@ class PriceUpdateService:
         return split_basis_mismatches(frame, as_of=expected_session, clock=self.clock)
 
     def _apply_write_rules(
-        self, records: list[DailyPrice], started_at: datetime
+        self, records: list[DailyPrice], fetched_at: datetime
     ) -> list[DailyPrice]:
         """Skip unchanged bars; write material changes as revisions available when fetched."""
         if not records:
@@ -368,7 +377,7 @@ class PriceUpdateService:
             kept.append(
                 record.model_copy(
                     update={
-                        "available_at_utc": started_at,
+                        "available_at_utc": fetched_at,
                         "quality_flags": (
                             *(f for f in record.quality_flags if f != "historical_backfill"),
                             "provider_revision",
@@ -386,6 +395,7 @@ class PriceUpdateService:
         expected_session: date,
         resolver: LifecycleResolver,
         started_at: datetime,
+        fetched_at: datetime,
         run_id: UUID,
         warnings: dict[str, str],
         rejected: dict[str, int],
@@ -419,7 +429,7 @@ class PriceUpdateService:
                     dividend=bar.dividend,
                     source=self.provider.name,
                     source_version=self.provider.version,
-                    fetched_at_utc=started_at,
+                    fetched_at_utc=fetched_at,
                     available_at_utc=available_at,
                     ingestion_run_id=run_id,
                     is_stale=False,
@@ -520,6 +530,15 @@ class PriceUpdateService:
         if failure_fraction > self.config.max_failure_fraction:
             reasons.append(f"failure_fraction_exceeded:{len(failed_or_empty)}/{len(requested)}")
         return tuple(reasons)
+
+    def _arrival_clock(
+        self, now_utc: datetime | None, clock: Callable[[], datetime] | None
+    ) -> Callable[[], datetime]:
+        """An injected `now_utc` is a fixed clock; otherwise use the real time."""
+        if clock is None:
+            fixed = None if now_utc is None else self._normalize_now(now_utc)
+            return lambda: fixed or datetime.now(UTC)
+        return lambda: self._normalize_now(clock())
 
     @staticmethod
     def _normalize_now(now_utc: datetime | None) -> datetime:
