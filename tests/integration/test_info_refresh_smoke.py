@@ -106,6 +106,8 @@ def test_info_refresh_end_to_end(tmp_path, monkeypatch) -> None:
     assert calendar["windows"]["1_month"]["rows"]
     industry = json.loads((reports / "industry" / str(SESSION) / "industry.json").read_text())
     assert "tsmc_monthly_revenue" not in industry["missing"]
+    macro = json.loads((reports / "macro" / str(SESSION) / "macro.json").read_text())
+    assert len(macro["missing"]) == 7  # the fake FRED transport returns no observations
     assert info_refresh_status(tmp_path) == {
         "session": str(SESSION),
         "status": "SUCCESS",

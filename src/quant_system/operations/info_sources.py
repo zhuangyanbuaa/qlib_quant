@@ -16,6 +16,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from quant_system.board import industry as industry_board_module
+from quant_system.board import macro as macro_board_module
 from quant_system.board import options as options_board_module
 from quant_system.board import sentiment as sentiment_board_module
 from quant_system.decision.journal import reconstruct_open_positions
@@ -574,6 +575,24 @@ def events_calendar(settings, *, now_utc: datetime | None = None) -> dict[str, A
         "warnings": payload["warnings"],
         "json": str(json_path),
         "ics": str(ics_path),
+    }
+
+
+def macro_board(settings, *, now_utc: datetime | None = None) -> dict[str, Any]:
+    """Write reports/macro/<session>/macro.json."""
+    cutoff = now_utc or datetime.now(UTC)
+    config = load_macro_source_settings(MACRO_CONFIG_PATH)
+    repository = ParquetRepository(settings.resolved_data_dir)
+    with _analytics(settings, repository) as analytics:
+        board = macro_board_module.build_board(analytics, config, cutoff=cutoff)
+    path = macro_board_module.write_board(board, settings.resolved_data_dir / "reports")
+    return {
+        "status": "SUCCESS",
+        "session": board["session"],
+        "cutoff_utc": board["cutoff_utc"],
+        "missing": board["missing"],
+        "stale": [r["key"] for r in board["series"] if r["stale"]],
+        "json": str(path),
     }
 
 

@@ -96,6 +96,7 @@ def test_macro_yaml_records_verified_values() -> None:
     releases = {s.series_id: (s.release_id, s.local_time) for s in config.series}
     assert releases == {
         "GDP": (53, time(8, 30)),
+        "CPIAUCNS": (10, time(8, 30)),
         "CPIAUCSL": (10, time(8, 30)),
         "PCEPILFE": (54, time(8, 30)),
         "PAYEMS": (50, time(8, 30)),
