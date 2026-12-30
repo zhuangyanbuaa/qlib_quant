@@ -3,10 +3,10 @@
 Cash-flow facts are year-to-date. A fact lasting one quarter is the quarter value; a longer
 cumulative one minus the previous cumulative fact with the same start gives the quarter.
 Nothing is estimated: without the previous fact there is no value. The previous fact is taken
-as known when the cumulative one was filed, so a later restatement of only one side is never
-mixed in. Between a reported and a derived quarter the newer filing wins. On one day an amendment
-(form ``.../A``) wins; accession numbers only make the order deterministic, since those of
-different filer agents do not follow time. Text is untrusted data.
+as known when the cumulative one was filed, so a later restatement of only one side (also a
+same-day amendment) is never mixed in. Between a reported and a derived quarter the newer filing
+wins. On one day an amendment (form ``.../A``) wins; accession numbers only make the order
+deterministic, since those of different filer agents do not follow time. Text is untrusted data.
 """
 
 from __future__ import annotations
@@ -90,7 +90,7 @@ def quarterly_points(facts: list[Fact], series_id: str, url: str, tag: str) -> l
             f
             for f in durations
             if f.start == fact.start
-            and f.filed <= fact.filed
+            and (f.filed, f.amended) <= (fact.filed, fact.amended)
             and _within((fact.end - f.end).days, QUARTER_DAYS)
         ]
         if not previous:
