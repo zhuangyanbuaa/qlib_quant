@@ -45,6 +45,11 @@ def cot_transport(url, params, timeout):
     return rows[offset : offset + limit]
 
 
+def squeeze_transport(url, timeout):
+    body = (FIXTURES / "squeezemetrics" / "dix.csv").read_bytes()
+    return body, len(body)
+
+
 def test_info_refresh_end_to_end(tmp_path, monkeypatch) -> None:
     write_prices(tmp_path)
     settings = Settings(
@@ -56,6 +61,7 @@ def test_info_refresh_end_to_end(tmp_path, monkeypatch) -> None:
         "build_fred_adapter": fred_transport,
         "build_federal_register_adapter": lambda url, params, timeout: page_payload(),
         "build_cftc_cot_adapter": cot_transport,
+        "build_squeezemetrics_adapter": squeeze_transport,
         "build_earnings_calendar_adapter": TextTransport(),
     }.items():
         real = getattr(factory, name)
@@ -91,7 +97,10 @@ def test_info_refresh_end_to_end(tmp_path, monkeypatch) -> None:
     sentiment = json.loads((reports / "sentiment" / str(SESSION) / "board.json").read_text())
     options = json.loads((reports / "options" / str(SESSION) / "options.json").read_text())
     calendar = json.loads((reports / "events" / str(SESSION) / "calendar.json").read_text())
-    assert len(sentiment["indicators"]) == 8
+    indicators = {r["name"]: r for r in sentiment["indicators"]}
+    assert len(indicators) == 10
+    assert indicators["gex"]["value"] == -2500000000.0
+    assert indicators["gex"]["as_of_date"] == str(SESSION) and indicators["dix"]["value"] == 0.44
     assert [r["symbol"] for r in options["rows"]] == ["NVDA"]
     assert options["rows"][0]["atm_iv"] is not None
     assert calendar["windows"]["1_month"]["rows"]

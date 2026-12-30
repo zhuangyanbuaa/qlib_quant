@@ -28,7 +28,12 @@ from quant_system.operations.info_refresh import (
     run_process,
 )
 from quant_system.operations.registry import PipelineRegistry, pipeline_lock
-from quant_system.operations.scheduling import DailySchedule, ScheduleState, load_schedule
+from quant_system.operations.scheduling import (
+    DailySchedule,
+    ScheduleState,
+    load_schedule,
+    schedule_windows,
+)
 from quant_system.operations.session_jobs import (
     run_session_job,
     session_windows,
@@ -820,3 +825,23 @@ def test_cli_accepts_only_latest_completed_session(tmp_path, monkeypatch):
         assert seen[0]["session"] == latest and seen[0]["phase"] is None
     finally:
         get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("session,due", [
+    (date(2026, 10, 30), datetime(2026, 10, 30, 22, 30, tzinfo=UTC)),  # 18:30 EDT
+    (date(2026, 11, 2), datetime(2026, 11, 2, 23, 30, tzinfo=UTC)),  # 18:30 EST
+    (date(2026, 11, 27), datetime(2026, 11, 27, 20, 30, tzinfo=UTC)),  # early close: 15:30 EST
+])  # fmt: skip
+def test_info_has_its_own_delay(session, due):
+    shipped = load_schedule(PROJECT_ROOT / "configs/operations/daily.yaml")
+    assert (shipped.after_close_minutes, shipped.info_after_close_minutes) == (60, 150)
+    config = DailySchedule(session_jobs=("info", "weekly"), info_after_close_minutes=150)
+    windows = {
+        w["kind"]: w for w in session_windows(config, due) if w["signal_session"] == session
+    }
+    assert windows["info"]["due"] == due
+    close_plus_60 = due - timedelta(minutes=90)
+    if "weekly" in windows:
+        assert windows["weekly"]["due"] == close_plus_60
+    active, _ = schedule_windows(DailySchedule(info_after_close_minutes=150), close_plus_60)
+    assert active["due"] == close_plus_60  # the daily report is not delayed

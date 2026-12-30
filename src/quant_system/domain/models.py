@@ -175,12 +175,12 @@ class FederalRegisterDocument(IngestionMetadata):
 
 
 class SurveyObservation(IngestionMetadata):
-    """One weekly positioning / survey value (COT, NAAIM, AAII); display only.
+    """One weekly or daily positioning value (COT, NAAIM, AAII, SQZME); display only.
 
     Availability is exact: ``available_at_utc`` equals the fetch / import time (D-S4b).
     """
 
-    series_id: Annotated[str, Field(pattern=r"^(COT|NAAIM|AAII)_[A-Z0-9_]+$")]
+    series_id: Annotated[str, Field(pattern=r"^(COT|NAAIM|AAII|SQZME)_[A-Z0-9_]+$")]
     observation_date: date
     value: Annotated[float, Field(allow_inf_nan=False)]
     units: NonEmptyString

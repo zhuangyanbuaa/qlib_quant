@@ -1,7 +1,7 @@
 """Raw rows carry the time the response arrived, not the time the request started."""
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -220,3 +220,19 @@ def test_options_retry_skips_stored_symbol_when_arrival_is_later(settings, monke
     steps = tuple(s for s in STEPS if s.name == "options_snapshot")
     result = run_info_phase(settings, session=SESSION, clock=lambda: clock.time, steps=steps)
     assert (result["status"], fetched) == ("SUCCESS", ["MU"])
+
+def test_squeezemetrics_is_stamped_on_arrival(settings, monkeypatch) -> None:
+    body = (FIXTURES / "squeezemetrics" / "dix.csv").read_bytes()
+    start = datetime(2027, 1, 4, 23, 30, tzinfo=UTC)
+    clock = Clock(monkeypatch, start)
+    use_transport(
+        monkeypatch,
+        "build_squeezemetrics_adapter",
+        lambda url, timeout: clock.respond((body, len(body))),
+    )
+    result = info_sources.squeezemetrics(settings, session=date(2027, 1, 4))
+    assert result["status"] == "SUCCESS", result
+    stored = ParquetRepository(settings.resolved_data_dir).read_survey_observations()
+    assert times(stored) == times(stored, "available_at_utc") == {start + STEP}
+    assert query(settings, "query_survey_observations", start + STEP / 2).empty
+    assert not query(settings, "query_survey_observations", start + STEP).empty

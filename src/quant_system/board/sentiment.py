@@ -1,4 +1,4 @@
-"""Sentiment board (D-S6): price-derived indicators plus weekly surveys, display only.
+"""Sentiment board (D-S6): price and GEX / DIX indicators plus weekly surveys, display only.
 
 Prices come from ``DuckDBAnalytics.query_price_history`` (cutoff-respecting, availability
 filtered before dedup). A missing latest-session bar is ``stale`` (as-of = last valid session),
@@ -53,7 +53,10 @@ SOURCES = {
     "soxx_spy": "daily_prices:SOXX/SPY",
     "vvix": "daily_prices:^VVIX",
     "skew": "daily_prices:^SKEW",
+    "gex": "SqueezeMetrics https://squeezemetrics.com/monitor/static/DIX.csv",
+    "dix": "SqueezeMetrics https://squeezemetrics.com/monitor/static/DIX.csv",
 }
+SQUEEZE_SERIES = {"gex": "SQZME_GEX", "dix": "SQZME_DIX"}
 LEVELS = {"vvix": "^VVIX", "skew": "^SKEW"}
 
 
@@ -122,7 +125,25 @@ def price_indicators(
             series[name] = _ratio(prices, num, den, sessions)
         for name, symbol in LEVELS.items():
             series[name] = _level(prices, symbol, sessions)
-    return [indicator_entry(name, series.get(name)) for name in SOURCES]
+    return [
+        indicator_entry(name, series.get(name)) for name in SOURCES if name not in SQUEEZE_SERIES
+    ]
+
+
+def squeeze_indicators(
+    observations: pd.DataFrame, *, sessions: pd.DatetimeIndex
+) -> list[dict[str, Any]]:
+    """GEX / DIX aligned to sessions; GEX may be negative, so nothing is filtered by sign."""
+    rows = []
+    for name, series_id in SQUEEZE_SERIES.items():
+        series = None
+        if len(observations):
+            group = observations.loc[observations["series_id"] == series_id]
+            values = group["value"].astype(float)
+            values.index = pd.to_datetime(group["observation_date"])
+            series = values.reindex(sessions)
+        rows.append(indicator_entry(name, series))
+    return rows
 
 
 def survey_entries(observations: pd.DataFrame) -> list[dict[str, Any]]:
@@ -186,11 +207,15 @@ def build_board(
     prices = analytics.query_price_history(
         symbols, start_date=start, end_date=session, cutoff_utc=cutoff
     )
+    observations = analytics.query_survey_observations(cutoff_utc=cutoff)
     return {
         "cutoff_utc": cutoff.isoformat(),
         "session": session.isoformat(),
-        "indicators": price_indicators(prices, sessions=sessions, rotation=rotation),
-        "surveys": survey_entries(analytics.query_survey_observations(cutoff_utc=cutoff)),
+        "indicators": [
+            *price_indicators(prices, sessions=sessions, rotation=rotation),
+            *squeeze_indicators(observations, sessions=sessions),
+        ],
+        "surveys": survey_entries(observations),
         "cnn_fear_greed": cnn_entry(analytics.query_market_observations(cutoff_utc=cutoff)),
     }
 

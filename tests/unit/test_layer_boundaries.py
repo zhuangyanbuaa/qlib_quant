@@ -176,6 +176,9 @@ MACRO_NAMES = (
     "ingestion.industry",
     "board.industry",
     "info_sources",
+    # GEX / DIX, display only
+    "SQZME_",
+    "ingestion.squeezemetrics",
 )
 
 

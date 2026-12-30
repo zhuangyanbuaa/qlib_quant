@@ -58,6 +58,7 @@ TEXT.update({
     "vix_term": "VIX 期限结构", "credit_ratio": "信用比率", "breadth": "市场广度",
     "xly_xlp": "可选/必需消费比", "sphb_splv": "高贝塔/低波比", "soxx_spy": "半导体/大盘比",
     "vvix": "VVIX（VIX 的波动率）", "skew": "偏斜指数",
+    "gex": "GEX 做市商 Gamma（十亿美元，估算）", "dix": "DIX 场外卖空占比（估算）",
     "COT_ES_LEV_NET": "COT 标普杠杆基金净持仓", "COT_ES_AM_NET": "COT 标普资管净持仓",
     "COT_ES_LEV_NET_PCT_OI": "COT 标普杠杆基金净持仓占比",
     "COT_VIX_LEV_NET": "COT VIX 杠杆基金净持仓", "COT_VIX_AM_NET": "COT VIX 资管净持仓",
@@ -301,11 +302,14 @@ def board_to_rows(board: dict[str, Any]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for item in board.get("indicators", []):
         flags = list(item.get("flags", []))
+        value = item.get("value")
+        if item.get("name") == "gex" and value is not None:
+            value = round(value / 1e9, 2)  # board.json keeps dollars
         rows.append(
             {
                 "kind": "indicator",
                 "name": item.get("name"),
-                "value": item.get("value"),
+                "value": value,
                 "as_of": item.get("as_of_date"),
                 "percentile": item.get("percentile_5y"),
                 "extreme": "EXTREME" if item.get("extreme") else "",
@@ -545,6 +549,10 @@ def _render_sentiment(data_root: Path) -> None:
     path = data_root / "reports" / "sentiment" / selected / "board.json"
     board = json.loads(path.read_text(encoding="utf-8"))
     st.caption(f"数据截止 {board.get('cutoff_utc')}；仅供显示，没有规则读取这个看板。")
+    st.caption(
+        "GEX 低或为负时，未来几天波动往往更大，不代表涨跌方向；DIX 只供参考。"
+        "来源：[SqueezeMetrics](https://squeezemetrics.com/monitor/static/DIX.csv)。"
+    )
     rows = board_to_rows(board)
     if rows:
         _table(rows)

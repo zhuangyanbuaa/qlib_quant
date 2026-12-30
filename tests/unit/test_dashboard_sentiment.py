@@ -139,3 +139,9 @@ def test_apptest_options_tab_with_only_options_report(tmp_path, monkeypatch) -> 
     assert [t.label for t in app.tabs] == ["期权"]
     assert app.selectbox(key="options_session").value == "2026-12-18"
     assert len(app.dataframe) == 1
+
+
+def test_gex_is_shown_in_billions_and_the_board_keeps_dollars() -> None:
+    item = {"name": "gex", "value": -2_345_000_000.0, "flags": []}
+    assert board_to_rows({"indicators": [item]})[0]["value"] == -2.35
+    assert item["value"] == -2_345_000_000.0

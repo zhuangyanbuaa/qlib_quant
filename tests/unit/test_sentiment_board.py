@@ -76,18 +76,20 @@ def by_name(result):
     return {r["name"]: r for r in result["indicators"]}
 
 
-def test_eight_indicators_and_hand_computed_percentiles(tmp_path) -> None:
+def test_price_indicators_and_hand_computed_percentiles(tmp_path) -> None:
     write_prices(tmp_path)
     result = board(tmp_path)
     rows = by_name(result)
     assert result["session"] == LAST.isoformat() and set(rows) == {
-        "vix_term", "credit_ratio", "breadth", "xly_xlp", "sphb_splv", "soxx_spy", "vvix", "skew"
+        "vix_term", "credit_ratio", "breadth", "xly_xlp", "sphb_splv", "soxx_spy", "vvix", "skew",
+        "gex", "dix",
     }  # fmt: skip
     # ^VVIX / ^SKEW rise steadily: the latest close is the 5-year maximum
     for name, close in (("vvix", 100 + 0.05 * (N - 1)), ("skew", 100 + 0.05 * (N - 1))):
         assert rows[name]["value"] == pytest.approx(close)
         assert rows[name]["percentile_5y"] == 100.0 and rows[name]["extreme"]
-    for row in rows.values():
+    assert rows["gex"]["flags"] == rows["dix"]["flags"] == ["missing"]
+    for row in (r for name, r in rows.items() if name not in ("gex", "dix")):
         assert row["flags"] == [] and row["as_of_date"] == LAST.isoformat(), row
     # XLY rises 1/session vs XLP 0.05/session: ratio strictly increasing, latest is the maximum
     assert rows["xly_xlp"]["value"] == pytest.approx((100 + N - 1) / (100 + 0.05 * (N - 1)))
@@ -193,3 +195,42 @@ def test_vvix_skew_missing_and_stale_like_other_price_indicators(tmp_path) -> No
     assert rows["vvix"]["flags"] == ["missing"] and rows["vvix"]["value"] is None
     assert rows["skew"]["flags"] == ["stale"] and not rows["skew"]["extreme"]
     assert rows["skew"]["as_of_date"] != LAST.isoformat()
+
+
+def write_squeeze(root, gex: list[float], dix: list[float]):
+    """Values for the first len(values) sessions, fetched before the cutoff."""
+    run_id = uuid4()
+    fetched = CUTOFF - timedelta(hours=1)
+    records = [
+        SurveyObservation(
+            source="squeezemetrics", source_version="squeezemetrics-dix-csv-v1",
+            fetched_at_utc=fetched, available_at_utc=fetched, ingestion_run_id=run_id,
+            series_id=series, observation_date=session.date(), value=value, units=units,
+        )
+        for series, units, values in (
+            ("SQZME_GEX", "usd_estimate", gex), ("SQZME_DIX", "fraction", dix)
+        )
+        for session, value in zip(SESSIONS, values, strict=False)
+    ]  # fmt: skip
+    ParquetRepository(root).write_survey_observations(records, run_id=run_id, batch_id="sqzme")
+
+
+def test_negative_gex_is_a_value_and_the_other_indicators_do_not_change(tmp_path) -> None:
+    write_prices(tmp_path)
+    before = board(tmp_path)["indicators"]
+    write_squeeze(tmp_path, [-1e9 - i for i in range(N)], [0.3 + i / 10_000 for i in range(N)])
+    after = board(tmp_path)["indicators"]
+    assert after[:8] == before[:8]
+    rows = {r["name"]: r for r in after}
+    assert rows["gex"]["value"] == -1e9 - (N - 1) and rows["gex"]["percentile_5y"] == 0.0
+    assert rows["dix"]["percentile_5y"] == 100.0 and rows["dix"]["extreme"]
+    assert rows["gex"]["flags"] == [] and rows["gex"]["as_of_date"] == LAST.isoformat()
+    assert "squeezemetrics.com/monitor/static/DIX.csv" in rows["gex"]["source"]
+
+
+def test_squeeze_last_day_missing_is_stale_and_no_data_is_missing(tmp_path) -> None:
+    write_squeeze(tmp_path, [float(i) for i in range(N - 1)], [])
+    rows = by_name(board(tmp_path))
+    assert rows["gex"]["flags"] == ["stale"] and not rows["gex"]["extreme"]
+    assert rows["gex"]["as_of_date"] == SESSIONS[-2].date().isoformat()
+    assert rows["dix"]["flags"] == ["missing"] and rows["dix"]["value"] is None

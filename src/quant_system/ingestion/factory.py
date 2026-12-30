@@ -18,6 +18,7 @@ from quant_system.ingestion.reliability import (
 )
 from quant_system.ingestion.sec import SecCompanyEventAdapter
 from quant_system.ingestion.source_health import effective_companies
+from quant_system.ingestion.squeezemetrics import SqueezeMetricsAdapter
 from quant_system.ingestion.yahoo import YahooFinancePriceAdapter
 from quant_system.sentiment.classifier import FinbertSentimentScorer, RuleBasedSentimentScorer
 from quant_system.sentiment.mapping import AliasResolver
@@ -158,6 +159,15 @@ def build_cftc_cot_adapter(settings, config, transport=None):
     """Guarded CFTC COT adapter (no key needed)."""
     provider = CftcCotAdapter(
         page_limit=config.page_limit, timeout_seconds=config.timeout_seconds, transport=transport
+    )
+    provider.guard = build_guard(settings, provider, config)
+    return provider
+
+
+def build_squeezemetrics_adapter(settings, config, transport=None):
+    """Guarded SqueezeMetrics CSV adapter (no key needed)."""
+    provider = SqueezeMetricsAdapter(
+        timeout_seconds=config.timeout_seconds, transport=transport
     )
     provider.guard = build_guard(settings, provider, config)
     return provider
