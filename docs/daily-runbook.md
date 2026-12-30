@@ -144,6 +144,7 @@ What it shows:
 - `持仓 (Portfolio)`: manual position checks;
 - `报告 (Reports)`: generated Markdown artifacts;
 - `财经日历 (Calendar)`: macro releases, FOMC, earnings and other events plus Federal Register documents (display only);
+- `宏观 (Macro)`: CPI, core PCE, payrolls, unemployment and the 10-year real yield (display only);
 - `行业 (Industry)`: semiconductor-industry data (display only);
 - `数据检查 (Data Health)`: information refresh status (信息刷新), report metadata and quality context.
 
@@ -304,7 +305,7 @@ the automation does not need reinstalling; the next tick reads the new
   the next run), earnings calendar, option snapshot (holdings and semiconductor leaders; option
   history cannot be backfilled), board prices, FRED release dates, Federal Register, CFTC COT,
   FRED observations (last session of the week only) and the four automatic industry sources.
-  Boards: sentiment, options, calendar, industry.
+  Boards: sentiment, options, calendar, macro, industry.
 - Retries: at most 2 attempts, 15 minutes apart. Fetch steps already SUCCESS / SKIPPED are not
   fetched again; boards are always rebuilt.
 - It sends no Telegram messages. Within a tick, `info` waits while the daily report can still
@@ -354,6 +355,21 @@ Open the dashboard with `streamlit run apps/decision_dashboard.py`:
   documents.
 - 行业 (Industry): tables grouped into demand, supply, data centers and power, with a line
   chart for series that have at least 3 points.
+
+### Macro tab
+
+宏观 (Macro) shows CPI (year and month on month), core PCE (year and month on month), payrolls
+change, the unemployment rate and the 10-year real yield: latest value, previous value, change,
+release date and line charts. Display only: no rule reads it. The board is rebuilt daily, but
+FRED values are fetched only on the last session of the week. Update by hand with:
+
+```bash
+uv run quant data fred-backfill
+uv run quant data macro-board
+```
+
+`macro-board --as-of <ISO UTC>` rebuilds what was visible at that time. When a month is not
+published, the month-on-month and year-on-year values that depend on it are empty.
 
 ### Industry data
 

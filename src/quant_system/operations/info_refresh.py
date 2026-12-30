@@ -123,6 +123,7 @@ STEPS: tuple[InfoStep, ...] = (
     InfoStep("sentiment_board", "boards", _source("sentiment_board")),
     InfoStep("options_board", "boards", _source("options_board")),
     InfoStep("events_calendar", "boards", _source("events_calendar")),
+    InfoStep("macro_board", "boards", _source("macro_board")),
     InfoStep("industry_board", "boards", _source("industry_board")),
 )
 

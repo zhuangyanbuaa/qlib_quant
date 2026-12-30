@@ -7,7 +7,9 @@ from pathlib import Path
 import yaml
 from streamlit.testing.v1 import AppTest
 from test_daily_summary import BUY, journal
+from test_dashboard_macro import item, payload, write
 
+from quant_system.board.macro import METRICS
 from quant_system.decision.journal import OpenPosition
 from quant_system.decision.labels import COLUMNS, TEXT, label
 from quant_system.settings import get_settings
@@ -65,7 +67,7 @@ def test_every_configured_2x_note_is_translated():
 ALLOWED = set(
     "VIX SEC CNN MA IV Rank UTC ID ETF ATR RSI AI BTC COT NAAIM AAII Parquet SQLite HTML Markdown "  # noqa: SIM905
     "SPY QQQ SOXX HYG IEF Codex LightGBM run_id VVIX NVDA AAA json md x bp R premarket "
-    "TrendForce DRAM Silicon Data".split()
+    "TrendForce DRAM Silicon Data CPI PCE FRED".split()
 )
 
 
@@ -169,6 +171,8 @@ def test_dashboard_shows_no_english_and_keeps_values(tmp_path, monkeypatch):
     journal(tmp_path, BUY)
     for name, report in reports.items():
         (run / f"{name}.json").write_text(json.dumps(report), encoding="utf-8")
+    macro = [item(m[0], 1.0, stale=True, flags=["latest_period_missing"]) for m in METRICS]
+    write(tmp_path, payload([*macro[:-1], item(METRICS[-1][0])]), "2026-12-22")
     monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path))
     app = run_dashboard()
     assert any(s.value == "持仓" for s in app.subheader) and len(app.dataframe) > 5

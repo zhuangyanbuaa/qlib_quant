@@ -141,10 +141,12 @@ def main() -> None:
             "sentiment": _render_sentiment,
             "options": _render_options,
             "calendar": _render_calendar,
+            "macro": _render_macro,
             "industry": _render_industry,
         }
         titles = {
-            "sentiment": "市场情绪", "options": "期权", "calendar": "财经日历", "industry": "行业",
+            "sentiment": "市场情绪", "options": "期权", "calendar": "财经日历",
+            "macro": "宏观", "industry": "行业",
         }  # fmt: skip
         names = [n for n in renderers if views[n]]
         if names:
@@ -175,6 +177,7 @@ def main() -> None:
         tab_sentiment,
         tab_options,
         tab_calendar,
+        tab_macro,
         tab_industry,
         tab_watchlist,
     ) = st.tabs(
@@ -191,6 +194,7 @@ def main() -> None:
             "市场情绪",
             "期权",
             "财经日历",
+            "宏观",
             "行业",
             "自选",
         ]
@@ -232,6 +236,8 @@ def main() -> None:
         _render_watchlist(watchlist, index_report)
     with tab_calendar:
         _render_calendar(data_root)
+    with tab_macro:
+        _render_macro(data_root)
     with tab_industry:
         _render_industry(data_root)
 
@@ -276,14 +282,27 @@ def _calendar_sessions(data_root: Path) -> list[str]:
     )
 
 
+def _macro_sessions(data_root: Path) -> list[str]:
+    root = data_root / "reports" / "macro"
+    if not root.exists():
+        return []
+    return sorted(
+        (path.name for path in root.iterdir() if (path / "macro.json").is_file()),
+        reverse=True,
+    )
+
+
 def available_views(data_root: Path) -> dict[str, Any]:
     """Which views have files: daily and sentiment are gated independently (D-S7)."""
     daily = _available_report_dates(data_root / "reports" / "daily")
     sentiment = _sentiment_sessions(data_root)
     options = _options_sessions(data_root)
     calendar = _calendar_sessions(data_root)
+    macro = _macro_sessions(data_root)
     industry = _industry_sessions(data_root)
     return {
+        "macro": bool(macro),
+        "macro_sessions": macro,
         "industry": bool(industry),
         "industry_sessions": industry,
         "daily": bool(daily),
@@ -519,6 +538,86 @@ def _render_industry(data_root: Path) -> None:
             for (name, frame), column in zip(row, st.columns(3), strict=False):
                 column.caption(f"{name}（{frame.columns[0]}）")
                 column.line_chart(frame)
+
+
+def macro_to_rows(series: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Format macro.json series for display; pure, reads nothing."""
+    rows = []
+    for item in series:
+        real = item["key"] == "real_10y"
+        digits = 2 if real else 1
+
+        def shown(key: str, item=item, digits=digits) -> str:
+            value = item.get(key)
+            return "" if value is None else f"{value:.{digits}f}"
+
+        status = [
+            "最新月缺失" if "latest_period_missing" in item.get("flags", []) else "",
+            "过期" if item.get("stale") else "",
+        ]
+        missing = item.get("value") is None
+        change = ""
+        if item.get("change") is not None:  # from the shown numbers, so the row adds up
+            shown_change = round(item["value"], digits) - round(item["previous_value"], digits)
+            change = f"{shown_change:+.{digits}f}"
+        rows.append(
+            {
+                "指标": item["name"],
+                "最新值": "缺失" if missing else shown("value"),
+                "单位": item["units"],
+                "期间": (item.get("period") or "")[: 10 if real else 7],
+                "前值": shown("previous_value"),
+                "变化": change,
+                "发布日": item.get("released_date") or "",
+                "状态": "缺失" if missing else "、".join(filter(None, status)),
+            }
+        )
+    return rows
+
+
+def _macro_chart(item: dict[str, Any]) -> pd.DataFrame:
+    frame = pd.DataFrame(
+        {item["units"]: [point["value"] for point in item["points"]]},
+        index=pd.to_datetime([point["period"] for point in item["points"]]),
+    )
+    # an unpublished month must show as a gap, not as a straight line across it
+    return frame if item["key"] == "real_10y" else frame.asfreq("MS")
+
+
+def _render_macro(data_root: Path) -> None:
+    st.header("宏观")
+    sessions = _macro_sessions(data_root)
+    if not sessions:
+        st.info("还没有宏观看板。请先运行 `quant data macro-board`。")
+        return
+    selected = st.selectbox("宏观数据日", sessions, index=0, key="macro_session")
+    path = data_root / "reports" / "macro" / selected / "macro.json"
+    try:
+        board = json.loads(path.read_text(encoding="utf-8"))
+        cutoff = board["cutoff_utc"]
+        rows = macro_to_rows(board["series"])
+        charts = [
+            (item["name"], _macro_chart(item))
+            for item in board["series"]
+            if len(item["points"]) >= 3
+        ]
+        empty = all(item.get("value") is None for item in board["series"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        st.error(f"无法读取 {path}：{type(error).__name__}: {error}")
+        return
+    st.caption(
+        f"数据截止 {cutoff}；仅供显示，没有规则读取它。数值在每周最后一个交易日更新，手动更新用 "
+        "`quant data fred-backfill` 和 `quant data macro-board`。某月未公布时，依赖它的同比、"
+        "环比显示为空。来源 FRED。"
+    )
+    if empty:
+        st.info("没有任何宏观数据。请在 `.env` 配置 `QUANT_FRED_API_KEY` 后抓取。")
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    for start in range(0, len(charts), 3):
+        row = charts[start : start + 3]
+        for (name, frame), column in zip(row, st.columns(3), strict=False):
+            column.caption(f"{name}（{frame.columns[0]}）")
+            column.line_chart(frame)
 
 
 def _render_options(data_root: Path) -> None:

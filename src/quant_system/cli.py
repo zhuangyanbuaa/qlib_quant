@@ -1372,6 +1372,20 @@ def events_calendar(
     typer.echo(json.dumps(result, indent=2))
 
 
+@data_app.command("macro-board")
+def macro_board(
+    as_of: Annotated[
+        str | None,
+        typer.Option("--as-of", help="ISO UTC cutoff (Z allowed). Default: now."),
+    ] = None,
+) -> None:
+    """Write the display-only macro board (reports/macro/<session>/macro.json)."""
+    cutoff_utc = _parse_cli_datetime(as_of) if as_of else _utc_now()
+    result = info_sources.macro_board(get_settings(), now_utc=cutoff_utc)
+    result.pop("status")
+    typer.echo(json.dumps(result, indent=2))
+
+
 options_app = typer.Typer(help="Display-only option snapshots (B5).", no_args_is_help=True)
 app.add_typer(options_app, name="options")
 

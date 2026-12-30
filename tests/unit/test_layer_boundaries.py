@@ -175,6 +175,7 @@ MACRO_NAMES = (
     "read_industry_fetch_runs",
     "ingestion.industry",
     "board.industry",
+    "board.macro",
     "info_sources",
     # GEX / DIX, display only
     "SQZME_",
