@@ -85,7 +85,7 @@ R1 之后（2026-12-25）：
 
 - [x] 大盘开关检验：已运行，**大盘和半导体开关都不通过**（[计划和结果](plans/2026-12-25-gate-check.md)）。
 - [x] "今日结论"页：已完成（[计划](plans/2026-12-25-daily-summary-page.md)），汇总已有报告和本地日线指标，不产生信号。
-- [ ] 确认月度亏损上限 5%（`configs/portfolio/pretrade.yaml` 的 `monthly_loss_limit_pct`）。
+- [x] 确认月度亏损上限 5%（`configs/portfolio/pretrade.yaml` 的 `monthly_loss_limit_pct`）：用户 2026-12-31 确认。
 - [ ] 核对持仓：交易日志里没有持仓（最后一笔成交 2026-11-29）。券商账户若有股票，请补录成交，否则持仓提醒看不到它们。
 - [x] 风险限额：数字已由用户 2026-12-27 确认，已写入 `configs/portfolio/risk_limits.yaml`。
 
