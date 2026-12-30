@@ -4,7 +4,11 @@ from uuid import uuid4
 
 import pytest
 
-from quant_system.decision.journal import OpenPosition, reconstruct_open_positions
+from quant_system.decision.journal import (
+    OpenPosition,
+    realized_sales,
+    reconstruct_open_positions,
+)
 from quant_system.decision.positions import evaluate_position, run_position_check_workflow
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.domain.models import DailyPrice
@@ -423,3 +427,34 @@ def test_position_report_names_unchecked_sessions_next_to_the_reason(tmp_path) -
         assert "(unchecked: 2026-07-08)" in path.read_text()
     (markdown,) = (tmp_path / "reports").glob("*/*/positions.md")
     assert cell in markdown.read_text()
+
+
+def test_realized_sales_use_average_cost_and_mark_core() -> None:
+    def fill(side, quantity, price, day, symbol="NVDA", strategy=None):
+        when = f"2026-07-{day:02d}T14:00:00+00:00"
+        return {
+            "symbol": symbol, "side": side, "quantity": quantity, "price": price,
+            "commission": 1.0, "fill_time_utc": when, "created_at_utc": when,
+            "strategy": strategy,
+        }  # fmt: skip
+
+    sales = realized_sales(
+        [
+            fill("BUY", 10, 100.0, 1),
+            fill("SELL", 5, 110.0, 2),
+            fill("BUY", 5, 130.0, 3),  # average 115
+            fill("SELL", 10, 105.0, 6),
+            fill("BUY", 1, 500.0, 1, "QQQ", "core"),
+            fill("SELL", 1, 400.0, 7, "QQQ"),
+            fill("BUY", 100, 800.0, 1, "AAA"),
+            fill("SELL", 100, 800.0, 8, "AAA"),  # a split re-entered: sold at cost
+        ]
+    )
+
+    assert [(s.symbol, s.quantity, s.core) for s in sales] == [
+        ("NVDA", 5, False),
+        ("NVDA", 10, False),
+        ("QQQ", 1, True),
+        ("AAA", 100, False),
+    ]
+    assert [s.pnl for s in sales] == pytest.approx([50.0, -100.0, -100.0, 0.0])

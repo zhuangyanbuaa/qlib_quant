@@ -14,6 +14,7 @@ from test_portfolio_risk import (
     MID,
     NONE,
     SESSION,
+    SESSIONS,
     STRATEGY,
     TIERS,
     UNIVERSE,
@@ -117,7 +118,7 @@ def test_null_or_missing_settings_are_listed() -> None:
     stock = [holding("AAA", 0.0)]
     assert not pretrade.missing_settings(stock, LIMITS, CONFIG, CAPS)
     nothing = pretrade.missing_settings(stock, type(LIMITS)(), pretrade.PretradeConfig(), {})
-    assert len(nothing) == 6
+    assert len(nothing) == 7
     qld = [holding("QLD", 0.0, "QQQ", 2.0), holding("USD", 0.0, "SOXX", 2.0)]
     assert pretrade.missing_settings(qld, LIMITS, CONFIG, CAPS) == [
         "pretrade.product_caps.QLD",
@@ -239,7 +240,7 @@ def test_each_check_fails_and_all_are_listed(tmp_path, monkeypatch) -> None:
     assert failed(check(tmp_path, repo=repo, price=103.5)) == {3}
     assert failed(check(tmp_path, repo=repo, price=103.0)) == set()  # at the abandon line
     assert failed(check(tmp_path, repo=repo, price=95.0)) == {3, 6}
-    assert failed(check(tmp_path, repo=repo, cash=None)) == {1, 5, 6}
+    assert failed(check(tmp_path, repo=repo, cash=None)) == {1, 5, 6, 7}
     unset = check(tmp_path, repo=repo, limits=type(LIMITS)())
     assert failed(unset) == {5, 6} and "risk_limits.min_cash_pct" in str(unset["checks"])
     stub(monkeypatch, entry("AAA"), dropped={"AAA": ["price_unavailable:AAA"]})
@@ -777,3 +778,223 @@ def test_no_record_changes_nothing_without_a_loose_cap(tmp_path, monkeypatch, ti
     assert result["passed"], result["checks"]
     assert result["shares"] == 111  # 0.5% of 111,913 / 5
     assert not any(LOOSE_NOTE in n for n in result["notes"])
+
+
+# --- monthly brake, cooldown and reference stop ---
+
+def trade(tmp_path, symbol, side, quantity, price, when, strategy=None):
+    with OperationsRegistry(tmp_path / "ops.sqlite") as registry:
+        registry.record_manual_fill(
+            symbol=symbol, side=side, quantity=quantity, price=price, fill_time_utc=when,
+            strategy=strategy,
+        )  # fmt: skip
+
+
+EARLIER = datetime(2026, 11, 3, 15, tzinfo=UTC)
+
+
+def lose(tmp_path, amount, *, symbol="BBB", sold=EARLIER, strategy=None):
+    """Realize `amount` of loss on 100 shares bought at 100."""
+    bought = datetime(2026, 10, 1, 15, tzinfo=UTC)
+    trade(tmp_path, symbol, "BUY", 100, 100.0, bought, strategy)
+    trade(tmp_path, symbol, "SELL", 100, 100.0 - amount / 100, sold)
+
+
+def brake(result):
+    return dict(result["checks"])["月度亏损和冷静期"]
+
+
+@pytest.mark.parametrize(("amount", "ok"), [(5_000.0, False), (4_999.0, True)])
+def test_monthly_loss_limit_at_and_just_under(tmp_path, monkeypatch, amount, ok) -> None:
+    stub(monkeypatch, entry("AAA"))
+    lose(tmp_path, amount)
+    result = check(tmp_path)  # equity is the 100,000 cash
+    assert result["passed"] is ok
+    if not ok:
+        assert brake(result) == ["本月亏损 5.0%，达到上限 5.0%"]
+
+
+def test_last_month_core_and_cash_etfs_do_not_count(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch, entry("AAA"))
+    lose(tmp_path, 6_000.0, sold=datetime(2026, 10, 30, 15, tzinfo=UTC))
+    lose(tmp_path, 6_000.0, symbol="QQQ", strategy="core")
+    lose(tmp_path, 6_000.0, symbol="SGOV")
+    assert check(tmp_path)["passed"]
+
+
+@pytest.mark.parametrize("tiers", [NONE, HIGH])
+def test_open_losses_count_gains_do_not_offset_and_core_is_skipped(
+    tmp_path, monkeypatch, tiers
+) -> None:
+    stub(monkeypatch, gated("AAA", "strict"))
+    # both close at 100
+    trade(tmp_path, "SPY", "BUY", 100, 200.0, EARLIER, "core")
+    assert not brake(check(tmp_path, tiers=tiers))
+    trade(tmp_path, "MU", "BUY", 10, 1.0, EARLIER)  # a large open gain
+    trade(tmp_path, "SOXX", "BUY", 100, 200.0, EARLIER)  # 10,000 open loss
+    assert "本月亏损" in brake(check(tmp_path, tiers=tiers))[0]
+
+
+def test_unset_monthly_limit_never_passes(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch, entry("AAA"))
+    unset = CONFIG.model_copy(update={"monthly_loss_limit_pct": None})
+    result = check(tmp_path, config=unset)
+    assert failed(result) == {5, 6, 7} and "未配置" in brake(result)[0]
+
+
+@pytest.mark.parametrize(
+    ("sold", "price", "cooling"),
+    [
+        (datetime(2026, 11, 22, 14, tzinfo=UTC), 99.0, True),
+        (datetime(2026, 11, 21, 14, tzinfo=UTC), 99.0, False),
+        (datetime(2026, 11, 22, 14, tzinfo=UTC), 101.0, False),
+        (datetime(2026, 11, 22, 14, tzinfo=UTC), 99.995, False),  # split re-entry rounding
+        (datetime(2026, 11, 22, 3, tzinfo=UTC), 99.0, False),  # still the 21st in New York
+        (datetime(2026, 11, 23, 15, tzinfo=UTC), 99.0, True),  # dated after today
+    ],
+)
+def test_cooldown_after_a_losing_sale(tmp_path, monkeypatch, sold, price, cooling) -> None:
+    stub(monkeypatch, entry("AAA"))
+    trade(tmp_path, "BBB", "BUY", 10, 100.0, EARLIER)
+    trade(tmp_path, "BBB", "SELL", 10, price, sold)
+    assert brake(check(tmp_path)) == (["今天有亏损卖出，明天再看"] if cooling else [])
+
+
+def test_cooldown_day_is_new_york(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch, entry("AAA"))
+    lose(tmp_path, 100.0, sold=datetime(2026, 11, 22, 15, tzinfo=UTC))
+    later = datetime(2026, 11, 23, 3, tzinfo=UTC)  # still the 22nd in New York
+    assert "今天有亏损卖出" in brake(check(tmp_path, now=later))[0]
+
+
+def test_reference_stop_without_an_entry(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch)
+    repo = seed(
+        tmp_path,
+        symbols=SYMBOLS,
+        skip={("AAA", d) for d in SESSIONS},
+        extra=[bar("AAA", d, 100.0) for d in SESSIONS],
+    )
+
+    result = check(tmp_path, repo=repo)
+
+    # flat bars with high/low one point away give ATR14 = 2
+    assert result["manual_stop"] == pytest.approx(100.0 - 3 * 2.0, abs=0.01)
+    assert result["manual_shares"] == int(500 // (100.0 - result["manual_stop"]))
+    assert not result["passed"] and result["command"] is None
+    assert result["S"] is None and result["shares"] is None
+    assert result["only_signal_missing"]
+    lines = pretrade.render_pretrade(result).splitlines()
+    assert "系统外买入，规则没有通过" in lines and "除系统买点外：通过" in lines
+    assert f"次日开盘不高于 {result['manual_stop']:,.2f}，就不买" in lines
+
+
+def test_only_signal_missing_is_false_on_any_other_problem(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch)
+    repo = seed(tmp_path, symbols=SYMBOLS)
+
+    def refused(result):
+        assert not result["only_signal_missing"] and not result["passed"]
+        return pretrade.render_pretrade(result).splitlines()
+
+    zero = check(tmp_path, repo=repo, price=30_000.0)
+    assert zero["manual_shares"] == 0 and "除系统买点外：不通过" in refused(zero)
+    refused(check(tmp_path, repo=repo, cash=None))
+    leveraged = check(tmp_path, "SOXL", repo=repo)
+    assert leveraged["manual_stop"] is None
+    assert not any("除系统买点外" in line for line in refused(leveraged))
+    missing = check(tmp_path, "ZZZ", repo=repo)
+    assert missing["manual_stop"] is None and "除系统买点外：不通过" in refused(missing)
+    lose(tmp_path, 100.0, sold=NOW)
+    refused(check(tmp_path, repo=repo))  # cooling down
+    record(tmp_path, "AAA", 1)
+    refused(check(tmp_path, repo=repo))  # already held
+    stub(monkeypatch, dropped={"AAA": ["price_unavailable:AAA"]})
+    refused(check(tmp_path, repo=repo))
+    stub(monkeypatch, entry("AAA"))
+    assert check(tmp_path, repo=repo)["manual_stop"] is None
+
+
+def test_a_sale_dated_in_a_later_month_counts(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch, entry("AAA"))
+    lose(tmp_path, 6_000.0, sold=datetime(2026, 12, 1, 15, tzinfo=UTC))
+    assert any("本月亏损" in item for item in brake(check(tmp_path)))
+
+
+def test_add_fill_needs_a_time_of_day(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path))
+    get_settings.cache_clear()
+    args = ["journal", "add-fill", "--symbol", "AAA", "--side", "BUY", "--quantity", "1",
+            "--price", "100", "--fill-time"]  # fmt: skip
+    try:
+        for value in ("2026-12-31", "20261231"):
+            refused = CliRunner().invoke(app, [*args, value])
+            assert refused.exit_code == 2 and "needs a time" in refused.output
+        naive = CliRunner().invoke(app, [*args, "2026-11-20T15:00:00"])
+        assert naive.exit_code == 0, naive.output
+    finally:
+        get_settings.cache_clear()
+    with OperationsRegistry(tmp_path / "db" / "operations.sqlite") as registry:
+        (fill,) = registry.manual_fills()
+    assert fill["fill_time_utc"].startswith("2026-11-20T15:00:00")
+
+
+def flat(tmp_path, close=100.0, spread=1.0, sessions=SESSIONS, symbols=SYMBOLS):
+    """AAA with the same bar every session, so ATR14 is twice the spread."""
+    return seed(
+        tmp_path,
+        symbols=symbols,
+        skip={("AAA", d) for d in SESSIONS},
+        extra=[
+            bar("AAA", d, close).model_copy(
+                update={"high": close + spread, "low": close - spread}
+            )
+            for d in sessions
+        ],
+    )
+
+
+def test_a_held_stock_is_more_than_a_missing_signal(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch)
+    record(tmp_path, "AAA", 1)
+    result = check(tmp_path, repo=flat(tmp_path))
+    assert failed(result) == {2, 3, 4, 6} and not result["only_signal_missing"]
+
+
+def test_zero_reference_shares_alone_is_not_only_the_signal(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch)
+    result = check(tmp_path, repo=flat(tmp_path, close=2_000.0, spread=300.0))
+    assert result["manual_stop"] == pytest.approx(200.0)
+    assert result["manual_shares"] == 0 and failed(result) == {2, 3, 6}
+    assert not result["only_signal_missing"]
+
+
+def test_no_reference_stop_without_fourteen_bars(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch)
+    result = check(tmp_path, repo=flat(tmp_path, sessions=SESSIONS[-10:]))
+    assert result["manual_stop"] is None and result["manual_shares"] is None
+
+
+def test_no_reference_stop_while_data_is_unusable(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch)
+    result = check(tmp_path, repo=flat(tmp_path), cash=None)
+    assert 1 in failed(result) and result["manual_stop"] is None
+
+
+def test_cash_etf_open_losses_do_not_count(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch, entry("AAA"))
+    for symbol in ("SGOV", "BIL"):  # both close at 100
+        trade(tmp_path, symbol, "BUY", 100, 200.0, EARLIER)
+    repo = seed(tmp_path, symbols=(*SYMBOLS, "BIL"))
+    result = check(tmp_path, repo=repo)
+    assert not failed(result) & {1, 7}
+
+
+def test_reference_shares_are_sized_and_limited_as_loose(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch)
+    repo = flat(tmp_path)
+    result = check(tmp_path, repo=repo, tiers=HIGH)
+    assert result["manual_shares"] == 41  # 0.25% of 100k / 6, not the strict 0.5%
+    record(tmp_path, "MU", 20)  # over the loose total
+    over = check(tmp_path, repo=repo, tiers=HIGH)
+    assert "放宽买点合计上限" in str(dict(over["checks"])["买入后不超限额"])
