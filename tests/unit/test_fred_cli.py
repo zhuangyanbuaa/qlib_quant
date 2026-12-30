@@ -68,7 +68,7 @@ def test_fred_backfill_stops_after_provider_error(tmp_path, monkeypatch) -> None
     calls = []
 
     class Failing:
-        def fetch_series(self, series, *, fetched_at_utc, run_id):
+        def fetch_series(self, series, *, clock, run_id):
             calls.append(series.series_id)
             raise ProviderUnavailableError("FRED HTTP 400")
 

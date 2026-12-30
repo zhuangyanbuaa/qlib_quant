@@ -137,7 +137,7 @@ def test_new_macro_releases_enter_calendar(tmp_path) -> None:
         if release.release_id not in {9, 46, 229}:
             continue
         run_id = uuid4()
-        snapshot = adapter.fetch_release_dates(release, fetched_at_utc=WRITTEN, run_id=run_id)
+        snapshot = adapter.fetch_release_dates(release, clock=lambda: WRITTEN, run_id=run_id)
         repo.write_macro_release_dates(snapshot.dates, run_id=run_id)
         repo.write_macro_release_fetches([snapshot.fetch], run_id=run_id)
     with DuckDBAnalytics(tmp_path / "db" / "a.duckdb", repo.daily_prices_root) as db:

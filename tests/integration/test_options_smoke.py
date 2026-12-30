@@ -21,7 +21,7 @@ from quant_system.storage.parquet import ParquetRepository
 def test_options_board_end_to_end(tmp_path, monkeypatch) -> None:
     run_id = uuid4()
     snapshot = make_adapter().fetch_snapshot(
-        ("NVDA", "MU"), fetched_at_utc=FETCH, run_id=run_id,
+        ("NVDA", "MU"), started_at_utc=FETCH, clock=lambda: FETCH, run_id=run_id,
         earnings_dates={"NVDA": date(2027, 2, 3)},
     )  # fmt: skip
     assert not snapshot.errors and snapshot.stopped is None

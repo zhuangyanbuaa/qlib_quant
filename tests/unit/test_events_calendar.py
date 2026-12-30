@@ -199,7 +199,7 @@ def test_earnings_rows_carry_implied_move_only_for_matching_snapshot(tmp_path) -
     adapter = EarningsCalendarAdapter(api_key="k", transport=lambda url, params, timeout: csv)
     run_id = uuid4()
     snapshot = adapter.fetch_upcoming(
-        ("MU", "NVDA", "AMD"), fetched_at_utc=WRITTEN, run_id=run_id
+        ("MU", "NVDA", "AMD"), clock=lambda: WRITTEN, run_id=run_id
     )
     repo.write_upcoming_earnings(snapshot.rows, run_id=run_id)
     repo.write_earnings_calendar_fetches([snapshot.fetch], run_id=run_id)

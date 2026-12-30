@@ -141,7 +141,7 @@ class OptionsAdapter:
 
     @property
     def version(self) -> str:
-        return f"yfinance-{version('yfinance')}/options-1"
+        return f"yfinance-{version('yfinance')}/options-2"
 
     def quote_session(self, fetched_at_utc: datetime) -> tuple[date, bool]:
         """(latest session closed at fetch time, whether the fetch is inside a session)."""
@@ -160,20 +160,25 @@ class OptionsAdapter:
         self,
         symbols: Sequence[str],
         *,
-        fetched_at_utc: datetime,
+        started_at_utc: datetime,
+        clock: Callable[[], datetime],
         run_id: UUID,
         earnings_dates: Mapping[str, date] | None = None,
     ) -> OptionsSnapshot:
-        """Symbols are in priority order (holdings first); the cap keeps the first N."""
-        if fetched_at_utc.utcoffset() is None:
-            raise ValueError("fetched_at_utc must be timezone-aware")
-        fetched_at_utc = fetched_at_utc.astimezone(UTC)
+        """Symbols are in priority order (holdings first); the cap keeps the first N.
+
+        ``started_at_utc`` decides the quote session and expiries; ``clock`` gives the
+        arrival time stamped on each symbol's rows and marker.
+        """
+        if started_at_utc.utcoffset() is None:
+            raise ValueError("started_at_utc must be timezone-aware")
+        started_at_utc = started_at_utc.astimezone(UTC)
         ordered = list(dict.fromkeys(s.strip().upper() for s in symbols if s.strip()))
         capped = ordered[: self.settings.max_symbols]
         skipped = list(ordered[self.settings.max_symbols :])
         earnings_dates = earnings_dates or {}
-        session, intraday = self.quote_session(fetched_at_utc)
-        today = fetched_at_utc.astimezone(NY).date()
+        session, intraday = self.quote_session(started_at_utc)
+        today = started_at_utc.astimezone(NY).date()
         http = self._session_factory()
         quotes: list[OptionQuote] = []
         runs: list[OptionFetchRun] = []
@@ -184,20 +189,23 @@ class OptionsAdapter:
             try:
                 rows, flags = self._fetch_symbol(
                     symbol, http, today, session, intraday, earnings_dates.get(symbol),
-                    fetched_at_utc, run_id,
+                    started_at_utc, run_id,
                 )  # fmt: skip
                 status = "ok" if rows else "empty"
-                quotes.extend(rows)
+                arrived = clock().astimezone(UTC)  # after the symbol's last chain
+                stamp = {"fetched_at_utc": arrived, "available_at_utc": arrived}
+                quotes.extend(row.model_copy(update=stamp) for row in rows)
                 runs.append(
                     self._marker(symbol, session, intraday, len(rows), status, flags,
-                                 fetched_at_utc, run_id)
+                                 arrived, run_id)
                 )  # fmt: skip
             except _BudgetStop as stop:
                 stopped = "budget_exhausted"
                 if stop.args and stop.args[0] == "midway":
                     runs.append(
                         self._marker(symbol, session, intraday, 0, "failed",
-                                     ("budget_exhausted",), fetched_at_utc, run_id)
+                                     ("budget_exhausted",), clock().astimezone(UTC),
+                                     run_id)
                     )  # fmt: skip
                     skipped = capped[index + 1 :] + skipped
                 else:
@@ -207,7 +215,7 @@ class OptionsAdapter:
                 errors[symbol] = f"{type(error).__name__}: {error}"
                 runs.append(
                     self._marker(symbol, session, intraday, 0, "failed", ("provider_error",),
-                                 fetched_at_utc, run_id)
+                                 clock().astimezone(UTC), run_id)
                 )  # fmt: skip
         return OptionsSnapshot(
             tuple(quotes), tuple(runs), errors, stopped, tuple(skipped), self.units_charged

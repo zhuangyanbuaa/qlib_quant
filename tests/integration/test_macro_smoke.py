@@ -31,7 +31,7 @@ def test_macro_smoke_end_to_end(tmp_path, monkeypatch) -> None:
     cpi = next(item for item in config.series if item.series_id == "CPIAUCSL")
     run_id = uuid4()
     adapter = FredAdapter(api_key="test-key", page_limit=2, transport=fake_transport)
-    result = adapter.fetch_series(cpi, fetched_at_utc=datetime.now(UTC), run_id=run_id)
+    result = adapter.fetch_series(cpi, clock=lambda: datetime.now(UTC), run_id=run_id)
 
     data = tmp_path / "data"
     repository = ParquetRepository(data)
@@ -70,7 +70,7 @@ def test_release_dates_and_manual_events_smoke(tmp_path, monkeypatch) -> None:
     run_id = uuid4()
     adapter = FredAdapter(api_key="test-key", page_limit=2, transport=transport)
     snapshot = adapter.fetch_release_dates(
-        release, fetched_at_utc=datetime.now(UTC), run_id=run_id
+        release, clock=lambda: datetime.now(UTC), run_id=run_id
     )
     data = tmp_path / "data"
     repository = ParquetRepository(data)

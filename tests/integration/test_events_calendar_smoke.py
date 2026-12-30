@@ -43,7 +43,7 @@ def test_events_calendar_end_to_end(tmp_path, monkeypatch) -> None:
     query = FederalRegisterQuery("bis_all", agencies=("industry-and-security-bureau",))
     for page in FederalRegisterAdapter(transport=transport).iter_pages(
         query, since=datetime(2026, 1, 1).date(),
-        fetched_at_utc=datetime(2026, 12, 18, 12, 0, tzinfo=UTC), run_id=run_id,
+        clock=lambda: datetime(2026, 12, 18, 12, 0, tzinfo=UTC), run_id=run_id,
     ):  # fmt: skip
         repo.write_federal_register_documents(
             page.documents, run_id=run_id, batch_id=f"fr-p{page.page}"

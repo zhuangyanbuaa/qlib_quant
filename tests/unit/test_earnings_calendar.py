@@ -48,13 +48,13 @@ class TextTransport:
 
 def fetch(symbols=("NVDA", "MU", "AAPL", "AMD"), text=CSV, fetched=NOW):
     adapter = EarningsCalendarAdapter(api_key="test-key", transport=TextTransport(text))
-    return adapter.fetch_upcoming(symbols, fetched_at_utc=fetched, run_id=uuid4())
+    return adapter.fetch_upcoming(symbols, clock=lambda: fetched, run_id=uuid4())
 
 
 def test_single_call_without_symbol_and_horizon_param() -> None:
     transport = TextTransport()
     adapter = EarningsCalendarAdapter(api_key="test-key", transport=transport)
-    adapter.fetch_upcoming(("MU",), fetched_at_utc=NOW, run_id=uuid4())
+    adapter.fetch_upcoming(("MU",), clock=lambda: NOW, run_id=uuid4())
     assert len(transport.calls) == 1
     url, params, _ = transport.calls[0]
     assert url == "https://www.alphavantage.co/query"
@@ -73,7 +73,7 @@ def test_csv_parsing_nullable_fields_and_symbol_filter() -> None:
     assert by_symbol["AAPL"].estimate is None and by_symbol["AAPL"].time_of_day == "pre-market"
     nvda = by_symbol["NVDA"]
     assert nvda.fiscal_date_ending == date(2027, 1, 31) and nvda.currency == "USD"
-    assert nvda.source_version == "av-earnings-calendar-v1"
+    assert nvda.source_version == "av-earnings-calendar-v2"
     assert nvda.available_at_utc == nvda.fetched_at_utc == NOW
     assert len(fetch(symbols=("nvda",)).rows) == 1  # case-insensitive filter
 
@@ -105,11 +105,11 @@ def budget_used(tmp_path, provider, maximum):
 def test_call_is_charged_to_both_budgets_and_second_same_day_call_is_refused(tmp_path) -> None:
     transport = TextTransport()
     adapter = build_earnings_calendar_adapter(make_settings(tmp_path), CONFIG, transport=transport)
-    adapter.fetch_upcoming(("MU",), fetched_at_utc=NOW, run_id=uuid4())
+    adapter.fetch_upcoming(("MU",), clock=lambda: NOW, run_id=uuid4())
     assert budget_used(tmp_path, "alpha_vantage_news", 25) == 1
     assert budget_used(tmp_path, "alpha_vantage_earnings", 1) == 1
     with pytest.raises(RequestBudgetExceeded):
-        adapter.fetch_upcoming(("MU",), fetched_at_utc=NOW, run_id=uuid4())
+        adapter.fetch_upcoming(("MU",), clock=lambda: NOW, run_id=uuid4())
     assert len(transport.calls) == 1
     assert budget_used(tmp_path, "alpha_vantage_news", 25) == 1  # a refused call charges nothing
 
@@ -123,7 +123,7 @@ def test_exhausted_shared_news_budget_blocks_the_request_and_charges_nothing(tmp
     transport = TextTransport()
     adapter = build_earnings_calendar_adapter(make_settings(tmp_path), CONFIG, transport=transport)
     with pytest.raises(RequestBudgetExceeded):
-        adapter.fetch_upcoming(("MU",), fetched_at_utc=NOW, run_id=uuid4())
+        adapter.fetch_upcoming(("MU",), clock=lambda: NOW, run_id=uuid4())
     assert transport.calls == []
     assert budget_used(tmp_path, "alpha_vantage_earnings", 1) == 0
 
@@ -135,7 +135,7 @@ def test_exhausted_earnings_budget_blocks_the_request_and_spares_news(tmp_path) 
     transport = TextTransport()
     adapter = build_earnings_calendar_adapter(make_settings(tmp_path), CONFIG, transport=transport)
     with pytest.raises(RequestBudgetExceeded):
-        adapter.fetch_upcoming(("MU",), fetched_at_utc=NOW, run_id=uuid4())
+        adapter.fetch_upcoming(("MU",), clock=lambda: NOW, run_id=uuid4())
     assert transport.calls == []
     assert budget_used(tmp_path, "alpha_vantage_news", 25) == 0
 

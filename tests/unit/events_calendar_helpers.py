@@ -30,7 +30,7 @@ def write_fred(repo: ParquetRepository, fetched: datetime = WRITTEN) -> None:
     release = next(r for r in release_configs(config.series) if r.release_id == 10)
     run_id = uuid4()
     adapter = FredAdapter(api_key="k", page_limit=2, transport=fred_transport)
-    snapshot = adapter.fetch_release_dates(release, fetched_at_utc=fetched, run_id=run_id)
+    snapshot = adapter.fetch_release_dates(release, clock=lambda: fetched, run_id=run_id)
     repo.write_macro_release_dates(snapshot.dates, run_id=run_id)
     repo.write_macro_release_fetches([snapshot.fetch], run_id=run_id)
 
@@ -39,7 +39,7 @@ def write_earnings(repo: ParquetRepository, fetched: datetime = WRITTEN) -> None
     text = (FIXTURES / "earnings_calendar" / "horizon_3month.csv").read_text()
     adapter = EarningsCalendarAdapter(api_key="k", transport=lambda url, params, timeout: text)
     run_id = uuid4()
-    snapshot = adapter.fetch_upcoming(("NVDA", "MU"), fetched_at_utc=fetched, run_id=run_id)
+    snapshot = adapter.fetch_upcoming(("NVDA", "MU"), clock=lambda: fetched, run_id=run_id)
     repo.write_upcoming_earnings(snapshot.rows, run_id=run_id)
     repo.write_earnings_calendar_fetches([snapshot.fetch], run_id=run_id)
 

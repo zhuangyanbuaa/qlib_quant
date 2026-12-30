@@ -76,6 +76,7 @@ def fred_observations(
     settings,
     *,
     now_utc: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
     series: str | None = None,
     config_path: Path = MACRO_CONFIG_PATH,
 ) -> dict[str, Any]:
@@ -90,6 +91,7 @@ def fred_observations(
         if unknown:
             raise ValueError(f"--series not in {config_path.name}: {unknown}")
         selected = tuple(item for item in config.series if item.series_id in wanted)
+    clock = clock or (lambda: now_utc or datetime.now(UTC))  # an injected time is fixed
     adapter = build_fred_adapter(settings, config)
     repository = ParquetRepository(settings.resolved_data_dir)
     summary: list[dict[str, object]] = []
@@ -97,9 +99,7 @@ def fred_observations(
     for item in selected:
         run_id = uuid4()
         try:
-            result = adapter.fetch_series(
-                item, fetched_at_utc=now_utc or datetime.now(UTC), run_id=run_id
-            )
+            result = adapter.fetch_series(item, clock=clock, run_id=run_id)
         except (ProviderError, RequestBudgetExceeded) as error:
             summary.append({"series_id": item.series_id, "error": str(error)})
             status = "FAILED"
@@ -118,12 +118,17 @@ def fred_observations(
 
 
 def fred_release_dates(
-    settings, *, now_utc: datetime | None = None, config_path: Path = MACRO_CONFIG_PATH
+    settings,
+    *,
+    now_utc: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
+    config_path: Path = MACRO_CONFIG_PATH,
 ) -> dict[str, Any]:
     """Append a release-calendar snapshot per configured FRED release."""
     if not settings.fred_key_configured:
         return {"status": "SKIPPED", "reason": "fred_api_key_missing"}
     config = load_macro_source_settings(config_path)
+    clock = clock or (lambda: now_utc or datetime.now(UTC))  # an injected time is fixed
     adapter = build_fred_adapter(settings, config)
     repository = ParquetRepository(settings.resolved_data_dir)
     summary: list[dict[str, object]] = []
@@ -131,9 +136,7 @@ def fred_release_dates(
     for release in release_configs(config.series):
         run_id = uuid4()
         try:
-            snapshot = adapter.fetch_release_dates(
-                release, fetched_at_utc=now_utc or datetime.now(UTC), run_id=run_id
-            )
+            snapshot = adapter.fetch_release_dates(release, clock=clock, run_id=run_id)
         except (ProviderError, RequestBudgetExceeded) as error:
             summary.append({"release_id": release.release_id, "error": str(error)})
             status = "FAILED"
@@ -156,6 +159,7 @@ def federal_register(
     settings,
     *,
     now_utc: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
     config_path: Path = FEDERAL_REGISTER_CONFIG_PATH,
 ) -> dict[str, Any]:
     """Append BIS / semiconductor Federal Register documents page by page."""
@@ -169,7 +173,8 @@ def federal_register(
         name, published = row["matched_query"], row["publication_date"]
         if name not in stored_max or published > stored_max[name]:
             stored_max[name] = published
-    now = now_utc or datetime.now(UTC)
+    clock = clock or (lambda: now_utc or datetime.now(UTC))  # an injected time is fixed
+    now = now_utc or clock()
     summary: list[dict[str, object]] = []
     status = "SUCCESS"
     for query in config.expanded_queries():
@@ -186,7 +191,7 @@ def federal_register(
         }  # fmt: skip
         summary.append(entry)
         try:
-            for page in adapter.iter_pages(query, since=since, fetched_at_utc=now, run_id=run_id):
+            for page in adapter.iter_pages(query, since=since, clock=clock, run_id=run_id):
                 repository.write_federal_register_documents(
                     page.documents, run_id=run_id, batch_id=f"fr-p{page.page}"
                 )
@@ -201,7 +206,11 @@ def federal_register(
 
 
 def cftc_cot(
-    settings, *, now_utc: datetime | None = None, config_path: Path = CFTC_COT_CONFIG_PATH
+    settings,
+    *,
+    now_utc: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
+    config_path: Path = CFTC_COT_CONFIG_PATH,
 ) -> dict[str, Any]:
     """Append CFTC TFF positioning rows (ES, VIX) page by page; available at fetch time."""
     config = load_cftc_cot_settings(config_path)
@@ -215,7 +224,8 @@ def cftc_cot(
             stored_max is None or row["observation_date"] > stored_max
         ):
             stored_max = row["observation_date"]
-    now = now_utc or datetime.now(UTC)
+    clock = clock or (lambda: now_utc or datetime.now(UTC))  # an injected time is fixed
+    now = now_utc or clock()
     since = cot_resume_since(
         stored_max,
         today=now.date(),
@@ -229,7 +239,7 @@ def cftc_cot(
     }  # fmt: skip
     status = "SUCCESS"
     try:
-        for page in adapter.iter_pages(since=since, fetched_at_utc=now, run_id=run_id):
+        for page in adapter.iter_pages(since=since, clock=clock, run_id=run_id):
             repository.write_survey_observations(
                 page.observations, run_id=run_id, batch_id=f"cot-p{page.page}"
             )
@@ -260,6 +270,7 @@ def earnings_calendar(
     settings,
     *,
     now_utc: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
     config_path: Path = EARNINGS_CALENDAR_CONFIG_PATH,
 ) -> dict[str, Any]:
     """Append an upcoming-earnings snapshot for held and universe symbols."""
@@ -269,13 +280,12 @@ def earnings_calendar(
     symbols = _earnings_calendar_symbols(settings)
     if not symbols:
         return {"status": "SKIPPED", "reason": "no_symbols"}
+    clock = clock or (lambda: now_utc or datetime.now(UTC))  # an injected time is fixed
     adapter = build_earnings_calendar_adapter(settings, config)
     repository = ParquetRepository(settings.resolved_data_dir)
     run_id = uuid4()
     try:
-        snapshot = adapter.fetch_upcoming(
-            symbols, fetched_at_utc=now_utc or datetime.now(UTC), run_id=run_id
-        )
+        snapshot = adapter.fetch_upcoming(symbols, clock=clock, run_id=run_id)
     except (ProviderError, RequestBudgetExceeded) as error:
         return {"status": "FAILED", "error": str(error)}
     # rows first, fetch marker last: a crash in between leaves no visible snapshot
@@ -324,12 +334,14 @@ def options_snapshot(
     settings,
     *,
     now_utc: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
     symbols: tuple[str, ...] | None = None,
     config_path: Path = OPTIONS_CONFIG_PATH,
 ) -> dict[str, Any]:
     """Append near-the-money option quotes; FAILED when any symbol failed."""
     config = load_options_settings(config_path)
-    now = now_utc or datetime.now(UTC)
+    clock = clock or (lambda: now_utc or datetime.now(UTC))  # an injected time is fixed
+    now = now_utc or clock()
     today = now.astimezone(NY).date()
     if symbols is None:
         symbols = _options_symbols(settings)
@@ -347,7 +359,7 @@ def options_snapshot(
     adapter = build_options_adapter(settings, config)
     run_id = uuid4()
     snapshot = adapter.fetch_snapshot(
-        symbols, fetched_at_utc=now, run_id=run_id, earnings_dates=earnings
+        symbols, started_at_utc=now, clock=clock, run_id=run_id, earnings_dates=earnings
     )
     # rows first, run markers last: a crash in between leaves no visible snapshot
     repository.write_option_quotes(snapshot.quotes, run_id=run_id)

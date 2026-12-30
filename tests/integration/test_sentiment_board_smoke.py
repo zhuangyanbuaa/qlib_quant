@@ -34,7 +34,7 @@ def test_sentiment_board_end_to_end(tmp_path, monkeypatch) -> None:
 
     run_id = uuid4()
     for page in CftcCotAdapter(transport=transport).iter_pages(
-        since=datetime(2026, 1, 1).date(), fetched_at_utc=FETCHED, run_id=run_id
+        since=datetime(2026, 1, 1).date(), clock=lambda: FETCHED, run_id=run_id
     ):
         repo.write_survey_observations(
             page.observations, run_id=run_id, batch_id=f"cot-{page.page}"

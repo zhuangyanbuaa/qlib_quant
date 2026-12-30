@@ -31,7 +31,7 @@ from quant_system.ingestion.config import RetrySettings
 from quant_system.ingestion.reliability import ProviderGuard
 
 FR_SOURCE = "federal_register"
-FR_SOURCE_VERSION = "federal-register-v1"
+FR_SOURCE_VERSION = "federal-register-v2"
 FR_HOST = "www.federalregister.gov"
 FR_PATH = "/api/v1/documents.json"
 FR_URL = f"https://{FR_HOST}{FR_PATH}"
@@ -174,19 +174,17 @@ class FederalRegisterAdapter:
         query: FederalRegisterQuery,
         *,
         since: date,
-        fetched_at_utc: datetime,
+        clock: Callable[[], datetime],
         run_id: UUID,
     ) -> Iterator[FederalRegisterPage]:
         """Yield parsed pages; raises on the first failure (earlier pages stay valid)."""
-        if fetched_at_utc.utcoffset() is None:
-            raise ValueError("fetched_at_utc must be timezone-aware")
-        fetched_at_utc = fetched_at_utc.astimezone(UTC)
         url = FR_URL
         params: dict[str, object] | None = self._first_params(query, since)
         seen: set[str] = set()
         page_number = 0
         while True:
             payload = self._request(url, params or {})
+            fetched_at_utc = clock().astimezone(UTC)  # when this page arrived
             page_number += 1
             results = payload.get("results")
             if results is None and payload.get("count") == 0:

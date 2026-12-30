@@ -48,7 +48,7 @@ class FixtureTransport:
 
 
 def pages(adapter, query=BIS, since=date(2026, 1, 1), fetched=NOW):
-    return list(adapter.iter_pages(query, since=since, fetched_at_utc=fetched, run_id=uuid4()))
+    return list(adapter.iter_pages(query, since=since, clock=lambda: fetched, run_id=uuid4()))
 
 
 def test_first_request_parameters_bis_query() -> None:
@@ -85,7 +85,7 @@ def test_follows_next_page_url_and_parses_documents() -> None:
     assert transport.calls[1][1] == {}
     assert [len(p.documents) for p in result] == [2, 1]
     first = result[0].documents[0]
-    assert first.source == "federal_register" and first.source_version == "federal-register-v1"
+    assert first.source == "federal_register" and first.source_version == "federal-register-v2"
     assert first.agency_slugs == ("commerce-department", "industry-and-security-bureau")
     assert first.matched_query == "bis_all" and first.type == "Rule"
     assert result[0].documents[1].abstract is None and result[0].documents[1].pdf_url is None
@@ -165,7 +165,7 @@ def test_pages_are_written_as_they_arrive_and_failed_page_keeps_earlier_ones(tmp
     run_id = uuid4()
     with pytest.raises(TransientProviderError):
         pages_iter = adapter.iter_pages(
-            BIS, since=date(2026, 1, 1), fetched_at_utc=NOW, run_id=run_id
+            BIS, since=date(2026, 1, 1), clock=lambda: NOW, run_id=run_id
         )
         for page in pages_iter:
             repo.write_federal_register_documents(
@@ -241,7 +241,7 @@ def test_budget_exhaustion_then_resume_next_utc_day(tmp_path) -> None:
         )
         run_id, stored_pages = uuid4(), 0
         try:
-            for page in adapter.iter_pages(BIS, since=since, fetched_at_utc=now, run_id=run_id):
+            for page in adapter.iter_pages(BIS, since=since, clock=lambda: now, run_id=run_id):
                 repo.write_federal_register_documents(
                     page.documents, run_id=run_id, batch_id=f"fr-p{page.page}"
                 )
@@ -290,7 +290,7 @@ def _store(repo, first, fetched):
     adapter = FederalRegisterAdapter(transport=FixtureTransport(first=first))
     run_id = uuid4()
     pages_iter = adapter.iter_pages(
-        BIS, since=date(2026, 1, 1), fetched_at_utc=fetched, run_id=run_id
+        BIS, since=date(2026, 1, 1), clock=lambda: fetched, run_id=run_id
     )
     for page in pages_iter:
         repo.write_federal_register_documents(
