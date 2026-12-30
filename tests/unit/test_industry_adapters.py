@@ -197,6 +197,16 @@ def test_same_day_amendment_beats_the_original_whatever_the_accession_numbers():
     assert quarters(first, fixed, original)[-1].value == 170
 
 
+def test_original_cumulative_ignores_a_same_day_amendment_of_the_previous_one():
+    q1 = filing("2026-01-01", "2026-03-31", 100, "b-original")
+    h1 = filing("2026-01-01", "2026-06-30", 250, "b-original")
+    revised_q1 = filing("2026-01-01", "2026-03-31", 80, "a-amended", form="10-Q/A")
+    assert quarters(q1, h1, revised_q1)[-1].value == 150
+    # an amendment restating both sides is derived from the amended pair
+    revised_h1 = filing("2026-01-01", "2026-06-30", 270, "a-amended", form="10-Q/A")
+    assert quarters(q1, h1, revised_q1, revised_h1)[-1].value == 190
+
+
 def fixture_points(name):
     payload = json.loads((FIXTURES / name).read_text())
     facts = sec_xbrl.parse_facts(payload)
