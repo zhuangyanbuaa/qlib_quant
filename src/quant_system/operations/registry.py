@@ -28,6 +28,44 @@ def pipeline_lock(data_root: Path):
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
+# The statements below never commit, so a caller can join them to its own transaction.
+
+
+def insert_run(connection, key) -> str:
+    """The run of ``key``, created as RUNNING when there is none."""
+    now = datetime.now(UTC).isoformat()
+    connection.execute(
+        "INSERT OR IGNORE INTO pipeline_runs VALUES (?,?,?,?,?,?)",
+        (str(uuid4()), key, "RUNNING", now, now, "{}"),
+    )
+    query = "SELECT run_id FROM pipeline_runs WHERE request_key=?"
+    return connection.execute(query, (key,)).fetchone()[0]
+
+
+def update_run(connection, run_id, status, summary):
+    connection.execute(
+        "UPDATE pipeline_runs SET status=?,summary_json=?,updated_at_utc=? WHERE run_id=?",
+        (status, json.dumps(summary, default=str), datetime.now(UTC).isoformat(), run_id),
+    )
+
+
+def reset_step(connection, run_id, name):
+    """NOT_STARTED, keeping the attempt count and the stored result."""
+    connection.execute(
+        """INSERT INTO pipeline_steps VALUES (?,?, 'NOT_STARTED',0,?,'{}')
+        ON CONFLICT(run_id,step) DO UPDATE SET status='NOT_STARTED',
+        updated_at_utc=excluded.updated_at_utc""",
+        (run_id, name, datetime.now(UTC).isoformat()),
+    )
+
+
+def step_row(connection, run_id, name):
+    row = connection.execute(
+        "SELECT * FROM pipeline_steps WHERE run_id=? AND step=?", (run_id, name)
+    ).fetchone()
+    return dict(row) if row else None
+
+
 class PipelineRegistry:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -50,12 +88,8 @@ class PipelineRegistry:
         self.connection.close()
 
     def start(self, key):
-        now = datetime.now(UTC).isoformat()
         with self.connection:
-            self.connection.execute(
-                "INSERT OR IGNORE INTO pipeline_runs VALUES (?,?,?,?,?,?)",
-                (str(uuid4()), key, "RUNNING", now, now, "{}"),
-            )
+            insert_run(self.connection, key)
         return dict(
             self.connection.execute(
                 "SELECT * FROM pipeline_runs WHERE request_key=?", (key,)
@@ -63,10 +97,7 @@ class PipelineRegistry:
         )
 
     def step(self, run_id, name):
-        row = self.connection.execute(
-            "SELECT * FROM pipeline_steps WHERE run_id=? AND step=?", (run_id, name)
-        ).fetchone()
-        return dict(row) if row else None
+        return step_row(self.connection, run_id, name)
 
     def begin_step(self, run_id, name):
         with self.connection:
@@ -93,10 +124,7 @@ class PipelineRegistry:
 
     def finish(self, run_id, status, summary):
         with self.connection:
-            self.connection.execute(
-                "UPDATE pipeline_runs SET status=?,summary_json=?,updated_at_utc=? WHERE run_id=?",
-                (status, json.dumps(summary, default=str), datetime.now(UTC).isoformat(), run_id),
-            )
+            update_run(self.connection, run_id, status, summary)
 
     def stages(self, run_id):
         return [

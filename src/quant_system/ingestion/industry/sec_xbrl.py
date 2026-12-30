@@ -4,7 +4,9 @@ Cash-flow facts are year-to-date. A fact lasting one quarter is the quarter valu
 cumulative one minus the previous cumulative fact with the same start gives the quarter.
 Nothing is estimated: without the previous fact there is no value. The previous fact is taken
 as known when the cumulative one was filed, so a later restatement of only one side is never
-mixed in. Between a reported and a derived quarter the newer filing wins. Text is untrusted data.
+mixed in. Between a reported and a derived quarter the newer filing wins. On one day an amendment
+(form ``.../A``) wins; accession numbers only make the order deterministic, since those of
+different filer agents do not follow time. Text is untrusted data.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from quant_system.ingestion.base import ProviderError
 from quant_system.ingestion.industry.base import Fetcher, FetchResult, Point, decode_json
 from quant_system.ingestion.industry.registry import SeriesConfig
 
-VERSION = "sec-companyconcept-v2"
+VERSION = "sec-companyconcept-v3"
 URL = "https://data.sec.gov/api/xbrl/companyconcept/CIK{cik:010d}/us-gaap/{tag}.json"
 QUARTER_DAYS = (80, 100)
 # Half year, nine months, fiscal year (52 / 53 weeks). Other durations are not cumulative facts.
@@ -30,6 +32,7 @@ class Fact:
     value: float
     filed: date
     accession: str
+    amended: bool = False
 
 
 def _within(days: int, band: tuple[int, int]) -> bool:
@@ -46,6 +49,7 @@ def parse_facts(payload: object) -> list[Fact]:
                 value=float(entry["val"]),
                 filed=date.fromisoformat(entry["filed"]),
                 accession=str(entry["accn"]),
+                amended=str(entry.get("form", "")).endswith("/A"),
             )
             for entry in payload["units"]["USD"]
         ]
@@ -54,19 +58,19 @@ def parse_facts(payload: object) -> list[Fact]:
 
 
 def _latest(facts: list[Fact]) -> list[Fact]:
-    """One fact per (start, end): the latest ``filed`` wins."""
+    """One fact per (start, end): the latest ``filed`` wins, then the amendment."""
     latest: dict[tuple[date | None, date], Fact] = {}
-    for fact in sorted(facts, key=lambda f: (f.filed, f.accession)):
+    for fact in sorted(facts, key=lambda f: (f.filed, f.amended, f.accession)):
         latest[(fact.start, fact.end)] = fact
     return list(latest.values())
 
 
 def quarterly_points(facts: list[Fact], series_id: str, url: str, tag: str) -> list[Point]:
-    """One value per quarter end: the newer filing wins, a reported quarter on the same day."""
+    """One value per quarter end: newer filing, then amendment, then a reported quarter."""
     durations = [f for f in facts if f.start is not None]
-    best: dict[date, tuple[tuple[date, bool], Point]] = {}
+    best: dict[date, tuple[tuple[date, bool, bool], Point]] = {}
 
-    def offer(rank: tuple[date, bool], point: Point) -> None:
+    def offer(rank: tuple[date, bool, bool], point: Point) -> None:
         if point.period_end not in best or rank > best[point.period_end][0]:
             best[point.period_end] = (rank, point)
 
@@ -74,7 +78,7 @@ def quarterly_points(facts: list[Fact], series_id: str, url: str, tag: str) -> l
         days = (fact.end - fact.start).days
         if _within(days, QUARTER_DAYS):
             offer(
-                (fact.filed, True),
+                (fact.filed, fact.amended, True),
                 Point(series_id, fact.end, fact.value, url,
                       f"{tag} {fact.accession} {fact.start}..{fact.end}",
                       period_start=fact.start, published_date=fact.filed),
@@ -91,9 +95,9 @@ def quarterly_points(facts: list[Fact], series_id: str, url: str, tag: str) -> l
         ]
         if not previous:
             continue
-        prior = max(previous, key=lambda f: (f.filed, f.end, f.accession))
+        prior = max(previous, key=lambda f: (f.filed, f.amended, f.end, f.accession))
         offer(
-            (fact.filed, False),
+            (fact.filed, fact.amended, False),
             Point(series_id, fact.end, fact.value - prior.value, url,
                   f"{tag} {fact.accession} {fact.start}: YTD {fact.end} - YTD {prior.end}",
                   period_start=prior.end + timedelta(days=1), published_date=fact.filed,
