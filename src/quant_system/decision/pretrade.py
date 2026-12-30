@@ -14,11 +14,12 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import pandas as pd
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from quant_system.decision.holding_exits import CASH_SYMBOLS
-from quant_system.decision.journal import reconstruct_open_positions
+from quant_system.decision.holding_exits import CASH_SYMBOLS, load_session_bars
+from quant_system.decision.journal import is_core, realized_sales, reconstruct_open_positions
 from quant_system.decision.labels import GATE_NAMES, TIER_NAMES, label
 from quant_system.decision.portfolio_risk import (
     PCT_RULES,
@@ -40,7 +41,12 @@ from quant_system.domain.clocks import NyseSessionClock
 from quant_system.quality.prices import price_quality_mask
 from quant_system.storage.duckdb import DuckDBAnalytics
 from quant_system.storage.sqlite import OperationsRegistry
-from quant_system.strategy.config import RiskTier, RiskTiersConfig, load_risk_tiers
+from quant_system.strategy.config import (
+    RiskTier,
+    RiskTiersConfig,
+    load_ratchet_trend_pullback_config,
+    load_risk_tiers,
+)
 
 MAX_S_DRIFT = 0.005  # live S against the logged S of the same signal
 MAX_PRICE_GAP = 0.20  # a leveraged --price this far from the close is taken for a typo
@@ -53,6 +59,7 @@ CHECK_NAMES = (
     "没有持有同一只（不加仓）",
     "买入后不超限额",
     "股数至少 1",
+    "月度亏损和冷静期",
 )
 RULE_NAMES = {
     "risk_per_trade": "单笔风险",
@@ -91,6 +98,7 @@ class PretradeConfig(BaseModel):
     single_stock_2x_products: tuple[str, ...] = ()
     semiconductor_leveraged: SemiconductorGroup = SemiconductorGroup()
     inverse_products: tuple[str, ...] = ()
+    monthly_loss_limit_pct: float | None = Pct
 
 
 def load_pretrade_config(path: Path) -> PretradeConfig:
@@ -127,6 +135,8 @@ def missing_settings(
     for name in () if tier else ("risk_per_trade_pct", "max_stock_positions"):
         if getattr(config, name) is None:
             missing.append(f"pretrade.{name}")
+    if config.monthly_loss_limit_pct is None:
+        missing.append("pretrade.monthly_loss_limit_pct")
     leveraged = [r["symbol"] for r in rows if r["multiplier"] > 1]
     for symbol in leveraged:
         if caps.get(symbol) is None:
@@ -286,6 +296,60 @@ def _funding(amount: float, rows: list[dict[str, Any]], cash: float, tier_name: 
     return paid | ({"deficit": need - amount} if need > amount else {})
 
 
+def _brake(
+    positions: list | None,
+    sales: list | None,
+    holdings: list[dict[str, Any]] | None,
+    cash: float | None,
+    limit: float | None,
+    today: date,
+) -> list[str]:
+    """Monthly loss limit and the same-day cooldown; core and cash ETFs do not count.
+
+    Messages carry percentages only: they get pasted into plan files.
+    """
+    found = [] if limit is not None else ["未配置 pretrade.monthly_loss_limit_pct"]
+    if positions is None or sales is None:
+        return [*found, "交易日志读取失败，无法判断"]
+    counted = [s for s in sales if not s.core and s.symbol not in CASH_SYMBOLS]
+    sold = [(s, s.fill_time_utc.astimezone(NY).date()) for s in counted]
+    # a split re-entered at cost leaves a rounding difference, which is not a losing sale
+    # >=: a sale dated after today is a typo or a time-zone slip, and must not slip through
+    if any(day >= today and s.pnl < -0.01 * s.quantity for s, day in sold):
+        found.append("今天有亏损卖出，明天再看")
+    if holdings is None:
+        return [*found, "组合未知，无法计算本月亏损"]
+    if limit is None:
+        return found
+    skip = {*CASH_SYMBOLS, *(p.symbol for p in positions if is_core(p))}
+    realized = sum(s.pnl for s, d in sold if (d.year, d.month) >= (today.year, today.month))
+    # open losses count too, or holding on to a loser would never trip the limit
+    floating = sum(min(r["unrealized_pnl"], 0.0) for r in holdings if r["symbol"] not in skip)
+    loss = -(realized + floating) / (cash + sum(r["market_value"] for r in holdings))
+    if loss >= limit - TOLERANCE:
+        found.append(f"本月亏损 {loss:.1%}，达到上限 {limit:.1%}")
+    return found
+
+
+def _reference_stop(
+    repository, database_path: Path, symbol: str, session: date
+) -> tuple[float | None, float]:
+    """(close - trail ATRs, the multiple) on the signal session; None if the bar is unusable."""
+    cfg = load_ratchet_trend_pullback_config()
+    bars, mixed = load_session_bars(
+        repository=repository,
+        database_path=database_path,
+        symbol=symbol,
+        sessions=pd.DatetimeIndex([]),
+        as_of=session,
+        cfg=cfg,
+    )
+    if bars is None or mixed or bars.dates[-1].date() != session or not bars.valid[-1]:
+        return None, cfg.trail_atr
+    stop = float(bars.c[-1] - cfg.trail_atr * bars.atr14[-1])
+    return (stop if math.isfinite(stop) and stop > 0 else None), cfg.trail_atr
+
+
 def run_pretrade_check(
     *,
     repository,
@@ -313,7 +377,7 @@ def run_pretrade_check(
     underlying, multiplier = mapping.get(symbol, (symbol, 1.0))
     is_leveraged = symbol in mapping
     problems: list[list[str]] = [[] for _ in CHECK_NAMES]
-    data, signal, levels, held, limit_problems, size = problems
+    data, signal, levels, held, limit_problems, size, brake = problems
     notes: list[str] = []
 
     # live rescan of the signal symbol
@@ -462,13 +526,31 @@ def run_pretrade_check(
         elif used <= stop:
             levels.append(f"价格 {_money(used)} 不高于 S {_money(stop)}")
 
+    positions = sales = None
     try:
         with OperationsRegistry(operations_database_path) as registry:
-            open_symbols = {p.symbol for p in reconstruct_open_positions(registry.manual_fills())}
-        if symbol in open_symbols:
+            fills = registry.manual_fills()
+        positions = reconstruct_open_positions(fills)
+        sales = realized_sales(fills)
+        if symbol in {p.symbol for p in positions}:
             held.append(f"已持有 {symbol}")
     except Exception as error:
         held.append(f"交易日志读取失败：{type(error).__name__}")
+    brake += _brake(positions, sales, holdings, cash, config.monthly_loss_limit_pct, today)
+
+    # a stock the user likes without a system entry: reference numbers only, never a pass
+    no_entry_stock = (
+        row is None
+        and not is_leveraged
+        and symbol not in CASH_SYMBOLS
+        and symbol not in {s.upper() for s in config.inverse_products}
+    )
+    manual_stop = manual_shares = manual_binding = trail_atr = None
+    if no_entry_stock and not data:
+        try:
+            manual_stop, trail_atr = _reference_stop(repository, database_path, symbol, session)
+        except Exception as error:
+            notes.append(f"参考止损无法计算：{type(error).__name__}")
 
     # limits and share count
     shares = shares_at_abandon = binding = None
@@ -516,7 +598,18 @@ def run_pretrade_check(
                 gap = abandon / signal_close - 1
                 at_abandon = used * (1 + multiplier * gap)
                 shares_at_abandon = count(at_abandon, abandon)[0]
-        bought = max(shares or 0, 1) * valued(used)
+        if manual_stop is not None:
+            # without a signal record the risk report counts the holding as loose
+            loose_new = tier and tier.loose_total_cap is not None
+            manual_shares, manual_binding = max_shares(
+                price=valued(used),
+                per_share_risk=used - manual_stop,
+                new=new | ({"loose": True} if loose_new else {}),
+                **common,
+            )
+            if loose_new:
+                new["loose"] = True
+        bought = max(shares or manual_shares or 0, 1) * valued(used)
         same = [r for r in holdings if r["symbol"] == symbol and not r.get("core")]
         after = [r for r in holdings if r not in same]
         after.append(new | {"market_value": bought + sum(r["market_value"] for r in same)})
@@ -557,6 +650,17 @@ def run_pretrade_check(
         "signal_id": signal_id,
         "notes": notes,
         "command": command,
+        "no_entry_stock": no_entry_stock,
+        "manual_stop": manual_stop,
+        "manual_shares": manual_shares,
+        "manual_binding": manual_binding,
+        "trail_atr": trail_atr,
+        "only_signal_missing": (
+            no_entry_stock
+            and (manual_shares or 0) >= 1
+            and not (data or held or limit_problems or brake)
+            and set(signal) <= {f"{underlying} 在 {session} 没有买点", "不在扫描名单里"}
+        ),
     }
     if tier:
         result |= {"active_tier": tiers.active_tier, "gate": gate, "funding": funding}
@@ -606,7 +710,21 @@ def render_pretrade(result: dict[str, Any], earnings: date | None = None) -> str
         lines.append(f"按放弃线买入的股数：{result['shares_at_abandon']}{estimate}")
     high = "放弃线" if abandon is None else _money(abandon)
     low = "S" if stop is None else _money(stop)
-    if result["leveraged"]:
+    reference = result["manual_stop"]
+    if reference is not None:
+        shares = result["manual_shares"]
+        count = "未知" if shares is None else f"{shares}（受限于{result['manual_binding']}）"
+        lines += [
+            "系统外买入，规则没有通过",
+            f"参考止损（收盘价 − {result['trail_atr']:g} × ATR14）：{_money(reference)}",
+            f"按参考止损最多股数：{count}",
+        ]
+    if result["no_entry_stock"]:
+        verdict = "通过" if result["only_signal_missing"] else "不通过"
+        lines.append(f"除系统买点外：{verdict}")
+    if reference is not None:
+        lines.append(f"次日开盘不高于 {_money(reference)}，就不买")
+    elif result["leveraged"]:
         lines.append(f"标的开盘高于 {high} 或不高于 {low}，今天不买")
     else:
         lines.append(f"次日开盘高于 {high} 或不高于 {low}，就不买")

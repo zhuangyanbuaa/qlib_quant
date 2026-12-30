@@ -3452,6 +3452,9 @@ def journal_add_fill(
 ) -> None:
     """Record a manual broker fill in operations SQLite."""
     settings = get_settings()
+    # a date alone would be read as 00:00 UTC, which is the previous day in New York
+    if fill_time and len(fill_time) <= 10:
+        raise typer.BadParameter(f"--fill-time needs a time, not only a date: {fill_time}")
     filled_at = _parse_cli_datetime(fill_time) if fill_time else datetime.now(UTC)
     created_at = datetime.now(UTC)
     try:

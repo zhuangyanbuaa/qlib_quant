@@ -45,9 +45,23 @@ class OpenPosition:
         return payload
 
 
-def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition]:
-    """Reconstruct long-only open positions from manual BUY/SELL fills."""
+@dataclass(frozen=True)
+class RealizedSale:
+    """One SELL fill with its average-cost profit, commissions excluded."""
+
+    symbol: str
+    fill_time_utc: datetime
+    quantity: int
+    core: bool
+    pnl: float
+
+
+def _replay(
+    fills: list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], list[RealizedSale]]:
+    """Per-symbol holding states after all fills, and every SELL in fill order."""
     states: dict[str, dict[str, Any]] = {}
+    sales: list[RealizedSale] = []
     ordered = sorted(fills, key=lambda row: (row["fill_time_utc"], row["created_at_utc"]))
     for row in ordered:
         symbol = str(row["symbol"]).upper()
@@ -111,6 +125,9 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
             if quantity > state["quantity"]:
                 raise ValueError(f"SELL quantity exceeds open position for {symbol}")
             average_cost = state["cost_basis"] / state["quantity"]
+            core = state["strategy"] == "core" and symbol in CORE_SYMBOLS
+            pnl = (price - average_cost) * quantity
+            sales.append(RealizedSale(symbol, fill_time, quantity, core, pnl))
             state["quantity"] -= quantity
             state["cost_basis"] -= average_cost * quantity
             state["realized_sell_commission"] += commission
@@ -120,7 +137,17 @@ def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition
             raise ValueError(f"unsupported fill side: {side}")
         state["last_fill_time_utc"] = fill_time
         state["last_recorded_at_utc"] = max(state["last_recorded_at_utc"] or recorded, recorded)
+    return states, sales
 
+
+def realized_sales(fills: list[dict[str, Any]]) -> list[RealizedSale]:
+    """Every SELL of the journal with what it made or lost."""
+    return _replay(fills)[1]
+
+
+def reconstruct_open_positions(fills: list[dict[str, Any]]) -> list[OpenPosition]:
+    """Reconstruct long-only open positions from manual BUY/SELL fills."""
+    states = _replay(fills)[0]
     positions: list[OpenPosition] = []
     for symbol, state in sorted(states.items()):
         if state["quantity"] <= 0:
