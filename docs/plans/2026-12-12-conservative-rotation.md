@@ -576,7 +576,8 @@ starts with the first snapshot run; CBOE put / call not built).
   snapshots build a history for later study through a plan amendment.
 - The implied move feeds the dashboard, the stock detail page and the Claude event brief (as
   script data spliced verbatim).
-- Not built: max pain, gamma exposure, paid feeds (Polygon, ORATS).
+- Not built: max pain, gamma exposure, paid feeds (Polygon, ORATS). Exception (2026-12-30,
+  `2026-12-30-gex-dix-sentiment.md`): index-level GEX is shown, display only; no rule reads it.
 
 Dashboard tabs from Track B: "Macro & Events" (calendar, Claude analysis, reaction on the last
 release close: SPY return, breadth change, gate states), "Sentiment", "Inbox". Existing briefs

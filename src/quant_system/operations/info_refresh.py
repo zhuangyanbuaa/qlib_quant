@@ -81,6 +81,15 @@ def _options_snapshot(context: InfoContext) -> dict[str, Any]:
     return info_sources.options_snapshot(context.settings, clock=context.clock, symbols=symbols)
 
 
+def _squeezemetrics(context: InfoContext) -> dict[str, Any]:
+    return info_sources.squeezemetrics(
+        context.settings,
+        session=context.session,
+        clock=context.clock,
+        requested_at_utc=context.previous.get("requested_at_utc"),
+    )
+
+
 def _board_prices(context: InfoContext) -> dict[str, Any]:
     return info_sources.board_prices(
         context.settings,
@@ -98,6 +107,8 @@ def _fred_observations(context: InfoContext) -> dict[str, Any]:
 
 
 STEPS: tuple[InfoStep, ...] = (
+    # first: the retry starts 15 minutes after the job did, so the two requests stay apart
+    InfoStep("squeezemetrics", "fetch", _squeezemetrics),
     InfoStep("earnings_calendar", "fetch", _fetch("earnings_calendar")),
     InfoStep("options_snapshot", "fetch", _options_snapshot),
     InfoStep("board_prices", "fetch", _board_prices),

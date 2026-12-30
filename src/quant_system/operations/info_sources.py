@@ -6,8 +6,9 @@ are the payload the matching CLI command prints. Display only: no rule or gate r
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +19,7 @@ from quant_system.board import industry as industry_board_module
 from quant_system.board import options as options_board_module
 from quant_system.board import sentiment as sentiment_board_module
 from quant_system.decision.journal import reconstruct_open_positions
+from quant_system.domain.clocks import NyseSessionClock
 from quant_system.events.calendar import StaleConfig, build_calendar, write_calendar
 from quant_system.events.fomc import load_fomc_calendar
 from quant_system.ingestion.base import ProviderError
@@ -33,6 +35,7 @@ from quant_system.ingestion.factory import (
     build_guard,
     build_options_adapter,
     build_price_service,
+    build_squeezemetrics_adapter,
 )
 from quant_system.ingestion.federal_register import load_federal_register_settings, resume_since
 from quant_system.ingestion.fred import load_macro_source_settings, release_configs
@@ -43,6 +46,7 @@ from quant_system.ingestion.industry.registry import load_industry_registry
 from quant_system.ingestion.industry.service import run_source
 from quant_system.ingestion.options import load_options_settings
 from quant_system.ingestion.reliability import RequestBudgetExceeded
+from quant_system.ingestion.squeezemetrics import RateLimitedError, load_squeezemetrics_settings
 from quant_system.logging import get_logger
 from quant_system.settings import PROJECT_ROOT
 from quant_system.storage.duckdb import DuckDBAnalytics
@@ -62,6 +66,9 @@ CFTC_COT_CONFIG_PATH = SOURCES_DIR / "cftc_cot.yaml"
 OPTIONS_CONFIG_PATH = SOURCES_DIR / "options.yaml"
 PRICES_CONFIG_PATH = SOURCES_DIR / "prices.yaml"
 INDUSTRY_CONFIG_PATH = SOURCES_DIR / "industry.yaml"
+SQUEEZEMETRICS_CONFIG_PATH = SOURCES_DIR / "squeezemetrics.yaml"
+SQUEEZE_SPACING = timedelta(minutes=15)  # the source asks for this between checks
+SQUEEZE_MAX_WAIT = timedelta(seconds=120)
 NY = ZoneInfo("America/New_York")
 logger = get_logger(__name__)
 
@@ -250,6 +257,79 @@ def cftc_cot(
         entry["error"] = str(error)
         status = "FAILED"
     return {"status": status, **entry}
+
+
+def squeezemetrics(
+    settings,
+    *,
+    session: date,
+    clock: Callable[[], datetime] | None = None,
+    requested_at_utc: str | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    config_path: Path = SQUEEZEMETRICS_CONFIG_PATH,
+) -> dict[str, Any]:
+    """Append new or changed DIX / GEX rows; FAILED while ``session`` is overdue.
+
+    ``requested_at_utc`` is the request time of an earlier attempt, to keep requests apart.
+    """
+    clock = clock or (lambda: datetime.now(UTC))
+    if requested_at_utc:
+        wait = datetime.fromisoformat(requested_at_utc) + SQUEEZE_SPACING - clock()
+        if wait > SQUEEZE_MAX_WAIT:
+            return {
+                "status": "FAILED", "reason": "too_soon", "requested_at_utc": requested_at_utc,
+            }  # fmt: skip
+        if wait > timedelta(0):
+            sleep(wait.total_seconds())
+    config = load_squeezemetrics_settings(config_path)
+    adapter = build_squeezemetrics_adapter(settings, config)
+    repository = ParquetRepository(settings.resolved_data_dir)
+    stored: dict[tuple[str, date], tuple[datetime, float]] = {}
+    for row in repository.read_survey_observations().to_pylist():
+        if row["series_id"].startswith("SQZME_"):
+            key = (row["series_id"], row["observation_date"])
+            if key not in stored or row["fetched_at_utc"] >= stored[key][0]:
+                stored[key] = (row["fetched_at_utc"], row["value"])
+    run_id = uuid4()
+    requested = clock().astimezone(UTC).isoformat()
+    try:
+        snapshot = adapter.fetch(
+            clock=clock, run_id=run_id, stored_latest=max((d for _, d in stored), default=None)
+        )
+    except RateLimitedError as error:
+        return {
+            "status": "SKIPPED", "reason": "rate_limited", "error": str(error),
+            "requested_at_utc": requested,
+        }  # fmt: skip
+    except Exception as error:  # the request time must survive for the retry
+        return {
+            "status": "FAILED", "error_type": type(error).__name__, "error": str(error),
+            "requested_at_utc": requested,
+        }  # fmt: skip
+    changed = [
+        item
+        for item in snapshot.observations
+        if stored.get((item.series_id, item.observation_date), (None, None))[1] != item.value
+    ]
+    if changed:
+        repository.write_survey_observations(changed, run_id=run_id, batch_id="sqzme")
+    latest = max((item.observation_date for item in snapshot.observations), default=None)
+    result: dict[str, Any] = {
+        "status": "SUCCESS",
+        "rows": len(changed),
+        "revised": sum((item.series_id, item.observation_date) in stored for item in changed),
+        "skipped_future": snapshot.skipped_future,
+        "latest_observation": latest and latest.isoformat(),
+        "requested_at_utc": requested,
+        "ingestion_run_id": str(run_id),
+    }
+    if not any(item.observation_date == session for item in snapshot.observations):
+        # only an early close may end without the row; a normal day must stay retryable
+        early = NyseSessionClock().session_close_utc(session).astimezone(NY).hour < 16
+        published_by = datetime(session.year, session.month, session.day, 18, tzinfo=NY)
+        if not early or snapshot.fetched_at_utc >= published_by:
+            result.update(status="FAILED", reason="not_published")
+    return result
 
 
 def _earnings_calendar_symbols(settings) -> tuple[str, ...]:

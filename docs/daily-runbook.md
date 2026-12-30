@@ -294,13 +294,14 @@ the automation does not need reinstalling; the next tick reads the new
 
 ### The scheduled `info` job
 
-- When: from 60 minutes after the actual close (usually 06:00 Tokyo the next day during US
-  daylight saving time) until 90 minutes before the next session opens. Like the other
+- When: from 150 minutes after the actual close (`info_after_close_minutes`; usually 07:30 Tokyo
+  the next day during US daylight saving time) until 90 minutes before the next session opens. Like the other
   scheduled jobs, it does not run unless Telegram is configured.
 - Two phases, each a child process: `fetch` (at most 50 minutes, leaving 10 for the boards),
   then `boards` (at most 10 minutes). The boards phase still runs after a failed or timed-out
   fetch.
-- Fetched: earnings calendar, option snapshot (holdings and semiconductor leaders; option
+- Fetched: SqueezeMetrics GEX / DIX (first; on early-close days the same-day value arrives with
+  the next run), earnings calendar, option snapshot (holdings and semiconductor leaders; option
   history cannot be backfilled), board prices, FRED release dates, Federal Register, CFTC COT,
   FRED observations (last session of the week only) and the four automatic industry sources.
   Boards: sentiment, options, calendar, industry.

@@ -85,7 +85,7 @@ def session_windows(config, now):
                         signal_session=signal,
                         order_session=order,
                         due=clock.session_close_utc(signal)
-                        + timedelta(minutes=config.after_close_minutes),
+                        + timedelta(minutes=config.info_after_close_minutes),
                         deadline=opened - timedelta(minutes=config.premarket_minutes + 30),
                     )
                 )

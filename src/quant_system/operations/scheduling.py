@@ -27,6 +27,7 @@ class DailySchedule(BaseModel):
     name: str = Field(default="daily", pattern=r"^[a-z0-9_-]+$")
     trigger: Literal["after_close", "premarket"] = "after_close"
     after_close_minutes: int = Field(default=60, ge=30, le=360)
+    info_after_close_minutes: int = Field(default=60, ge=30, le=360)
     premarket_minutes: int = Field(default=60, ge=10, le=240)
     manual_news: bool = True
     poll_seconds: int = Field(default=60, ge=60, le=600)

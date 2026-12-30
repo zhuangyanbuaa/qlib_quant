@@ -3,6 +3,8 @@ digest_config_path: configs/reports/daily_digest.yaml
 market_context_config_path: configs/sources/market_context.yaml
 trigger: after_close
 after_close_minutes: 60
+# info only: GEX / DIX publish around 18:00 New York time
+info_after_close_minutes: 150
 premarket_minutes: 60
 manual_news: true
 poll_seconds: 60
