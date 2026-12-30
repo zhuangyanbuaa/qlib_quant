@@ -162,15 +162,19 @@ class ScheduleState:
             self.db.execute("SELECT * FROM scheduled_daily_runs WHERE job_key=?", (key,)).fetchone()
         )
 
-    def reserve(self, key, next_at):
+    def reserve(self, key, next_at, *, within=None):
+        """``within(db)`` commits or rolls back together with the reservation."""
         with self.db:
             self.db.execute(
                 "UPDATE scheduled_daily_runs SET status='RUNNING',attempts=attempts+1,"
                 "next_at=?,result_json='{}' WHERE job_key=?",
                 (next_at.isoformat(), key),
             )
+            if within:
+                within(self.db)
 
-    def recover(self, prefix=None):
+    def recover(self, prefix=None, *, resolve=None):
+        """``resolve(row)`` may replace the outcome: (status, result, within)."""
         query = "SELECT * FROM scheduled_daily_runs WHERE status='RUNNING'"
         if prefix is not None:
             rows = self.db.execute(
@@ -179,18 +183,22 @@ class ScheduleState:
         else:
             rows = self.db.execute(query).fetchall()
         for row in rows:
-            self.finish(
-                row["job_key"], "FAILED", {"status": "FAILED", "error_type": "InterruptedPipeline"}
-            )
+            status, within = "FAILED", None
+            result = {"status": "FAILED", "error_type": "InterruptedPipeline"}
+            if resolve and (resolved := resolve(row)):
+                status, result, within = resolved
+            self.finish(row["job_key"], status, result, within=within)
         return rows
 
-    def finish(self, key, status, result):
+    def finish(self, key, status, result, *, within=None):
         result = {"observed_at_utc": datetime.now(UTC).isoformat(), **result}
         with self.db:
             self.db.execute(
                 "UPDATE scheduled_daily_runs SET status=?,result_json=? WHERE job_key=?",
                 (status, json.dumps(result, default=str), key),
             )
+            if within:
+                within(self.db)
 
     def enqueue(self, key, destination, text, now):
         with self.db:

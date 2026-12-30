@@ -23,7 +23,8 @@ from quant_system.operations.digest_notifications import (
     redact_pages,
 )
 from quant_system.operations.info_refresh import (
-    finish_info_run,
+    close_info_run,
+    reopen_info_run,
     run_info_job,
     run_process,
 )
@@ -316,19 +317,21 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                     ).encode()
                 ).hexdigest()
                 prefix = f"{config.name}|session|"
-                for interrupted in state.recover(prefix=prefix):
+
+                def resolve(row):
+                    if row["job_key"].split("|")[-2] != "info":
+                        return None
+                    # Silent job: never paged; a spent job is closed so ticks stop failing.
+                    spent = row["attempts"] >= config.pipeline_attempts
+                    status = "DEGRADED" if spent else "FAILED"
+                    result = {"status": status, "error_type": "InterruptedPipeline"}
+                    session = date.fromisoformat(row["session"])
+                    closing = close_info_run(settings.resolved_data_dir, session, status, result)
+                    return "DONE" if spent else "FAILED", result, closing
+
+                for interrupted in state.recover(prefix=prefix, resolve=resolve):
                     kind = interrupted["job_key"].split("|")[-2]
                     if kind == "info":
-                        # Silent job: never paged; a spent job is closed so ticks stop failing.
-                        if interrupted["attempts"] >= config.pipeline_attempts:
-                            result = {"status": "DEGRADED", "error_type": "InterruptedPipeline"}
-                            state.finish(interrupted["job_key"], "DONE", result)
-                            finish_info_run(
-                                settings,
-                                date.fromisoformat(interrupted["session"]),
-                                "DEGRADED",
-                                result,
-                            )
                         continue
                     if not kind.startswith("snapshot_"):
                         signal = date.fromisoformat(interrupted["session"])
@@ -384,7 +387,13 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                         )
                         attempt = job["attempts"] + 1
                         final_attempt = attempt >= config.pipeline_attempts
-                        state.reserve(key, now + delay)
+                        reopen = (
+                            reopen_info_run(settings.resolved_data_dir, window["signal_session"])
+                            if kind == "info"
+                            else None
+                        )
+                        state.reserve(key, now + delay, within=reopen)
+                        closing = None
                         try:
                             output = executor(
                                 settings,
@@ -400,6 +409,13 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                         except Exception as error:
                             status = "DEGRADED" if kind == "info" and final_attempt else "FAILED"
                             output = {"status": status, "error_type": type(error).__name__}
+                            if kind == "info":
+                                closing = close_info_run(
+                                    settings.resolved_data_dir,
+                                    window["signal_session"],
+                                    status,
+                                    output,
+                                )
                         output = {
                             k: v for k, v in output.items() if k not in {"stages", "data_health"}
                         }
@@ -414,7 +430,9 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                             "SKIPPED",
                             "UNAVAILABLE",
                         }
-                        state.finish(key, "DONE" if completed else "FAILED", output)
+                        state.finish(
+                            key, "DONE" if completed else "FAILED", output, within=closing
+                        )
                         job = state.job(key, window["signal_session"].isoformat(), now)
                     output = json.loads(job["result_json"])
                     delivery_key = f"{key}|{destination}|{job['attempts']}"

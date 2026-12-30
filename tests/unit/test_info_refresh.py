@@ -371,6 +371,90 @@ def test_recover_lists_boards_not_rebuilt_by_the_interrupted_attempt(tmp_path, s
     assert status["status"] == "DEGRADED" and status["failed_steps"] == BOARD_NAMES
 
 
+# -- attempt reservation and recovery -------------------------------------------------------
+
+
+def dies(*args, **kwargs):
+    raise SystemExit("tick died")
+
+
+def run_row(current):
+    return schedule_rows(current, "SELECT status,summary_json FROM pipeline_runs")
+
+
+def test_crash_right_after_the_reservation_lists_all_boards(tmp_path, sources):
+    sources[1].add("cftc_cot")
+    current = settings(tmp_path)
+    tick(current, InProcess(current))
+    later = NOW + timedelta(minutes=16)
+    with pytest.raises(SystemExit):
+        tick(current, None, now=later, executor=dies)
+    status = info_refresh_status(current.resolved_data_dir)
+    assert status["status"] == "RUNNING"
+    assert status["failed_steps"] == ["cftc_cot", *BOARD_NAMES]
+    assert run_row(current) == [("RUNNING", "{}")] and job(current) == [("RUNNING", 2)]
+    tick(current, None, now=later + timedelta(minutes=1))
+    status = info_refresh_status(current.resolved_data_dir)
+    assert status["status"] == "DEGRADED"
+    assert status["failed_steps"] == ["cftc_cot", *BOARD_NAMES]
+    assert job(current) == [("DONE", 2)]
+
+
+def test_error_inside_the_reservation_changes_nothing(tmp_path, sources, monkeypatch):
+    sources[1].add("cftc_cot")
+    current = settings(tmp_path)
+    tick(current, InProcess(current))
+    steps = "SELECT step,status,updated_at_utc FROM pipeline_steps ORDER BY step"
+    before = (job(current), run_row(current), schedule_rows(current, steps))
+
+    def broken(*args):
+        raise RuntimeError("disk")
+
+    monkeypatch.setattr(info_refresh, "reset_step", broken, raising=False)
+    with pytest.raises(RuntimeError):
+        tick(current, None, now=NOW + timedelta(minutes=16), executor=dies)
+    assert (job(current), run_row(current), schedule_rows(current, steps)) == before
+
+
+def test_attempt_interrupted_just_before_the_deadline_is_closed_as_failed(tmp_path, sources):
+    current = settings(tmp_path)
+    late = DEADLINE - timedelta(minutes=1)
+    with pytest.raises(SystemExit):
+        tick(current, dies, now=late)
+    tick(current, None, now=DEADLINE + timedelta(minutes=1))
+    status = info_refresh_status(current.resolved_data_dir)
+    assert status["status"] == "FAILED" and status["failed_steps"] == [s.name for s in STEPS]
+    assert job(current) == [("FAILED", 1)]
+
+
+def test_recovered_run_is_retried_without_repeating_finished_fetches(tmp_path, sources):
+    current = settings(tmp_path)
+    fetch, notifier = InProcess(current), Notifier()
+
+    def dies_before_boards(argv, timeout):
+        return dies() if "boards" in argv else fetch(argv, timeout)
+
+    with pytest.raises(SystemExit):
+        tick(current, dies_before_boards, client=notifier)
+    sources[0].clear()
+    later = NOW + timedelta(minutes=16)
+    tick(current, InProcess(current, now=later), now=later, client=notifier)
+    assert sources[0] == BOARD_NAMES and not notifier.calls
+    assert info_refresh_status(current.resolved_data_dir)["status"] == "SUCCESS"
+    assert job(current) == [("DONE", 2)]
+
+
+@pytest.mark.parametrize("attempts,expected", [(1, "FAILED"), (2, "DEGRADED")])
+def test_runner_exception_closes_the_run(tmp_path, attempts, expected):
+    def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    current = settings(tmp_path)
+    for index in range(attempts):
+        tick(current, None, executor=broken, now=NOW + timedelta(minutes=16 * index))
+    assert info_refresh_status(current.resolved_data_dir)["status"] == expected
+
+
 def test_queued_messages_are_sent_before_info_starts(tmp_path):
     current = settings(tmp_path)
     notifier, sent_before_info = Notifier(), []

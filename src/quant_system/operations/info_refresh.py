@@ -24,7 +24,15 @@ from typing import Any
 
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.operations import info_sources
-from quant_system.operations.registry import PipelineBusy, PipelineRegistry, pipeline_lock
+from quant_system.operations.registry import (
+    PipelineBusy,
+    PipelineRegistry,
+    insert_run,
+    pipeline_lock,
+    reset_step,
+    step_row,
+    update_run,
+)
 from quant_system.settings import PROJECT_ROOT
 
 PHASES = ("fetch", "boards")
@@ -140,11 +148,11 @@ def _info_lock(data_root: Path):
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-def _failed_steps(registry, run_id, steps, *, boards_since=None) -> list[str]:
+def _failed_steps(step_of, run_id, steps, *, boards_since=None) -> list[str]:
     """Steps not finished; with ``boards_since`` a board success must be at least that new."""
     failed = []
     for step in steps:
-        row = registry.step(run_id, step.name)
+        row = step_of(run_id, step.name)
         ok = row is not None and row["status"] in DONE_STATES
         if ok and boards_since is not None and step.phase == "boards":
             ok = datetime.fromisoformat(row["updated_at_utc"]) >= boards_since
@@ -195,7 +203,7 @@ def run_info_phase(
                             result["failed"] = previous["failed"]
                     registry.end_step(run_id, step.name, result["status"], result)
                     results[step.name] = result["status"]
-                failed = _failed_steps(registry, run_id, steps)
+                failed = _failed_steps(registry.step, run_id, steps)
                 status = "FAILED" if failed else "SUCCESS"
                 registry.finish(run_id, status, {"failed_steps": failed})
             finally:
@@ -210,28 +218,36 @@ def run_info_phase(
     }
 
 
-def finish_info_run(settings, session: date, status: str, summary: dict[str, Any]) -> None:
-    registry = PipelineRegistry(_database(settings.resolved_data_dir))
-    try:
-        run_id = registry.start(request_key(session))["run_id"]
-        # an interrupted tick has no list of its own; boards it did not rebuild were reset
-        summary = {"failed_steps": _failed_steps(registry, run_id, STEPS), **summary}
-        registry.finish(run_id, status, summary)
-    finally:
-        registry.close()
+def reopen_info_run(data_root: Path, session: date) -> Callable[[sqlite3.Connection], None]:
+    """Writes for the transaction that reserves an attempt.
 
+    A board counts as done only when the current attempt rebuilds it, and the summary of an
+    earlier attempt must not stay visible.
+    """
+    PipelineRegistry(_database(data_root)).close()  # the tables exist before the transaction
 
-def _reset_boards(settings, session: date) -> None:
-    """A board counts as done only when the current attempt rebuilds it."""
-    registry = PipelineRegistry(_database(settings.resolved_data_dir))
-    try:
-        run_id = registry.start(request_key(session))["run_id"]
+    def reopen(db) -> None:
+        run_id = insert_run(db, request_key(session))
         for step in STEPS:
-            row = registry.step(run_id, step.name)
-            if step.phase == "boards" and row:
-                registry.end_step(run_id, step.name, "NOT_STARTED", json.loads(row["result_json"]))
-    finally:
-        registry.close()
+            if step.phase == "boards":
+                reset_step(db, run_id, step.name)
+        update_run(db, run_id, "RUNNING", {})
+
+    return reopen
+
+
+def close_info_run(
+    data_root: Path, session: date, status: str, summary: dict[str, Any]
+) -> Callable[[sqlite3.Connection], None]:
+    """Writes for the transaction that records an attempt which did not close its run."""
+    PipelineRegistry(_database(data_root)).close()
+
+    def close(db) -> None:
+        run_id = insert_run(db, request_key(session))
+        failed = _failed_steps(lambda run, name: step_row(db, run, name), run_id, STEPS)
+        update_run(db, run_id, status, {"failed_steps": failed, **summary})
+
+    return close
 
 
 def run_process(argv: list[str], timeout_seconds: float) -> int | None:
@@ -291,7 +307,6 @@ def run_info_job(
     clock = clock or ((lambda: now_utc) if now_utc is not None else _utc_now)
     session, deadline = window["signal_session"], window["deadline"]
     started = _utc_now()
-    _reset_boards(settings, session)
     children: dict[str, Any] = {}
 
     def child(phase: str, budget: timedelta) -> None:
@@ -319,7 +334,7 @@ def run_info_job(
     registry = PipelineRegistry(_database(settings.resolved_data_dir))
     try:
         run_id = registry.start(request_key(session))["run_id"]
-        failed = _failed_steps(registry, run_id, STEPS, boards_since=started)
+        failed = _failed_steps(registry.step, run_id, STEPS, boards_since=started)
         status = (
             "SUCCESS"
             if not failed

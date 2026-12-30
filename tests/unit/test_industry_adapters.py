@@ -174,7 +174,27 @@ def test_derived_quarter_uses_prior_cumulative_known_when_cumulative_was_filed()
     q4 = quarters(nine, year, restated)[-1]
     assert (q4.value, q4.published_date) == (250, date(2026, 2, 1))
     assert not quarters(year, restated)  # no version of the nine months was known then
-    assert sec_xbrl.VERSION == "sec-companyconcept-v2"
+    assert sec_xbrl.VERSION == "sec-companyconcept-v3"
+
+
+def filing(start, end, value, accn, form="10-Q", filed="2026-08-01"):
+    return fact(start, end, value, filed) | {"accn": accn, "form": form}
+
+
+def test_same_day_amendment_beats_the_original_whatever_the_accession_numbers():
+    q1 = fact("2026-01-01", "2026-03-31", 100, filed="2026-05-01")
+    # the amendment comes from another filer agent, so its accession number sorts first
+    original = filing("2026-01-01", "2026-06-30", 250, "b-original")
+    amended = filing("2026-01-01", "2026-06-30", 270, "a-amended", form="10-Q/A")
+    for entries in ((q1, original, amended), (q1, amended, original)):
+        assert quarters(*entries)[-1].value == 170
+    # an amended cumulative fact also beats the quarter reported that day
+    direct = filing("2026-04-01", "2026-06-30", 150, "c-direct")
+    assert quarters(q1, direct, amended)[-1].value == 170
+    # and the amended previous cumulative is the one subtracted
+    first = filing("2026-01-01", "2026-03-31", 100, "b-q1", filed="2026-05-01")
+    fixed = filing("2026-01-01", "2026-03-31", 80, "a-q1", form="10-Q/A", filed="2026-05-01")
+    assert quarters(first, fixed, original)[-1].value == 170
 
 
 def fixture_points(name):
