@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 45
     env:
       UV_PYTHON: "3.12"
+      # Typer forces colour on GitHub Actions, which breaks tests that read CLI text.
+      _TYPER_FORCE_DISABLE_TERMINAL: "1"
     steps:
       - uses: actions/checkout@v7
         with:
