@@ -4,12 +4,22 @@ import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from quant_system.backtest.workflow import load_price_snapshot
 from quant_system.decision.digest import resolve_digest_universe
+from quant_system.decision.journal import reconstruct_open_positions
 from quant_system.decision.manual_research import load_manual_package
+from quant_system.decision.market_context import select_market_context
+from quant_system.decision.portfolio_risk import (
+    leverage_map,
+    load_risk_limits,
+    run_portfolio_risk_workflow,
+    tradable_price_symbols,
+    write_portfolio_risk_report,
+)
 from quant_system.decision.premarket import load_decision_universe
+from quant_system.decision.watchlist import run_watchlist_workflow
 from quant_system.decision.workbench import run_daily_workbench_workflow
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.ingestion.config import load_news_source_settings, load_price_source_settings
@@ -17,21 +27,29 @@ from quant_system.ingestion.factory import build_news_service, build_price_servi
 from quant_system.ingestion.market_context import (
     collect_market_context,
     load_market_context_settings,
-    select_market_context,
 )
 from quant_system.ingestion.source_health import check_sources
+from quant_system.logging import get_logger
 from quant_system.models.activation import DailyRankingPolicy, resolve_daily_ranking
 from quant_system.operations.registry import PipelineBusy, PipelineRegistry, pipeline_lock
 from quant_system.quality.prices import PriceDataBlocked
 from quant_system.settings import PROJECT_ROOT
 from quant_system.storage.parquet import ParquetRepository
+from quant_system.storage.sqlite import OperationsRegistry, backup_journal
 from quant_system.strategy.config import load_buy_the_dip_config
 from quant_system.strategy.leverage_overlay import (
     load_leverage_overlay_config,
     load_leverage_overlay_universe_config,
 )
-from quant_system.universe.config import load_daily_digest_config
+from quant_system.universe.config import (
+    load_daily_digest_config,
+    load_futu_watchlist_config,
+    load_rotation_leaders_config,
+    watchlist_price_symbols,
+)
 from quant_system.universe.lifecycle import LifecycleResolver
+
+logger = get_logger(__name__)
 
 
 def _raw_signature(repository):
@@ -58,6 +76,46 @@ def _report_bundle_exists(path):
         return False
 
 
+def _write_watchlist_report(
+    repo, settings, futu_config, session, generated, artifacts, context_status, watchlist_status
+):
+    """Display-only: any failure is logged, leaves no watchlist.json, and never blocks."""
+    if futu_config is None:
+        return "skipped"
+    try:
+        try:
+            run_id = UUID(Path(artifacts.json_path).parent.name)
+        except ValueError:
+            run_id = uuid4()
+        run_watchlist_workflow(
+            repository=repo,
+            database_path=settings.resolved_data_dir / "db/analytics.duckdb",
+            report_root=settings.resolved_data_dir / "reports/daily",
+            futu_config=futu_config,
+            leaders=load_rotation_leaders_config(),
+            as_of=session,
+            context_prices_status=context_status,
+            watchlist_prices_status=watchlist_status,
+            run_id=run_id,
+            generated_at_utc=generated,
+        )
+    except Exception as error:
+        logger.warning("watchlist report failed: %s: %s", type(error).__name__, error)
+        return "failed"
+    return "ok"
+
+
+def _stage_summaries(registry, run_id):
+    return {
+        row["step"]: {
+            "status": row["status"],
+            "attempts": row["attempts"],
+            "result": json.loads(row["result_json"]),
+        }
+        for row in registry.stages(run_id)
+    }
+
+
 def run_daily_pipeline(
     settings,
     *,
@@ -75,6 +133,7 @@ def run_daily_pipeline(
     news_service=None,
     context_price_service=None,
     digest_config_path=None,
+    futu_watchlist_path=None,
     market_context_config_path=None,
     market_context_transport=None,
     report_builder=run_daily_workbench_workflow,
@@ -83,11 +142,21 @@ def run_daily_pipeline(
     if now.tzinfo is None or now.utcoffset() is None or mode not in {"live", "replay"}:
         raise ValueError("an aware time and live/replay mode are required")
     now = now.astimezone(UTC)
+
+    def arrival_clock():  # an injected time is a fixed clock
+        return datetime.now(UTC) if now_utc is None else now
+
     clock = NyseSessionClock()
     session = signal_session or clock.latest_completed_session(now)
     if not clock.calendar.is_session(session):
         return {"status": "BLOCKED", "blocked_reasons": ["invalid_signal_session"]}
     digest_config = load_daily_digest_config(digest_config_path)
+    futu_path = futu_watchlist_path or PROJECT_ROOT / "configs/universe/futu_watchlist.yaml"
+    try:
+        futu_config = load_futu_watchlist_config(futu_path)
+    except Exception as error:  # display-only config must never stop the pipeline
+        logger.warning("futu watchlist config unusable: %s: %s", type(error).__name__, error)
+        futu_config = None
     context_config = load_market_context_settings(market_context_config_path)
     paths = digest_config.universe_paths if universe_paths is None else universe_paths
     price_config_path = price_config_path or PROJECT_ROOT / "configs/sources/prices.yaml"
@@ -115,6 +184,14 @@ def run_daily_pipeline(
         }
     try:
         with pipeline_lock(settings.resolved_data_dir):
+            try:
+                backup_journal(
+                    settings.resolved_data_dir / "db/operations.sqlite",
+                    settings.resolved_data_dir / "backups",
+                    now=now,
+                )
+            except Exception as error:  # a failed backup must never stop the daily report
+                logger.warning("journal backup failed: %s: %s", type(error).__name__, error)
             repo = ParquetRepository(settings.resolved_data_dir)
             digest_scope = resolve_digest_universe(
                 digest_config,
@@ -161,6 +238,9 @@ def run_daily_pipeline(
                 *sorted((PROJECT_ROOT / "configs/strategy").glob("*.yaml")),
                 PROJECT_ROOT / "configs/universe/benchmarks.yaml",
                 PROJECT_ROOT / "configs/universe/leverage_overlay_universe.yaml",
+                futu_path,
+                PROJECT_ROOT / "configs/universe/rotation_leaders.yaml",
+                digest_config_path or PROJECT_ROOT / "configs/reports/daily_digest.yaml",
             ]:
                 fingerprint.update(str(path).encode())
                 fingerprint.update(path.read_bytes())
@@ -218,7 +298,8 @@ def run_daily_pipeline(
                     except PriceDataBlocked:
                         pass
                     else:
-                        return summary | {"reused": True}
+                        stages = _stage_summaries(registry, run["run_id"])
+                        return summary | {"reused": True, "stages": stages}
                 run_id = run["run_id"]
                 registry.finish(run_id, "RUNNING", {})
                 stages = {}
@@ -265,7 +346,7 @@ def run_daily_pipeline(
                                 settings, price_config, repo
                             )
                             report, path = active_price_service.run(
-                                symbols, now_utc=now, run_id=uuid4()
+                                symbols, now_utc=now, run_id=uuid4(), clock=arrival_clock
                             )
                             return report.to_dict() | {"report_path": str(path)}
 
@@ -273,13 +354,8 @@ def run_daily_pipeline(
                         if price_result["status"] == "BLOCKED":
                             raise PriceDataBlocked(price_result)
 
-                        def update_context_prices():
-                            context_symbols = tuple(
-                                sorted(set(digest_scope.context_symbols) - set(symbols))
-                            )
-                            if not context_symbols:
-                                return {"status": "SKIPPED", "reason": "already_in_price_scope"}
-                            # Keep optional proxies outside the strategy's failure denominator.
+                        def fetch_optional(optional_symbols):
+                            # Keep optional symbols outside the strategy's failure denominator.
                             service = (
                                 context_price_service
                                 or price_service
@@ -294,14 +370,26 @@ def run_daily_pipeline(
                                 and price_service is None
                                 and active_price_service is not None
                             ):
-                                # The second price batch shares the first batch's limits,
+                                # The extra price batch shares the first batch's limits,
                                 # rather than resetting its rolling-minute allowance.
                                 service.guard = active_price_service.guard
+                            report, path = service.run(
+                                optional_symbols,
+                                now_utc=now,
+                                run_id=uuid4(),
+                                clock=arrival_clock,
+                            )
+                            return report.to_dict() | {"report_path": str(path)}
+
+                        context_symbols = tuple(
+                            sorted(set(digest_scope.context_symbols) - set(symbols))
+                        )
+
+                        def update_context_prices():
+                            if not context_symbols:
+                                return {"status": "SKIPPED", "reason": "already_in_price_scope"}
                             try:
-                                report, path = service.run(
-                                    context_symbols, now_utc=now, run_id=uuid4()
-                                )
-                                value = report.to_dict() | {"report_path": str(path)}
+                                value = fetch_optional(context_symbols)
                                 if value.get("status") in {"BLOCKED", "FAILED"}:
                                     value["status"] = "DEGRADED"
                                 return value
@@ -309,6 +397,73 @@ def run_daily_pipeline(
                                 return {"status": "UNAVAILABLE", "error_type": type(error).__name__}
 
                         stage("context_prices", update_context_prices, reuse=True)
+
+                        watchlist_symbols = (
+                            watchlist_price_symbols(
+                                futu_config, exclude=(*symbols, *context_symbols)
+                            )
+                            if futu_config
+                            else ()
+                        )
+
+                        def update_watchlist_prices():
+                            # Display-only: its status never counts toward the run status.
+                            wanted = watchlist_symbols
+                            if not wanted:
+                                return {"status": "SKIPPED", "reason": "no_watchlist_symbols"}
+                            try:
+                                return fetch_optional(wanted)
+                            except Exception as error:
+                                return {"status": "UNAVAILABLE", "error_type": type(error).__name__}
+
+                        stage("watchlist_prices", update_watchlist_prices, reuse=True)
+
+                        def update_holding_prices():
+                            # Optional like the watchlist: never counts toward the run status.
+                            note = {}
+                            try:
+                                try:
+                                    with OperationsRegistry(
+                                        settings.resolved_data_dir / "db/operations.sqlite"
+                                    ) as journal:
+                                        held = tuple(
+                                            position.symbol
+                                            for position in reconstruct_open_positions(
+                                                journal.manual_fills()
+                                            )
+                                        )
+                                except Exception as error:  # type only: no journal data
+                                    held = ()
+                                    note = {"journal_error_type": type(error).__name__}
+                                mapping, _known = leverage_map(
+                                    load_leverage_overlay_universe_config(
+                                        PROJECT_ROOT
+                                        / "configs/universe/leverage_overlay_universe.yaml"
+                                    ),
+                                    load_risk_limits(
+                                        PROJECT_ROOT / "configs/portfolio/risk_limits.yaml"
+                                    ),
+                                )
+                                wanted = tradable_price_symbols(
+                                    mapping,
+                                    held,
+                                    exclude=(
+                                        *symbols,
+                                        *price_config.core_symbols,
+                                        *context_symbols,
+                                        *watchlist_symbols,
+                                    ),
+                                )
+                                if not wanted:
+                                    return {"status": "SKIPPED", "reason": "already_fetched"} | note
+                                return fetch_optional(wanted) | note
+                            except Exception as error:
+                                return {
+                                    "status": "UNAVAILABLE",
+                                    "error_type": type(error).__name__,
+                                } | note
+
+                        stage("holding_prices", update_holding_prices, reuse=True)
 
                         def update_news():
                             if manual_news:
@@ -402,6 +557,44 @@ def run_daily_pipeline(
                     context_result = stage("market_context", context_snapshot)
                     stage("quality", validate)
 
+                    def portfolio_risk():
+                        # Never counts toward the run status; the stored result has no amounts.
+                        try:
+                            report = run_portfolio_risk_workflow(
+                                repository=repo,
+                                database_path=settings.resolved_data_dir / "db/analytics.duckdb",
+                                operations_database_path=settings.resolved_data_dir
+                                / "db/operations.sqlite",
+                                limits=load_risk_limits(
+                                    PROJECT_ROOT / "configs/portfolio/risk_limits.yaml"
+                                ),
+                                leverage_universe=load_leverage_overlay_universe_config(
+                                    PROJECT_ROOT
+                                    / "configs/universe/leverage_overlay_universe.yaml"
+                                ),
+                                strategy_config=strategy_config,
+                                portfolio_cash=settings.portfolio_cash,
+                                portfolio_cash_as_of=settings.portfolio_cash_as_of,
+                                # stage start: sees prices that arrived during this run
+                                now=arrival_clock(),
+                            )
+                            path, _ = write_portfolio_risk_report(
+                                report, report_root=settings.resolved_data_dir / "reports/daily"
+                            )
+                        except Exception as error:  # type only: no journal or account data
+                            return {
+                                "status": "UNAVAILABLE",
+                                "blocked_reasons": [type(error).__name__],
+                            }
+                        return {
+                            "status": report["status"],
+                            "blocked_reasons": report["blocked_reasons"],
+                            "artifact": str(path),
+                        }
+
+                    if mode == "live":
+                        stage("portfolio_risk", portfolio_risk)
+
                     def report_stage():
                         generated = datetime.now(UTC) if now_utc is None else now
                         cutoff = generated if mode == "live" else None
@@ -436,6 +629,16 @@ def run_daily_pipeline(
                             context_cutoff_utc=context_cutoff,
                             publication_mode=mode,
                         )
+                        watchlist_report = _write_watchlist_report(
+                            repo,
+                            settings,
+                            futu_config,
+                            session,
+                            generated,
+                            artifacts,
+                            stages.get("context_prices", {}).get("status"),
+                            stages.get("watchlist_prices", {}).get("status"),
+                        )
                         output = {
                             "status": report.get("status", "COMPLETED"),
                             "report_path": str(artifacts.json_path),
@@ -443,6 +646,7 @@ def run_daily_pipeline(
                             "data_health": report.get("data_health", {}),
                             "model_activation": ranking_activation,
                             "digest": report.get("digest"),
+                            "watchlist_report": watchlist_report,
                         }
                         if report.get("manual_research"):
                             output["manual_research"] = report["manual_research"]
@@ -452,7 +656,9 @@ def run_daily_pipeline(
                     if any(
                         value.get("status") in {"BLOCKED", "DEGRADED", "UNAVAILABLE"}
                         for name, value in stages.items()
-                        if mode == "live" or name != "readiness"
+                        if (mode == "live" or name != "readiness")
+                        and name
+                        not in {"watchlist_prices", "holding_prices", "portfolio_risk"}
                     ):
                         result["status"] = "DEGRADED"
                     summary = {
@@ -506,21 +712,16 @@ def run_daily_pipeline(
                         )
                     except (ValueError, OSError):
                         summary["digest_publication_status"] = "FAILED"
-                summary["stages"] = {
-                    row["step"]: {
-                        "status": row["status"],
-                        "attempts": row["attempts"],
-                        "result": json.loads(row["result_json"]),
-                    }
-                    for row in registry.stages(run_id)
-                }
+                summary["stages"] = _stage_summaries(registry, run_id)
                 directory = settings.resolved_data_dir / "reports/pipeline" / run_id
                 directory.mkdir(parents=True, exist_ok=True)
                 summary["pipeline_report_path"] = str(directory / "pipeline.json")
                 temp = directory / "pipeline.json.tmp"
                 temp.write_text(json.dumps(summary, indent=2, default=str))
                 temp.replace(directory / "pipeline.json")
-                registry.finish(run_id, summary["status"], summary)
+                # pipeline_steps already holds the stages; do not store them twice.
+                stored = {key: value for key, value in summary.items() if key != "stages"}
+                registry.finish(run_id, summary["status"], stored)
                 return summary
             finally:
                 registry.close()

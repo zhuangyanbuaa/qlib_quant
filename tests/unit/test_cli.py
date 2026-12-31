@@ -1,11 +1,13 @@
 import json
+from datetime import UTC, datetime
 
 import pytest
 from typer.testing import CliRunner
 
 from quant_system import __version__
 from quant_system.cli import app
-from quant_system.settings import get_settings
+from quant_system.settings import Settings, get_settings
+from quant_system.storage.sqlite import OperationsRegistry
 
 runner = CliRunner()
 
@@ -332,3 +334,207 @@ def test_price_gate_returns_blocked_json_and_exit_two(tmp_path, monkeypatch) -> 
     assert report["status"] == "BLOCKED"
     assert report["data_cutoff_utc"] == "2026-06-26T20:30:00+00:00"
     assert len(report["blocked_reasons"]) == 2
+
+
+def test_update_prices_full_refresh_flag_reaches_service(tmp_path, monkeypatch):
+    seen = {}
+
+    class Service:
+        def __init__(self, **kwargs):
+            pass
+
+        def run(self, symbols, **kwargs):
+            seen.update(kwargs)
+            raise RuntimeError("stop")
+
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr("quant_system.cli.PriceUpdateService", Service)
+    get_settings.cache_clear()
+    try:
+        runner.invoke(app, ["data", "update-prices", "--symbols", "AAPL", "--full-refresh"])
+        assert seen == {"full_refresh": True, "backfill_start": None}
+    finally:
+        get_settings.cache_clear()
+
+
+def _run_backfill(tmp_path, monkeypatch, date_arg):
+    seen = {}
+
+    class Service:
+        def __init__(self, **kwargs):
+            pass
+
+        def run(self, symbols, **kwargs):
+            seen.update(kwargs)
+            raise RuntimeError("stop")
+
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr("quant_system.cli.PriceUpdateService", Service)
+    get_settings.cache_clear()
+    try:
+        args = ["data", "update-prices", "--symbols", "AAPL", "--backfill-start", date_arg]
+        return seen, runner.invoke(app, args)
+    finally:
+        get_settings.cache_clear()
+
+
+def test_update_prices_backfill_start_reaches_service(tmp_path, monkeypatch):
+    from datetime import date
+
+    seen, _ = _run_backfill(tmp_path, monkeypatch, "2009-01-02")
+    assert seen == {"full_refresh": False, "backfill_start": date(2009, 1, 2)}
+
+
+def test_update_prices_backfill_start_after_expected_session_errors(tmp_path, monkeypatch):
+    seen, result = _run_backfill(tmp_path, monkeypatch, "2099-01-04")
+    assert result.exit_code != 0 and not seen
+    assert "later than the expected latest session" in result.output
+
+
+def test_update_prices_backfill_requires_symbols(tmp_path, monkeypatch):
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+    try:
+        result = runner.invoke(app, ["data", "update-prices", "--backfill-start", "2009-01-01"])
+        assert result.exit_code != 0
+        assert "requires --symbols" in result.output
+    finally:
+        get_settings.cache_clear()
+
+
+def test_portfolio_risk_cli_blocks_without_cash_and_writes_report(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("QUANT_PORTFOLIO_CASH", raising=False)
+    monkeypatch.delenv("QUANT_PORTFOLIO_CASH_AS_OF", raising=False)
+    settings = Settings(_env_file=None)
+    monkeypatch.setattr("quant_system.cli.get_settings", lambda: settings)
+    get_settings.cache_clear()
+    try:
+        result = runner.invoke(app, ["portfolio", "risk"])
+        assert result.exit_code == 2
+        paths = [line for line in result.stdout.splitlines() if line.startswith(str(tmp_path))]
+        assert [p.rsplit("/", 1)[1] for p in paths] == ["portfolio_risk.json", "portfolio_risk.md"]
+        reasons = json.loads(Path(paths[0]).read_text())["blocked_reasons"]
+        assert "portfolio_cash_not_configured" in reasons
+        assert runner.invoke(app, ["portfolio", "--help"]).exit_code == 0
+    finally:
+        get_settings.cache_clear()
+
+
+def test_price_snapshot_cli_blocked_exit_two(tmp_path, monkeypatch):
+    from quant_system.ingestion.snapshots import SnapshotBlocked
+
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+
+    def blocked(*_a, **_k):
+        raise SnapshotBlocked(["no_rows:AAA"])
+
+    monkeypatch.setattr("quant_system.cli.create_price_snapshot", blocked)
+    try:
+        args = ["data", "price-snapshot", "--symbols", "AAA", "--start", "2026-01-01"]
+        result = runner.invoke(app, args)
+    finally:
+        get_settings.cache_clear()
+    assert result.exit_code == 2
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "BLOCKED" and payload["blocked_reasons"] == ["no_rows:AAA"]
+
+
+def test_price_snapshot_cli_argument_error_is_blocked_json(tmp_path, monkeypatch):
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+
+    def bad(*_a, **_k):
+        raise ValueError("start is later than the latest completed session")
+
+    monkeypatch.setattr("quant_system.cli.create_price_snapshot", bad)
+    try:
+        args = ["data", "price-snapshot", "--symbols", "AAA", "--start", "2999-01-01"]
+        result = runner.invoke(app, args)
+    finally:
+        get_settings.cache_clear()
+    assert result.exit_code == 2 and "BLOCKED" in result.stdout
+
+
+def test_journal_add_fill_rejects_fills_that_break_the_record(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+    database = tmp_path / "data" / "db" / "operations.sqlite"
+
+    def add(side, quantity, when, symbol="NVDA"):
+        return runner.invoke(
+            app,
+            [
+                *("journal", "add-fill", "--symbol", symbol, "--side", side),
+                *("--quantity", str(quantity), "--price", "100", "--fill-time", when),
+            ],
+        )
+
+    def count():
+        with OperationsRegistry(database) as registry:
+            return len(registry.manual_fills())
+
+    try:
+        with OperationsRegistry(database) as registry:
+            registry.record_manual_fill(  # already broken record of another symbol
+                symbol="AMD",
+                side="SELL",
+                quantity=1,
+                price=1.0,
+                fill_time_utc=datetime(2026, 7, 1, 14, tzinfo=UTC),
+            )
+        assert add("BUY", 10, "2026-07-27T13:30:00+00:00").exit_code == 0
+        for quantity, when in (
+            (11, "2026-07-28T13:30:00+00:00"),  # oversell
+            (5, "2026-07-24T13:30:00+00:00"),  # sell dated before the buy
+        ):
+            result = add("SELL", quantity, when)
+            assert result.exit_code != 0
+            assert "exceeds" in result.output
+            assert count() == 2
+        assert add("SELL", 10, "2026-07-28T13:30:00+00:00").exit_code == 0
+        assert count() == 3
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("label", ["unknown", "Mixed", "  "])
+def test_journal_add_fill_rejects_reserved_strategy(tmp_path, monkeypatch, label):
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+    args = ["journal", "add-fill", "--symbol", "NVDA", "--side", "BUY"]
+    try:
+        result = runner.invoke(
+            app, [*args, "--quantity", "1", "--price", "100", "--strategy", label]
+        )
+    finally:
+        get_settings.cache_clear()
+    assert result.exit_code == 2 and isinstance(result.exception, SystemExit), result.output
+    assert "strategy" in result.output
+    database = tmp_path / "data" / "db" / "operations.sqlite"
+    if database.exists():
+        with OperationsRegistry(database) as registry:
+            assert registry.manual_fills() == []
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_journal_add_fill_backs_up_and_survives_backup_failure(tmp_path, monkeypatch, broken):
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+    if broken:
+
+        def fail(*_args, **_kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr("quant_system.cli.backup_journal", fail)
+    args = ["journal", "add-fill", "--symbol", "NVDA", "--side", "BUY"]
+    try:
+        result = runner.invoke(app, [*args, "--quantity", "1", "--price", "100"])
+    finally:
+        get_settings.cache_clear()
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["symbol"] == "NVDA"
+    assert len(list((tmp_path / "data" / "backups").glob("journal-*.sqlite"))) == (not broken)

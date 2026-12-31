@@ -1,0 +1,378 @@
+# Semiconductor-industry series registry (Track B6). Display only; no rule may read it.
+# Unknown series are rejected. Hosts of agent series were checked by web search on 2026-12-29.
+# stale_after_days counts from period_end.
+providers:
+  twse:
+    calls_per_minute: 6
+    daily_call_budget: 10
+    min_interval_seconds: 0
+    timeout_seconds: 30
+    max_response_bytes: 5000000
+    retry:
+      attempts: 2
+  census:
+    calls_per_minute: 6
+    daily_call_budget: 10
+    min_interval_seconds: 0
+    timeout_seconds: 30
+    max_response_bytes: 5000000
+    retry:
+      attempts: 2
+  epoch:
+    calls_per_minute: 6
+    daily_call_budget: 10
+    min_interval_seconds: 0
+    timeout_seconds: 30
+    max_response_bytes: 5000000
+    retry:
+      attempts: 2
+  sec_xbrl:
+    calls_per_minute: 60
+    daily_call_budget: 40
+    min_interval_seconds: 0.5
+    timeout_seconds: 30
+    max_response_bytes: 2000000
+    retry:
+      attempts: 2
+series:
+  - series_id: tsmc_monthly_revenue
+    name: "台积电月营收"
+    group: supply
+    entry_method: api
+    source: twse
+    units: thousand_twd
+    period_type: month
+    bounds: {min: 1, max: 5000000000}
+    max_change_pct: 80
+    stale_after_days: 50
+    allowed_hosts: [openapi.twse.com.tw]
+    revisable: true
+  - series_id: census_data_center_construction
+    name: "美国数据中心建设支出"
+    group: data_center
+    entry_method: api
+    source: census
+    units: usd_millions_saar
+    period_type: month
+    bounds: {min: 0, max: 2000000}
+    max_change_pct: 40
+    stale_after_days: 75
+    allowed_hosts: [www.census.gov]
+    revisable: true
+  - series_id: epoch_data_center_power_mw
+    name: "AI 数据中心当前用电功率"
+    group: data_center
+    entry_method: api
+    source: epoch
+    units: MW
+    period_type: instant
+    bounds: {min: 0, max: 1000000}
+    max_change_pct: 100
+    stale_after_days: 14
+    allowed_hosts: [epoch.ai]
+    revisable: true
+    attribution: "Epoch AI data centers database (CC-BY)"
+  - series_id: epoch_data_center_sites
+    name: "AI 数据中心站点数"
+    group: data_center
+    entry_method: api
+    source: epoch
+    units: count
+    period_type: instant
+    bounds: {min: 1, max: 100000}
+    max_change_pct: 100
+    stale_after_days: 14
+    allowed_hosts: [epoch.ai]
+    revisable: true
+    attribution: "Epoch AI data centers database (CC-BY)"
+  - series_id: capex_msft
+    name: "微软资本开支（单季）"
+    group: demand
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: quarter
+    bounds: {min: 0, max: 1000000000000}
+    max_change_pct: 100
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 789019
+    tags: [PaymentsToAcquirePropertyPlantAndEquipment]
+  - series_id: capex_googl
+    name: "谷歌资本开支（单季）"
+    group: demand
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: quarter
+    bounds: {min: 0, max: 1000000000000}
+    max_change_pct: 100
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 1652044
+    tags: [PaymentsToAcquirePropertyPlantAndEquipment]
+  - series_id: capex_amzn
+    name: "亚马逊资本开支（单季）"
+    group: demand
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: quarter
+    bounds: {min: 0, max: 1000000000000}
+    max_change_pct: 100
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 1018724
+    tags: [PaymentsToAcquireProductiveAssets]
+    note: "口径比其他公司宽：包含软件及其他无形资产。"
+  - series_id: capex_meta
+    name: "Meta资本开支（单季）"
+    group: demand
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: quarter
+    bounds: {min: 0, max: 1000000000000}
+    max_change_pct: 100
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 1326801
+    tags: [PaymentsToAcquirePropertyPlantAndEquipment]
+  - series_id: capex_orcl
+    name: "甲骨文资本开支（单季）"
+    group: demand
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: quarter
+    bounds: {min: 0, max: 1000000000000}
+    max_change_pct: 100
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 1341439
+    tags: [PaymentsToAcquirePropertyPlantAndEquipment]
+  - series_id: rpo_msft
+    name: "微软剩余履约义务（RPO）"
+    group: demand
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: instant
+    bounds: {min: 0, max: 10000000000000}
+    max_change_pct: 150
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 789019
+    tags: [RevenueRemainingPerformanceObligation]
+  - series_id: rpo_googl
+    name: "谷歌剩余履约义务（RPO）"
+    group: demand
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: instant
+    bounds: {min: 0, max: 10000000000000}
+    max_change_pct: 150
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 1652044
+    tags: [RevenueRemainingPerformanceObligation]
+  - series_id: rpo_orcl
+    name: "甲骨文剩余履约义务（RPO）"
+    group: demand
+    entry_method: api
+    source: sec_xbrl
+    units: usd
+    period_type: instant
+    bounds: {min: 0, max: 10000000000000}
+    max_change_pct: 150
+    stale_after_days: 170
+    allowed_hosts: [data.sec.gov]
+    revisable: true
+    cik: 1341439
+    tags: [RevenueRemainingPerformanceObligation]
+  - series_id: capex_guidance_low_msft
+    name: "微软资本开支指引下限"
+    group: demand
+    allow_future: true
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [www.microsoft.com]
+    revisable: true
+  - series_id: capex_guidance_high_msft
+    name: "微软资本开支指引上限"
+    group: demand
+    allow_future: true
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [www.microsoft.com]
+    revisable: true
+  - series_id: capex_guidance_low_googl
+    name: "谷歌资本开支指引下限"
+    group: demand
+    allow_future: true
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [abc.xyz]
+    revisable: true
+  - series_id: capex_guidance_high_googl
+    name: "谷歌资本开支指引上限"
+    group: demand
+    allow_future: true
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [abc.xyz]
+    revisable: true
+  - series_id: capex_guidance_low_amzn
+    name: "亚马逊资本开支指引下限"
+    group: demand
+    allow_future: true
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [ir.aboutamazon.com]
+    revisable: true
+  - series_id: capex_guidance_high_amzn
+    name: "亚马逊资本开支指引上限"
+    group: demand
+    allow_future: true
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [ir.aboutamazon.com]
+    revisable: true
+  - series_id: capex_guidance_low_meta
+    name: "Meta资本开支指引下限"
+    group: demand
+    allow_future: true
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [investor.atmeta.com]
+    revisable: true
+  - series_id: capex_guidance_high_meta
+    name: "Meta资本开支指引上限"
+    group: demand
+    allow_future: true
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [investor.atmeta.com]
+    revisable: true
+  - series_id: capex_guidance_low_orcl
+    name: "甲骨文资本开支指引下限"
+    group: demand
+    allow_future: true
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [investor.oracle.com]
+    revisable: true
+  - series_id: capex_guidance_high_orcl
+    name: "甲骨文资本开支指引上限"
+    group: demand
+    allow_future: true
+    entry_method: agent
+    units: usd_billions
+    period_type: year
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 400
+    allowed_hosts: [investor.oracle.com]
+    revisable: true
+  - series_id: gev_gas_backlog_gw
+    name: "GE Vernova 燃气轮机积压订单"
+    group: power
+    entry_method: agent
+    units: GW
+    period_type: instant
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 120
+    allowed_hosts: [www.gevernova.com]
+    revisable: false
+  - series_id: gev_gas_slot_reservation_gw
+    name: "GE Vernova 燃气轮机排产预订"
+    group: power
+    entry_method: agent
+    units: GW
+    period_type: instant
+    bounds: {min: 0, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 120
+    allowed_hosts: [www.gevernova.com]
+    revisable: false
+  - series_id: taiwan_export_orders
+    name: "台湾外销订单"
+    group: supply
+    entry_method: agent
+    units: usd_billions
+    period_type: month
+    bounds: {min: 1, max: 1000}
+    max_change_pct: 50
+    stale_after_days: 60
+    allowed_hosts: [www.moea.gov.tw]
+    revisable: true
+  - series_id: korea_chip_exports_20d
+    name: "韩国前 20 天芯片出口"
+    group: supply
+    period_end_day: 20
+    entry_method: agent
+    units: usd_billions
+    period_type: month
+    bounds: {min: 0.1, max: 500}
+    max_change_pct: 60
+    stale_after_days: 45
+    allowed_hosts: [www.customs.go.kr]
+    revisable: true
+    note: "每月前 20 天的累计值，期间截止日为当月 20 日。"
+  - series_id: semi_sales_3mma
+    name: "全球半导体销售额（3 个月均值）"
+    group: supply
+    entry_method: agent
+    units: usd_billions
+    period_type: month
+    bounds: {min: 1, max: 1000}
+    max_change_pct: 25
+    stale_after_days: 75
+    allowed_hosts: [www.semiconductors.org]
+    revisable: true
+    note: "全球月度销售额的 3 个月移动平均，来自 SIA 新闻稿。"

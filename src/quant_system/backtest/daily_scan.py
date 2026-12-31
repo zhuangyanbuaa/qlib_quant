@@ -190,7 +190,9 @@ def run_daily_scan_research(
             require_critical_prices(snapshot, session=session, clock=clock)
         except PriceDataBlocked as error:
             blocked = error.report["blocked_reasons"]
-        states = compute_symbol_states(prices=snapshot, proxies=proxies, as_of=session)
+        states = compute_symbol_states(
+            prices=snapshot, proxies=proxies, as_of=session, self_benchmark_symbol="SPY"
+        )
         today = snapshot.loc[pd.to_datetime(snapshot.session_date_ny).dt.date == session]
         reliable = set(today.loc[price_quality_mask(today), "symbol"])
         today_features = annotated.loc[annotated.session_date_ny.dt.date == session].set_index(

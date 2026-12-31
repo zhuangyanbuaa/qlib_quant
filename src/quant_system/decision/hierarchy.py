@@ -201,9 +201,19 @@ def compute_symbol_states(
     proxies: tuple[HierarchyProxy, ...],
     as_of: date,
     benchmark_symbol: str = "QQQ",
+    self_benchmark_symbol: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Compute causal trend/reversal states for every hierarchy proxy."""
-    metrics = _symbol_metrics(prices, as_of=as_of, benchmark_symbol=benchmark_symbol)
+    """Compute causal trend/reversal states for every hierarchy proxy.
+
+    `self_benchmark_symbol` is what the benchmark itself is compared with; without it the
+    benchmark's relative return is always 0. The eligibility gates keep the default.
+    """
+    metrics = _symbol_metrics(
+        prices,
+        as_of=as_of,
+        benchmark_symbol=benchmark_symbol,
+        self_benchmark_symbol=self_benchmark_symbol,
+    )
     states: dict[str, dict[str, Any]] = {}
     for proxy in proxies:
         proxy_metrics = metrics.get(proxy.symbol, {})
@@ -455,6 +465,7 @@ def _symbol_metrics(
     *,
     as_of: date,
     benchmark_symbol: str,
+    self_benchmark_symbol: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     if prices.empty:
         return {}
@@ -466,8 +477,17 @@ def _symbol_metrics(
     for symbol, symbol_frame in frame.groupby("symbol", sort=True):
         raw_metrics[symbol] = _single_symbol_metrics(symbol_frame)
 
-    benchmark = raw_metrics.get(benchmark_symbol.upper(), {})
-    for metrics in raw_metrics.values():
+    last_session = frame.groupby("symbol")["session_date_ny"].max()
+    for symbol, metrics in raw_metrics.items():
+        is_benchmark = symbol == benchmark_symbol.upper()
+        reference = (is_benchmark and self_benchmark_symbol) or benchmark_symbol
+        benchmark = raw_metrics.get(reference.upper(), {})
+        if (
+            is_benchmark
+            and self_benchmark_symbol
+            and last_session.get(reference.upper()) != last_session[symbol]
+        ):
+            benchmark = {}  # returns over different windows are not comparable
         for period in (5, 20, 60):
             symbol_return = metrics.get(f"return_{period}d")
             benchmark_return = benchmark.get(f"return_{period}d")

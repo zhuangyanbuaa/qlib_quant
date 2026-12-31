@@ -93,6 +93,7 @@ Bot 创建与 API 说明见 [Telegram 官方教程](https://core.telegram.org/bo
 | T+30 门禁 | 开盘 +30 分钟 | 23:00 |
 | T+60 门禁 | 开盘 +60 分钟 | 23:30 |
 | 周度复盘 | 本 ISO 周最后一个交易日实际收盘 +60 分钟 | 通常周六 06:00 |
+| 信息刷新（`info`，见下文） | 实际收盘 +150 分钟 | 次日 07:30（正常收盘） |
 
 标准时期间上述正常开盘示例晚一小时；提前收盘的日报/周报时间跟随实际收盘。
 周五休市时周报锚定当周最后一个真实交易日。盘前刷新重用 canonical pipeline，
@@ -373,6 +374,39 @@ uv run quant data update-news \
 
 如果当天不抓新闻，就用 `--no-news-risk` 跑 daily workbench。
 
+### 2b. 一次性：SEC CIK 映射与财报历史回填
+
+这两个命令会联网访问 SEC，需要在 `.env` 中设置 `QUANT_SEC_USER_AGENT`（含真实联系邮箱，
+例如 `QUANT_SEC_USER_AGENT="qlib_quant yourname@yourdomain.com"`），否则命令会提示并以码 2 退出。
+
+```bash
+uv run quant data sec-cik-map
+uv run quant data sec-earnings-backfill --start 2010-01-01
+```
+
+- `sec-cik-map`：下载一次 `company_tickers.json` 写入 `raw/reference_cik`，并列出没有映射的
+  core 标的。该文件只保证 CIK 当前有效，不保证历史上该 ticker 对应同一家公司。
+- `sec-earnings-backfill`：按标的回填 8-K（含较旧的分页），只写 sec 渠道覆盖记录
+  （`history_backfill`、`forms_8k_only`）。每天最多用掉 SEC `daily_call_budget` 的 80%，其余
+  留给每日流程；预算用完或失败即停止，下次重跑会跳过已完成的标的（`--no-skip-done` 可强制重跑）。
+  结束时会列出「首个财报日晚于起点 120 天」的标的，提示可能存在 CIK 变更（如 GOOGL、AVGO）。
+
+### 2c. 人工录入下一次财报日期
+
+SEC 回填只给出历史财报；下一次财报日期可人工确认后录入（不联网）：
+
+```bash
+uv run quant data add-earnings-date --symbol MU --reaction-date 2026-12-17 \
+  --timing amc --source-url https://investors.micron.com/...
+```
+
+- `--reaction-date`：市场的**反应日**（NYSE 交易日）。`amc`（盘后）公布的，填公布日的下一个交易日；
+  `bmo`（盘前）填公布当天。`--timing` 只接受 `amc` / `bmo`，`--source-url` 必填。
+- 只追加写入 `raw/earnings_schedule`，不修改旧记录；`available_at` = 录入时刻，所以回测和更早的
+  cutoff 看不到它。改日期就再录入一条（旧记录不会被撤销，两个窗口都会拦截，偏保守）。
+- 财报避让：录入后，反应日 E 之前 3 个交易日到 E 为拦截窗口 `[E−3, E]`，优先于 8-K 估计；
+  E 已过后恢复为估计逻辑。E 距离成交日超过 63 个交易日的记录不生效。
+
 ### 3. 生成每日 workbench
 
 没有更新新闻时的保守默认命令：
@@ -413,6 +447,52 @@ data/reports/daily/<date>/<run_id>/daily_index.json
 
 `daily_index.md` 是当天所有报告的目录。每天先看它，别在一堆 JSON/CSV 里迷路——这套系统已经够像小机场塔台了，不需要再加迷宫。
 
+### 3b. 恐慌再入场小节（模拟状态）
+
+workbench 的 `daily_index.md` 和 digest 末尾各有一节「恐慌再入场（模拟）」，与 buy-the-dip
+候选完全分开，不改变主候选列表。也可以单独运行：
+
+```bash
+uv run quant strategy panic-scan --as-of 2026-12-02          # ETF + 每日观察池个股
+uv run quant strategy panic-scan --as-of 2026-12-02 --universe etf
+```
+
+怎么读：
+
+- **`simulated_state: true`**：这是把规则从空仓开始、从 2010-03-01 起完整回放出来的**模拟状态**，
+  不是你的真实持仓，**不能作为下单依据**。真实持仓只看 `positions` 与交易日志。
+- **信号 ETF 状态**：IDLE（无恐慌）、ALERT（VIX 恐慌已触发，等待企稳）、ARMED（已企稳，可以找入场）。
+  路由 `route_mode`：信号 ETF 在 ALERT/ARMED → `panic_reentry`；否则大盘 GREEN/YELLOW →
+  `buy_the_dip`；否则 `none`。路由只管**新入场**，已开的回合照自己的规则走完。
+- **回合**：每个存活回合按 `alert_date` 列出 `B_sym`（恐慌低点）、`P`/`Z`（回踩位和区间）、
+  `H1`/`H0`（前高）、`S`（止损）、`batches`（已成交批次）。`trigger`/`decision` 是当天的触发和决定，
+  `pending` 表示信号已出、最早下单时间是 `earliest_order_time_utc`（下一交易日开盘），不是当天。
+- **数据门**：交易标的、它的信号 ETF、`^VIX` 当天缺失或过期 → 该标的 `BLOCKED`；QQQ 或 SPY
+  缺失 → 整个小节 `BLOCKED`。小节不可用（`UNAVAILABLE`）只影响这一节，不会让每日流程失败。
+- **没有映射的个股**：`unmapped_fallback_symbols` 里的个股没有行业映射，信号 ETF 回落到 QQQ。
+- **`earnings_data_available: false` / `needs_earnings_date`**：本地还没有个股财报事件时，所有个股的财报门
+  是 `earnings_unknown`（`needs_earnings_date`，不可执行）；ETF 免财报门。这是预期行为，不是故障。
+  人工录入见下文 `data add-earnings-date`；扫描会读取 `raw/earnings_schedule`，有人工记录的个股优先按人工日期判门（窗口 [E-3, E]，判为 CLEAR 而 8-K 估计为 BLOCKED 时带 `manual_overrides_estimate` 标签）。
+
+要让个股有财报门，先一次性回填 SEC 财报事件：在 `.env` 里设置真实联系方式
+（`QUANT_SEC_USER_AGENT="qlib_quant yourname@yourdomain.com"`，含真实邮箱，不能是 example.com），然后：
+
+```bash
+uv run quant data sec-cik-map
+uv run quant data sec-earnings-backfill --start 2010-01-01
+```
+
+回填受 SEC 调用预算限制，预算用完会停止，次日重跑会跳过已完成标的（详见 2b）。
+- **历史缺口**：回放对旧缺口敏感（漏掉的 VIX 恐慌日会静默得到 IDLE）。`as_of` 之前 65 个交易日
+  （entry_window 60 + 冷却 5）内，QQQ/SPY 任何缺口整节 `BLOCKED`（`recent_critical_gap:<日期>`），
+  交易标的、信号 ETF、`^VIX` 缺 bar 则该标的 `BLOCKED`（`recent_gap:<标的>:<日期>`）；更早的缺口只列在
+  `blocked_critical_sessions`，不阻断。`BLOCKED`（价格门）与 `UNAVAILABLE`（运行出错，带 `error`）分开显示。
+- **工作台默认只扫 ETF 宇宙**：只有 `company_events` 里出现任一非 ETF 标的的财报事件，才自动加上每日观察池个股
+  （`quant strategy panic-scan --universe` 不受影响）。
+- **降级判定**：恐慌小节的状态写进 `digest.data_health.panic_reentry` 和 Telegram 摘要，但**不会**让日报
+  进入 `DEGRADED`；它失败只在这一节显示。
+全历史回放较慢：实测约 2.5 分钟（载入约 2 分钟，回放约 20 秒，约 250 个标的）。每日流程里这一节单独 try/except，失败或不可用只标记这一节，不影响其余日报。
+
 ### 4. 查看新闻研究 prompt
 
 打开：
@@ -444,14 +524,18 @@ streamlit run apps/decision_dashboard.py
 
 dashboard 会展示：
 
-- `Today`：当天 `daily_index` 摘要和下一步；
-- `Candidates`：盘前候选和 calibration candidates；
-- `Research`：更宽的人工研究列表；
-- `News`：本地 Parquet 里已经存在的 point-in-time 新闻和 SEC/company events；
-- `2x Overlay`：具体 2x 产品和 generic risk-on leverage watch；
-- `Portfolio`：人工持仓检查；
-- `Reports`：当天生成的 Markdown 报告；
-- `Data Health`：报告元数据和数据质量上下文。
+- `今日结论`（第一个标签）：数据能否信任、持仓有无要处理的、现有提醒（只读，不产生新信号），以及本地日线的重要收盘指标、大跌后的反弹观察卡和当天日报新闻（仅显示）；
+- `候选概览`：当天 `daily_index` 摘要和下一步；
+- `候选股`：盘前候选和 calibration candidates；
+- `研究名单`：更宽的人工研究列表；
+- `新闻`：本地 Parquet 里已经存在的 point-in-time 新闻和 SEC/company events；
+- `2x 杠杆`：具体 2x 产品和 generic risk-on leverage watch；
+- `持仓`：人工持仓检查；
+- `报告`：当天生成的 Markdown 报告；
+- `财经日历`：宏观数据、FOMC、财报等事件和联邦公报文件（仅显示）；
+- `宏观`：CPI、核心 PCE、非农、失业率和 10 年期实际利率（仅显示）；
+- `行业`：半导体行业数据（仅显示）；
+- `数据检查`：「信息刷新」状态、报告元数据和数据质量上下文。
 
 停止 dashboard：
 
@@ -519,6 +603,28 @@ cutoff。命令应在门禁目标时间后的 5 分钟内运行，提前、错�
 `data/db/operations.sqlite`。重试计入预算，按 UTC 日期切换，不通过重启清零。
 升级前的调用和绕开系统的外部请求不自动追溯；采集频率仍遵守各命令的限流配置。
 
+### 买入前三行和卖出规则
+
+看好一只股票时，在 Claude 里输入 `/trade-plan 代码 理由`。它只做审查，不下单：跑 `quant trade check`，
+找不该买的理由，把计划写到 `data/reports/trade_plans/`（不入库）。买之前要写清三行：
+
+1. **买入理由**：用自己的话写，并写明出现什么事实就说明错了。
+2. **止损价和最多股数**：只用命令给出的数。系统没有买点时给的是“参考止损”，属于系统外买入，规则没有通过。
+3. **止盈方式**（固定）：
+   - 普通股票：移动止盈。止损线 = max(初始止损, 入场以来最高收盘 − 3 × ATR14)，只上移。
+     收盘跌破，下一个交易日开盘卖；最多持有 60 个交易日。不设目标价。
+   - 杠杆 ETF：不用移动止盈。标的收盘跌破标的止损，或满 5 个交易日，下一个交易日开盘卖。
+
+成交后用 `journal add-fill` 登记，普通股票要带 `--stop-price`，否则移动止盈不会跟踪。
+`--fill-time` 写完整的 UTC 时间（如 `2026-08-07T13:30:00+00:00`），不能只写日期。
+
+`quant trade check` 的第 7 项是刹车和冷静期（core 持仓、SGOV、BIL 都不计）：
+
+- **月度刹车**：本月已实现盈亏加现有持仓浮亏（浮盈不抵扣），亏损达到总资产的 5% 就不通过。
+  以前留下的浮亏每个月都算，直到卖出。比例在 `configs/portfolio/pretrade.yaml` 的
+  `monthly_loss_limit_pct` 改。
+- **冷静期**：纽约日期的今天有亏损卖出，当天不通过。
+
 ### 7. 可选：记录人工交易和 paper trading
 
 记录一笔真实人工成交：
@@ -546,6 +652,55 @@ uv run quant journal positions
 uv run quant decision positions --date 2026-08-07
 ```
 
+#### 持仓期间发生拆股
+
+记录之后发生拆股时，持仓检查会给出 `REVIEW_MISSING_PLAN`（`split_since_recorded:<日期>`），
+风险底稿会 `BLOCKED`。系统不自动换算股数。一定要先录 SELL，再录 BUY：反过来录也会被接受，
+但会留下一个错误的混合持仓，而成交无法删除。
+
+1. SELL：`quant journal positions` 当前显示的数量和平均成本。
+2. BUY：券商账户里现在的实际股数；价格用"原平均成本 ÷ 拆股比例"，**不是**市价，
+   这样两笔金额相等（否则盈亏和风险底稿里的现金会算错）。`--stop-price`、`--target-price`
+   也要除以比例后重新填，`--signal-id` 一并重填。
+
+例（1 拆 20）：持有 100 股、成本 800、止损 700。先录 SELL 100 @ 800，再录 BUY 2000 @ 40，止损 35。
+
+两笔的 `--fill-time` 都写拆股日的开盘时间。如果已经录过拆股日当天或之后的成交，则改用最后一笔
+之后下一个交易日的开盘时间，此时 BUY 数量就用券商当前股数。如果拆股后卖出过但还没录，
+先做上面两步（BUY 用拆股刚完成、卖出之前的股数），再录那笔卖出。超出持仓的 SELL 会被拒绝，
+而报错信息不会提到拆股。
+
+如果拆股后已经录过成交，还要注意：两笔金额不再相等，处理完后请把 `QUANT_PORTFOLIO_CASH` 改成券商的实际现金，
+`QUANT_PORTFOLIO_CASH_AS_OF` 改成这两笔的日期或之后，已录那笔的盈亏仍不准。录过拆股后买入的，
+BUY 价格用券商显示的成本价。日志里已经没有持仓、券商却还有股票的，跳过 SELL，只录 BUY。
+
+之后持有天数从新成交日重新计算，周报会把这两笔算进成交数。
+拆股当天或之后才补录、却仍填旧股数的成交不会被发现；迁移来的旧行情没有拆股记录。
+
+#### 漏掉的止损
+
+持仓检查会从本轮最后一次录入起，补查 `--date` 之前的交易日。碰到过持仓自己的止损时给出 `EXIT_STOP`
+（`missed_stop:<日期>`，预计卖出价按当天收盘价），录入新的成交前每天都会提示。没填 `--stop-price`
+的持仓不补查，漏掉的目标价也不提示。`unchecked_sessions` 列出没有合格 K 线、无法检查的交易日。
+复权价会随分红下调，请按提示日期核对。部分卖出后，之前漏掉的止损视为已处理；
+成交之后、录入之前碰到的止损不会提示。
+
+模拟盘同样补查，并按碰到的那一天记卖出；每只股票只保留一个未平模拟持仓。
+遇到拆股的模拟持仓会一直保持未平，并挡住该股票的新模拟买入：目前没有平掉它的命令。
+
+#### 交易记录备份
+
+每次日报和 `journal add-fill` 会把 `fills_manual`、`paper_fills`、`manual_decisions`、`signal_log` 复制到
+`<数据目录>/backups/journal-<UTC 日期>.sqlite`。同一天的备份不会被行数更少的内容覆盖。
+备份和原文件在同一块硬盘上，防不了硬盘损坏。恢复前先停掉定时任务。
+- 库能打开：先另存 `db/operations.sqlite`，在 `sqlite3 db/operations.sqlite` 中 `ATTACH '<备份文件>' AS b;`，
+  用 `SELECT name FROM b.sqlite_master WHERE type='table';` 列出备份里的表；对每张表先用
+  `SELECT group_concat(name, ', ') FROM pragma_table_info('<表>', 'b');` 取出备份的列名，再执行
+  `INSERT OR IGNORE INTO main.<表> (<列名>) SELECT <列名> FROM b.<表>;`。
+  不要用 `SELECT *`：旧备份的列数或顺序可能和现在的表不同。
+- 库丢失或打不开：先把 `operations.sqlite` 和可能存在的 `operations.sqlite-journal` 移走，再把备份复制为
+  `db/operations.sqlite`。备份不含运行记录。
+
 forward paper trading：
 
 ```bash
@@ -555,6 +710,112 @@ uv run quant paper positions
 ```
 
 人工成交和 paper fills 是分开的 SQLite 表。paper 结果只用于校准流程，不代表真实交易。
+
+## 定时信息刷新、财经日历与行业数据
+
+这部分数据只供显示：没有任何策略、规则、门禁或回测读取这些信息表和看板。唯一例外是刷新时
+补齐的日线价格（`board_prices` 步骤），它写入普通日线数据层，和 `data update-prices` 相同。
+
+### 更新已有机器
+
+```bash
+git switch dev
+git pull --ff-only
+uv sync
+```
+
+`uv sync` 安装新依赖 `openpyxl`。launchd 任务定义没有变化，自动任务无需重装；下一次
+tick 会读取新的 `configs/operations/daily.yaml`。
+
+### `info` 自动作业
+
+- 时间：实际收盘 +150 分钟起（`info_after_close_minutes`；夏令时期间通常为东京次日 07:30），到下一交易日开盘 -90 分钟
+  截止。和其他自动任务一样，未配置 Telegram 时不运行。
+- 两个阶段，各是一个子进程：`fetch` 抓取（最长 50 分钟，并给看板留 10 分钟），然后
+  `boards` 生成看板（最长 10 分钟）。抓取失败或超时被终止，看板阶段仍会运行。
+- 抓取内容：SqueezeMetrics 的 GEX / DIX（第一步；提前收盘日拿不到当天值，下次运行补上）、财报日历、期权快照（持仓和半导体龙头，期权历史无法补抓）、看板价格、FRED 发布日、
+  联邦公报、CFTC COT、FRED 观测值（只在本周最后一个交易日）和四个行业自动源。看板：市场情绪、
+  期权、财经日历、宏观、行业。
+- 重试：最多尝试 2 次，间隔 15 分钟。已是 SUCCESS / SKIPPED 的抓取步骤不重抓，看板总是重建。
+- 不发送 Telegram 消息。同一次 tick 里，日报任务还有重试机会时 `info` 先等待（不消耗尝试次数）；
+  开始运行前会先把已排队的消息发出。
+
+### 手动运行和查看状态
+
+```bash
+uv run quant automation info-refresh
+uv run quant automation info-refresh --phase fetch
+uv run quant automation info-refresh --phase boards
+uv run quant automation status
+```
+
+不带 `--phase` 时两个阶段都运行。只能刷新最近一个已完成交易日（可用 `--session YYYY-MM-DD`
+写明，其他日期会被拒绝）。结果不是 `SUCCESS` 时退出码为 1。`status` 输出里的
+`info_refresh` 给出最近一次刷新的 `session`、`status` 和 `failed_steps`；看板「数据检查」里的
+「信息刷新」显示同样内容（该标签页要有日报才出现）。
+
+| 状态 | 含义 | 怎么做 |
+| --- | --- | --- |
+| `FAILED` | 有步骤未完成（含到截止时间未开始的 `NOT_STARTED`） | 自动任务还有次数时会重试；也可手动重跑，只重抓未完成的步骤 |
+| `DEGRADED` | 最后一次自动尝试后仍有步骤未完成，不再自动重试 | 查看 `failed_steps`，在下一个交易日收盘前手动重跑 |
+| `SKIPPED`（单个步骤） | 缺配置、没有可查代码，或今天不是本周最后交易日（FRED 观测值）；不算失败 | 通常不用处理；需要该数据时补配置 |
+| `SKIPPED_BUSY` | 另一个刷新（或 `tick` 输出里：另一个调度进程）正在运行 | 等它结束再运行 |
+
+`SKIPPED` 的步骤对同一交易日不会重抓：补好配置后，从下一个交易日的刷新起生效。
+
+### 可选配置
+
+写在本地 `.env`，不提交到 Git：
+
+| 配置项 | 缺少时 |
+| --- | --- |
+| `QUANT_FRED_API_KEY` | FRED 发布日和观测值两步 `SKIPPED` |
+| `QUANT_ALPHA_VANTAGE_API_KEY` | 财报日历 `SKIPPED` |
+| `QUANT_SEC_USER_AGENT`（应用标识加真实联系邮箱） | SEC 行业数据（资本开支、RPO）`SKIPPED` |
+
+### 财经日历和行业页
+
+`streamlit run apps/decision_dashboard.py` 打开看板：
+
+- 「财经日历」：可选数据日和时间范围（3 个交易日 / 1 周 / 1 个月），显示事件的当地日期时间、
+  东京时间、缺失数据源和最近的联邦公报文件。
+- 「行业」：按需求、供给、数据中心、电力分组显示表格，3 个以上数据点的序列有折线图。
+
+### 宏观页
+
+「宏观」显示 CPI（同比、环比）、核心 PCE（同比、环比）、非农新增就业、失业率和 10 年期实际
+利率：最新值、前值、变化、发布日和走势图。仅供显示，没有规则读取它。看板每天重建，但 FRED
+数值只在每周最后一个交易日抓取。手动更新：
+
+```bash
+uv run quant data fred-backfill
+uv run quant data macro-board
+```
+
+`macro-board --as-of <ISO UTC 时间>` 按当时可见的数据重建。某月未公布时，依赖它的环比、同比
+显示为空。
+
+### 行业数据
+
+四个自动源：TWSE（台积电月营收）、美国 Census（数据中心建设支出）、Epoch AI（数据中心用电
+功率和站点数；使用时须按 CC-BY 署名 Epoch AI）、SEC XBRL（微软、谷歌、亚马逊、Meta、甲骨文
+的单季资本开支，以及微软、谷歌、甲骨文的 RPO）。亚马逊的资本开支口径更宽，包含软件及其他
+无形资产。DRAM 现货价和 H100 租金指数只在「行业」页提供外部链接，不录入数值。
+
+其他序列（资本开支指引、GE Vernova、台湾外销订单、韩国前 20 天芯片出口、全球半导体销售额）
+靠代理录入。可在 Claude Code 中运行 `/industry-update`
+（见 `.claude/skills/industry-update/SKILL.md`），或手动执行：
+
+```bash
+uv run quant industry due
+uv run quant data import-industry --file <json文件>
+uv run quant industry board
+```
+
+`due` 列出从未录入或已过期的序列及允许的来源域名。`import-industry` 整份文件一起校验：
+退出码 1（`INVALID`）和 2（`NEEDS_REVIEW`，有 `needs_review` 条目）都不写入任何内容。
+`--confirm <series_id>:<period_end>`（可重复）只能用于用户已逐条明确同意的条目。导入后运行
+`industry board` 重建看板。
 
 ## 每周复盘
 
@@ -586,7 +847,7 @@ python scripts/run_daily_workbench.py --no-news-risk
 PYTHONPATH=src .venv/bin/python -m quant_system --help
 ```
 
-### dashboard 的 News tab 是空的
+### dashboard 的“新闻”标签是空的
 
 这通常说明当天报告涉及的 symbol 在当前 cutoff 前没有本地 news/events。
 
@@ -685,12 +946,16 @@ Phase A 已接入完整关注池、结构化 digest 和市场指标的存储/查
 
 固定阅读目录为 `data/reports/daily/`（相对于配置的 data_dir）：
 
-- `latest.md`：最新 live 阅读版；阻断时显示暂停建议和最近成功报告链接。
-- `YYYY-MM-DD.md`：以信号交易日命名的当日阅读版，保留之前各日期。
+- `latest.md`：最新 live 短版；阻断时显示暂停建议和最近成功报告链接。
+- `YYYY-MM-DD.md`：以信号交易日命名的当日短版，保留之前各日期。
 - `YYYY-MM-DD/<run_id>/digest.md` 与 `digest.json`：该次运行的完整证据，后续不覆盖。
 
-Markdown 包含市场三项、全部板块/主题、全量关注股的评分贡献和未入选原因、规则检查、
-新闻与模型状态、计划价格、门禁时效、数据来源及完整 LLM prompt。
+短版只有标题、时间、摘要、候选/待确认计划表、恐慌小节和全文链接。摘要依次回答：
+能不能买（红灯写明原因）、持仓（来自交易日志的离场检查，不含股数和价格；没有持仓不等于
+券商账户为空；replay 不填，显示未检查；未核对交易日只列前 3 个）、数据（当天的问题与长期
+未接入分开列；降级只因长期未接入时写“今天没有新问题”，只有未降级且三块齐全无问题才写“正常”），然后是大盘、板块/主题最强最弱各
+3 个、候选、未通过原因和关注覆盖。全文 `digest.md` 包含全部板块/主题、全量关注股的评分
+贡献和未入选原因、规则检查、新闻与模型状态、计划价格、门禁时效、数据来源及完整 LLM prompt。
 同日盘前计划、研究回填、T+30/T+60 门禁会生成新版本并更新阅读入口；历史 replay
 只保存 run 级文件。旧计划的迟到更新不会覆盖较新的计划；有效门禁按报告评估时点
 判断，并明确有效期限，不表示已下单或成交，阅读静态文件时仍须核对日期和有效期。
@@ -700,8 +965,7 @@ Markdown 包含市场三项、全部板块/主题、全量关注股的评分贡�
 后导入的一批不会清空先前批次。旧 v1 研究包仍可导入。人工研究可以提示风险或否决，
 不能把新闻覆盖认证为 LOW，也不能放行门禁。
 
-Telegram 已接入同一 digest：大盘三项、11 个行业 ETF、主题代理与入场筛选结果，
-正常推送不再重复目录和 prompt 路径。收盘、盘前刷新及门禁通知使用对应版本，
+Telegram 推送与短版开头是同一份摘要，不含目录和 prompt 路径。收盘、盘前刷新及门禁通知使用对应版本，
 门禁更新另列股票、技术分与检查状态。研究分数不等于交易许可。
 
 长名单按完整股票行分页，默认每页至多 3800 个 UTF-16 单位，含信号日、短 run ID
@@ -764,3 +1028,25 @@ Parquet 审计文件保留价格版本、来源元数据和特征；配置与生
 仅为事后研究标签。它不模拟止损止盈、持仓、新闻和人工审核，也不将缺失的
 T+30/T+60 盘中确认视为通过。因此执行保持 no-fill，完整策略收益显示 N/A。
 不能将未来收益均值称为账户收益，也不能将 no-fill 解读为策略收益为 0%。
+
+## 每日持仓简报
+
+在 Claude Code 中运行 `/daily-brief`（见 `.claude/skills/daily-brief/SKILL.md`）。
+前置条件：已用 `quant journal add-fill` 录入持仓，在 `.env` 设置
+`QUANT_PORTFOLIO_CASH` 与 `QUANT_PORTFOLIO_CASH_AS_OF`，并在
+`configs/portfolio/risk_limits.yaml` 配置风险限额。输出 `data/reports/briefs/<session>.md` 和追加的
+`data/reports/briefs/predictions.jsonl`；数字只来自 `portfolio_risk.md`。
+用 `uv run python .claude/skills/daily-brief/score.py` 按本地价格核对到期预测（只读，不影响任何规则）。
+
+## 组合回测 routed
+
+```bash
+uv run quant backtest routed --universe etf|A|B --snapshot RUN_ID [--start --end]
+```
+
+路由：信号 ETF 处于恐慌窗口 → `panic_reentry`；否则 QQQ regime 为 GREEN/YELLOW → `buy_the_dip`；
+否则不出新信号。回放起点固定为 2010-03-01（`--start` 只裁剪报告）。输出
+`data/reports/routed/<run_id>/report.json` 与 `report.md`：按模式拆分的信号数、R、已部署资金收益、
+持有天数，「RED 且无恐慌」的天数及其之后的前向收益（t 日收盘打标签、统计 t+1 收益；含按日期聚类的均值与标准误，当日收益只作同步参照），被路由拒绝的 `buy_the_dip` 信号统计（n、R 均值/中位数、胜率、标准误），以及只有 `buy_the_dip` 的对照。
+命令是 `backtest routed --universe etf|A|B`，有意偏离 plan 里的 `signals --strategy routed`。`rejected_red_no_panic` 按构造恒为 0（`buy_the_dip` 规则本身排除 RED）。
+个股没有财报数据时，panic 部分被拦截（报告顶部有数据警告和 A/B 说明：被拒的 `buy_the_dip` 信号没有替代，路由前后的差异只描述被拒样本，不代表路由效果），`buy_the_dip` 不看财报，照常运行。

@@ -36,3 +36,7 @@ legacy/*
 .idea/
 .vscode/
 *.swp
+
+# Claude Code runtime state
+.claude/scheduled_tasks.lock
+.claude/settings.local.json

@@ -80,6 +80,7 @@ class ProviderCompanyEvent:
     filed_at_utc: datetime
     accepted_at_utc: datetime
     filing_url: str
+    items: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,8 @@ class ProviderCompanyEventResult:
 
     events: tuple[ProviderCompanyEvent, ...] = ()
     warnings: dict[str, str] = field(default_factory=dict)
+    # Names of older submissions pages (filings.files) overlapping the requested window.
+    older_pages: tuple[str, ...] = ()
 
 
 class DailyPriceProvider(Protocol):
@@ -138,6 +141,15 @@ class CompanyEventProvider(Protocol):
     def fetch_events(
         self,
         symbols: tuple[str, ...],
+        *,
+        start_utc: datetime,
+        end_utc: datetime,
+    ) -> ProviderCompanyEventResult: ...
+
+    def fetch_page(
+        self,
+        symbol: str,
+        page_name: str,
         *,
         start_utc: datetime,
         end_utc: datetime,

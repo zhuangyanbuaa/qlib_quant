@@ -71,6 +71,11 @@ status before creating recommendation reports. Explicit stale/invalid candidate
 bars cannot satisfy the dip or confirmation rule. Zero volume alone is not a
 suspension detector; securities lifecycle checks remain a separate follow-up.
 
+One exception: a row whose `quality_flags` contain `stale_at_migration` is not
+rejected for `is_stale` alone. That marker means the whole legacy file was old
+when it was migrated, not that the bar is wrong. All other bar checks still
+apply, and the raw Parquet keeps both `is_stale` and the flag.
+
 **Availability limitation:** legacy records and historical Yahoo backfills
 include inferred availability timestamps. The replay guarantee is relative to
 the recorded metadata. This does not reconstruct missing historical publication
@@ -105,6 +110,32 @@ The DuckDB `company_events` view deduplicates by `event_id`, derived from CIK,
 accession number, and form type. SEC events become visible at
 `accepted_at_utc`; Alpha Vantage news becomes visible at provider
 `published_at_utc`.
+
+Raw SEC ticker-to-CIK reference rows live under `data/raw/reference_cik/` (append-only,
+one snapshot per `data sec-cik-map` run). Every row carries the quality flag
+`current_snapshot`: `company_tickers.json` is today's ticker list, so it only guarantees
+that the CIK is currently valid, not that the ticker pointed at it historically (renamed or
+re-used tickers, CIK changes such as GOOGL or AVGO). A snapshot with a duplicate ticker is
+rejected at write time; readers pick the row with the greatest `(available_at_utc, cik)`.
+
+Manually entered next-earnings dates live under `data/raw/earnings_schedule/` (append-only,
+written by `quant data add-earnings-date`). Columns: `symbol`, `reaction_date` (the NYSE session in
+which the market reacts; for an after-close report the next session), `timing` (`amc` | `bmo`,
+informational), `source_url`, plus the standard lineage fields. `source = manual`,
+`source_version = manual-earnings-v1`, `fetched_at_utc = available_at_utc = entry time`,
+`is_stale = false`, `quality_flags = [manual_entry]`. A record is visible only at or after its
+`available_at_utc`, so historical backtests never see it. Readers: `storage.events.load_manual_earnings`.
+`earnings_blackout` / `earnings_blackout_series` give a live record (E at or after the fill session,
+within 63 sessions) priority over the 8-K estimate, with window `[E-3, E]`; once E has passed the
+estimate applies again. An amended date does not retire the older record (both windows block).
+
+`event_type = EARNINGS` is assigned only to 8-K filings whose items include 2.02
+(Results of Operations); such rows carry the quality flag `sec_item_2.02`. Other filings stay
+`SEC_FILING`. The reaction session of an EARNINGS event is the NYSE session of acceptance
+if it was accepted before that session's actual close (13:00 on early-close days), otherwise
+the next session. Several 2.02 filings of one symbol within 20 sessions count as one report
+(the first). The earnings blackout returns structured `EarningsStatus` with an `executable`
+flag; only CLEAR and ETF_EXEMPT are executable, UNKNOWN is tagged `needs_earnings_date`.
 
 Historical risk queries must use `available_at_utc <= cutoff_utc`. High-severity
 events may veto a candidate only when the emitted signal can link back to the
@@ -471,7 +502,11 @@ must never be committed.
 Technical scores are canonical `reversal_score * 10`, not probabilities. The same
 hierarchy classifier emits input/threshold/pass/contribution records, unclamped total
 and clamp adjustment. SPY/QQQ benchmark details, sector ETF details and stock details
-share this implementation. Market aggregation uses fixed 50/50 weights and requires
+share this implementation. Relative strength is measured against QQQ; QQQ itself is measured
+against SPY (`technical-repair-v2`; in v1 it was compared with itself, so v1 and v2 market
+scores are not comparable). So unless they tie, exactly one of SPY/QQQ earns the relative
+strength point: that part says which index leads, not how strong the market is. The hierarchy report and its eligibility gates keep QQQ's relative
+return at 0. Market aggregation uses fixed 50/50 weights and requires
 both benchmarks; watchlist theme aggregation requires all members. Missing/current-price
 failures return null with reasons. `strategy_score` retains the canonical 60-day relative
 return. Score/config versions and a strategy/config hash are recorded in metadata.
@@ -508,6 +543,18 @@ Imports merge latest reviews per symbol, preserve negative evidence, and do not 
 provider coverage. v1 packages/results remain accepted with their actual prompt version
 retained in source metadata. Combined report aggregation is `per-symbol-reviewed-v2`.
 
+### Digest opening and reading entries (2026-12-25)
+
+`digest.json` adds two display-only fields; older files load with `{}`. `positions` is
+`{checked_session, counts, market_regime, rows[{symbol, action, reason, hint}]}` — never
+shares, cost, prices or PnL; `{}` means not checked (blocked, replayed-without-check or old
+report), and revisions repeat the parent's check. Only live publications fill it, and `hint`
+lists at most the first three unchecked sessions. The data line says 正常 only when the report
+is not DEGRADED; a report degraded only by never-connected sources says 今天没有新问题.
+`market.regime_inputs` (also in premarket
+JSON) is `{symbol, close, ma200, ma50_slope20, ma50_slope20_floor}`, NaN stored as null.
+`<signal_session>.md` and `latest.md` are the short form; `digest.md` keeps the full evidence.
+
 ### Phase C notification and delivery contract
 
 `operations/digest_notifications.py` renders the same schema-2 digest as Markdown.
@@ -524,7 +571,9 @@ can show the same stock checks without mistaking preopen KEEP for entry permissi
 
 `telegram_outbox` has additive `bundle_key`, `part_index`, `total_parts`, and `expires_at`
 columns. Existing rows migrate as single-part bundles. All pages enqueue transactionally;
-changing text/count/destination under an existing key is rejected. A legacy single-message
+changing text/count/destination under an existing key is rejected. Schedulers check the
+outbox first and do not re-render a bundle that is already queued, so renderer upgrades
+never conflict with or resend it. A legacy single-message
 key suppresses new multipart copies of the same notification. Pages are sent in insertion
 order, at most five attempts per delivery invocation. A non-SENT page blocks subsequent
 pages in its bundle. Interrupted SENDING becomes UNKNOWN and is not automatically resent.
@@ -540,3 +589,92 @@ with `dropped_non_nyse_session_rows` warning counts. This prevents optional inde
 from aborting otherwise valid sector ETF ingestion. The emitted source version is
 `yfinance-<installed-version>/adapter-4`; fixed Good-Friday/multi-symbol fixtures verify
 the changed normalization. No successful raw record is rewritten or deleted.
+
+## Panic re-entry scan (Phase 6a)
+
+`quant strategy panic-scan --as-of DATE [--universe daily|etf|A|B]` prints one JSON document;
+the daily workbench writes the same document as `panic_scan.json` in its run directory and
+embeds a summary (`panic_reentry`) in `daily_index.json` and the digest. The scan reads the
+daily DuckDB views (not a price snapshot) and replays `replay_panic` from the fixed
+`FULL_HISTORY_START` (2010-03-01, warm-up before it) to `as_of`; a partial window is not
+guaranteed to match the full history. Historical sessions with a critical-price gap are
+blocked for the replay (`critical_gap_policy="block_historical"`) instead of aborting; a gap on
+`as_of` itself blocks the scan. The document contains no wall-clock time: the same data and
+`as_of` give identical output.
+
+Price basis: gap and quality gates use the versions visible at each session's own cutoff, while
+numbers and lineage come from the latest version of each (symbol, session) visible at the
+`as_of` cutoff, so one split basis is replayed. Versions that become visible later are not read.
+A row passes only if both versions pass, so late data never clears a gap, and a bad latest QQQ /
+SPY version adds one (on `as_of` it blocks the scan). Revised rows of this frame have an
+`available_at_utc` after their session: gaps must be taken from
+`attrs["blocked_critical_sessions"]`, not recomputed from the frame.
+
+If the latest versions still mix bases (split not yet refetched), a split within the last
+500 sessions since `history_start` gives `split_basis_mismatch:<symbol>:<date>`: it blocks the
+rows using that trading symbol or signal ETF, and for QQQ / SPY the whole scan. A revision is
+available from its fetch time, which is after the split day's cutoff, so the symbol is expected
+to be `BLOCKED` on the split day until the next session. Split ratios under 1.5 are not checked
+(indistinguishable from daily moves).
+
+Top level: `schema_version`, `status` (`COMPLETED` | `BLOCKED`), `as_of`, `history_start`,
+`earliest_order_session`, `earliest_order_time_utc` (open of the next session, UTC),
+`simulated_state` (always `true`) with `simulated_state_note`, `earnings_data_available`
+(`false` when no stock has any earnings event: every stock is then `earnings_unknown`),
+`market_regime` (QQQ, buy-the-dip definition), `rearm_cooldown`, `blocked_reasons`,
+`unmapped_fallback_symbols` (stocks without core/symbol/theme sector mapping whose signal ETF
+falls back to the default QQQ), `signal_etf_states` (`state` IDLE/ALERT/ARMED and frozen
+`B_sig`), `counts`, and `symbols`.
+
+The simulated state is a replay of the rules from an empty book; it is not the user's
+position and must not be used as an order instruction.
+
+Per symbol: `symbol`, `signal_etf`, `signal_etf_fallback_to_default`, `price_gate`
+(`symbol` / `signal_etf` / `vix`: a valid, non-stale bar on `as_of`), `status` (`OK` |
+`BLOCKED`, with `blocked_reasons` such as `price_unavailable:SOXX`), and for `OK` rows
+`signal_state`, `B_sig`, `route_mode` (`panic_reentry` | `buy_the_dip` | `none`, new entries
+only), `earnings_gate` (`status`, `executable`, `tags`) and `episodes`.
+
+History gaps: the replay is also sensitive to old gaps (a missed `^VIX` spike day would
+silently stay IDLE). `blocked_critical_sessions` lists every session in the history where QQQ
+or SPY had no reliable bar. Inside the last `entry_window + rearm_cooldown` sessions before
+`as_of` (60 + 5 = 65) the gap matters: any QQQ/SPY gap blocks the scan
+(`recent_critical_gap:<dates>`), and a missing or unreliable bar of a traded symbol, its signal
+ETF or `^VIX` blocks that symbol (`recent_gap:<symbol>:<dates>`). Older gaps are listed only.
+When every symbol is blocked, the de-duplicated row reasons are copied into the top-level
+`blocked_reasons`. A workbench summary of a failed section is `UNAVAILABLE` with `error_type`
+and `error`; `BLOCKED` (price gates) and `UNAVAILABLE` (run error) are rendered separately.
+The digest carries `panic_reentry` plus `data_health.panic_reentry = {status, reasons}` and a
+Telegram line. The panic section never turns the daily report `DEGRADED`: it is a separate,
+simulated section, and its failure is only shown, not escalated.
+
+The workbench and digest scan the ETF universe by default; they add the daily stocks only once
+`company_events` holds an earnings event of a non-ETF symbol (`quant strategy panic-scan
+--universe` is unaffected).
+
+Critical price gate: a missing, stale or invalid `as_of` bar for the traded symbol, its signal
+ETF or `^VIX` blocks that symbol; a missing QQQ or SPY bar blocks the whole scan
+(`status: BLOCKED`, `symbols: []`).
+
+`episodes` lists the live (watch / holding) episodes of that symbol on `as_of`, one per
+`alert_date`, plus an episode that traded today: `state` (`watch` | `holding` | `flat` when it
+exited today), `B_sym`, `P` (hold pivot), `Z` (`[lower, upper]` of the hold zone around P), `H1`
+(latest swing high after B), `H0` (pre-B high), `S` (stop), `batches` (filled batch numbers,
+e.g. `12`), `trigger` and `decision` of today (`pending` = accepted but the order time is
+the next session; `chased` / `earnings` = vetoed), `fill` (a fill that happened today),
+`exit_signal`, `earliest_order_time_utc` (set only when `pending` or exiting). Levels are
+`null` when not defined yet. Signal time, earliest order time and fill time stay distinct: the
+scan is a signal on the `as_of` close; nothing can be ordered before the next open.
+
+The route only governs new entries. Episodes already open run to their own exits whatever
+the route says. Earnings events come from `raw/company_events`; manual earnings dates are
+not implemented yet (Phase 6b).
+
+## Known limitations: price revisions
+
+- A revision's `available_at_utc` is its fetch time, so historical replay
+  between 2026-11-05 and the repair date still sees the mixed price basis;
+  that is what the system actually saw at the time.
+- premarket and daily-scan use a trading-day cutoff, so after a repair they
+  see the new basis only once the next trading day's data is ingested (about
+  one trading day). The portfolio risk brief is not affected.

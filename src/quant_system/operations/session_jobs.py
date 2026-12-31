@@ -22,6 +22,12 @@ from quant_system.operations.digest_notifications import (
     paginate_lines,
     redact_pages,
 )
+from quant_system.operations.info_refresh import (
+    close_info_run,
+    reopen_info_run,
+    run_info_job,
+    run_process,
+)
 from quant_system.operations.pipeline import run_daily_pipeline
 from quant_system.operations.registry import PipelineBusy, pipeline_lock
 from quant_system.operations.scheduling import ScheduleState, _page_budget, scheduler_lock
@@ -72,6 +78,17 @@ def session_windows(config, now):
                         deadline=opened - timedelta(minutes=12),
                     )
                 )
+            elif job == "info":
+                windows.append(
+                    dict(
+                        kind=job,
+                        signal_session=signal,
+                        order_session=order,
+                        due=clock.session_close_utc(signal)
+                        + timedelta(minutes=config.info_after_close_minutes),
+                        deadline=opened - timedelta(minutes=config.premarket_minutes + 30),
+                    )
+                )
             else:
                 minute = {"preopen": -10, "open30": 30, "open60": 60}[job]
                 due = opened + timedelta(minutes=minute)
@@ -91,7 +108,10 @@ def session_windows(config, now):
                         deadline=due,
                     ),
                 ]
-    return sorted(windows, key=lambda item: (item["due"], item["kind"]))
+    # weekly reads local data only, so it goes ahead of the long information refresh
+    return sorted(
+        windows, key=lambda item: (item["due"], item["kind"] == "info", item["kind"])
+    )
 
 
 def find_session_plan(root, *, signal_session, order_session, cutoff):
@@ -127,6 +147,7 @@ def run_session_job(
     now_utc=None,
     pipeline=run_daily_pipeline,
     collector=collect_intraday,
+    spawn=run_process,
 ):
     now = now_utc or datetime.now(UTC)
     kind = window["kind"]
@@ -143,6 +164,8 @@ def run_session_job(
             market_context_config_path=config.market_context_config_path,
             now_utc=now_utc,
         )
+    if kind == "info":
+        return run_info_job(settings, window, now_utc=now_utc, spawn=spawn)
     if kind == "weekly":
         return build_weekly_review(settings, session=signal, cutoff=now)
     plan = find_session_plan(
@@ -255,6 +278,15 @@ def session_notification(output, window):
     return "\n\n".join(session_notification_pages(output, window))
 
 
+def _daily_retry_pending(state, config, session):
+    """The daily report job for ``session`` (tick_daily) is unfinished and may run again."""
+    row = state.db.execute(
+        "SELECT status,attempts FROM scheduled_daily_runs WHERE job_key=?",
+        (f"{config.name}|{config.trigger}|{config.manual_news}|{session.isoformat()}",),
+    ).fetchone()
+    return bool(row) and row["status"] != "DONE" and row["attempts"] < config.pipeline_attempts
+
+
 def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_job, client=None):
     now = (now_utc or datetime.now(UTC)).astimezone(UTC)
     if now_utc is not None and now_utc.utcoffset() is None:
@@ -285,8 +317,22 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                     ).encode()
                 ).hexdigest()
                 prefix = f"{config.name}|session|"
-                for interrupted in state.recover(prefix=prefix):
+
+                def resolve(row):
+                    if row["job_key"].split("|")[-2] != "info":
+                        return None
+                    # Silent job: never paged; a spent job is closed so ticks stop failing.
+                    spent = row["attempts"] >= config.pipeline_attempts
+                    status = "DEGRADED" if spent else "FAILED"
+                    result = {"status": status, "error_type": "InterruptedPipeline"}
+                    session = date.fromisoformat(row["session"])
+                    closing = close_info_run(settings.resolved_data_dir, session, status, result)
+                    return "DONE" if spent else "FAILED", result, closing
+
+                for interrupted in state.recover(prefix=prefix, resolve=resolve):
                     kind = interrupted["job_key"].split("|")[-2]
+                    if kind == "info":
+                        continue
                     if not kind.startswith("snapshot_"):
                         signal = date.fromisoformat(interrupted["session"])
                         recovered = {
@@ -304,6 +350,17 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                             now,
                         )
                 results = []
+                client = client or TelegramClient(settings.telegram_bot_token)
+
+                def deliver():
+                    return state.deliver(
+                        client,
+                        settings.telegram_chat_id,
+                        destination,
+                        now,
+                        config.notification_attempts,
+                    )
+
                 for window in active:
                     if now_utc is None and datetime.now(UTC) >= window["deadline"]:
                         continue
@@ -315,6 +372,12 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                         and job["attempts"] < config.pipeline_attempts
                         and datetime.fromisoformat(job["next_at"]) <= now
                     ):
+                        if kind == "info":
+                            # info runs for up to an hour: let the daily report retry first,
+                            # without spending an attempt, and send what is already queued
+                            if _daily_retry_pending(state, config, window["signal_session"]):
+                                continue
+                            deliver()
                         delay = (
                             timedelta(seconds=60)
                             if kind.startswith("snapshot_")
@@ -322,12 +385,20 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                             if kind in {"preopen", "open30", "open60"}
                             else timedelta(minutes=config.pipeline_backoff_minutes)
                         )
-                        state.reserve(key, now + delay)
+                        attempt = job["attempts"] + 1
+                        final_attempt = attempt >= config.pipeline_attempts
+                        reopen = (
+                            reopen_info_run(settings.resolved_data_dir, window["signal_session"])
+                            if kind == "info"
+                            else None
+                        )
+                        state.reserve(key, now + delay, within=reopen)
+                        closing = None
                         try:
                             output = executor(
                                 settings,
                                 config,
-                                window,
+                                {**window, "attempt": attempt, "final_attempt": final_attempt},
                                 now_utc=now if now_utc is not None else None,
                             )
                         except PriceDataBlocked as error:
@@ -336,7 +407,15 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                                 "blocked_reasons": error.report.get("blocked_reasons", []),
                             }
                         except Exception as error:
-                            output = {"status": "FAILED", "error_type": type(error).__name__}
+                            status = "DEGRADED" if kind == "info" and final_attempt else "FAILED"
+                            output = {"status": status, "error_type": type(error).__name__}
+                            if kind == "info":
+                                closing = close_info_run(
+                                    settings.resolved_data_dir,
+                                    window["signal_session"],
+                                    status,
+                                    output,
+                                )
                         output = {
                             k: v for k, v in output.items() if k not in {"stages", "data_health"}
                         }
@@ -351,10 +430,18 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                             "SKIPPED",
                             "UNAVAILABLE",
                         }
-                        state.finish(key, "DONE" if completed else "FAILED", output)
+                        state.finish(
+                            key, "DONE" if completed else "FAILED", output, within=closing
+                        )
                         job = state.job(key, window["signal_session"].isoformat(), now)
                     output = json.loads(job["result_json"])
-                    if output and not kind.startswith("snapshot_"):
+                    delivery_key = f"{key}|{destination}|{job['attempts']}"
+                    if (
+                        output
+                        and kind != "info"
+                        and not kind.startswith("snapshot_")
+                        and not state.has_bundle(delivery_key)
+                    ):
                         pages = session_notification_pages(
                             output, window, max_units=_page_budget(config)
                         )
@@ -367,7 +454,7 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                             if until and expires is not None:
                                 expires = min(expires, datetime.fromisoformat(until))
                         state.enqueue_pages(
-                            f"{key}|{destination}|{job['attempts']}",
+                            delivery_key,
                             destination,
                             redact_pages(pages, settings),
                             now,
@@ -382,13 +469,7 @@ def tick_session_jobs(settings, config, *, now_utc=None, executor=run_session_jo
                             "result_status": output.get("status"),
                         }
                     )
-                notifications = state.deliver(
-                    client or TelegramClient(settings.telegram_bot_token),
-                    settings.telegram_chat_id,
-                    destination,
-                    now,
-                    config.notification_attempts,
-                )
+                notifications = deliver()
                 if results:
                     log = settings.resolved_data_dir / "logs/automation-session.log"
                     log.parent.mkdir(parents=True, exist_ok=True)

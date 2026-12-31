@@ -3,6 +3,8 @@ digest_config_path: configs/reports/daily_digest.yaml
 market_context_config_path: configs/sources/market_context.yaml
 trigger: after_close
 after_close_minutes: 60
+# info only: GEX / DIX publish around 18:00 New York time
+info_after_close_minutes: 150
 premarket_minutes: 60
 manual_news: true
 poll_seconds: 60
@@ -11,7 +13,7 @@ pipeline_backoff_minutes: 15
 notification_attempts: 3
 log_max_bytes: 5000000
 log_backups: 3
-session_jobs: [premarket, preopen, open30, open60, weekly]
+session_jobs: [premarket, preopen, open30, open60, weekly, info]
 intraday_config_path: configs/sources/intraday.yaml
 ranking:
   mode: validated

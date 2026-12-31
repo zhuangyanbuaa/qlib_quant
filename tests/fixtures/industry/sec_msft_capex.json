@@ -1,0 +1,97 @@
+{
+ "cik": 789019,
+ "taxonomy": "us-gaap",
+ "tag": "PaymentsToAcquirePropertyPlantAndEquipment",
+ "label": "Payments to Acquire Property, Plant, and Equipment",
+ "description": "The cash outflow associated with the acquisition of long-lived, physical assets that are used in the normal conduct of business to produce goods and services and not intended for resale; includes cash outflows to pay for construction of self-constructed assets.",
+ "entityName": "MICROSOFT CORP",
+ "units": {
+  "USD": [
+   {
+    "start": "2025-07-01",
+    "end": "2025-09-30",
+    "val": 19394000000,
+    "accn": "0001193125-25-256321",
+    "fy": 2026,
+    "fp": "Q1",
+    "form": "10-Q",
+    "filed": "2025-10-29"
+   },
+   {
+    "start": "2025-07-01",
+    "end": "2025-09-30",
+    "val": 19394000000,
+    "accn": "0001193125-26-436133",
+    "fy": 2027,
+    "fp": "Q1",
+    "form": "10-Q",
+    "filed": "2026-10-28",
+    "frame": "CY2025Q3"
+   },
+   {
+    "start": "2025-07-01",
+    "end": "2025-12-31",
+    "val": 49270000000,
+    "accn": "0001193125-26-027207",
+    "fy": 2026,
+    "fp": "Q2",
+    "form": "10-Q",
+    "filed": "2026-01-28"
+   },
+   {
+    "start": "2025-10-01",
+    "end": "2025-12-31",
+    "val": 29876000000,
+    "accn": "0001193125-26-027207",
+    "fy": 2026,
+    "fp": "Q2",
+    "form": "10-Q",
+    "filed": "2026-01-28",
+    "frame": "CY2025Q4"
+   },
+   {
+    "start": "2025-07-01",
+    "end": "2026-03-31",
+    "val": 80146000000,
+    "accn": "0001193125-26-191507",
+    "fy": 2026,
+    "fp": "Q3",
+    "form": "10-Q",
+    "filed": "2026-04-29"
+   },
+   {
+    "start": "2026-01-01",
+    "end": "2026-03-31",
+    "val": 30876000000,
+    "accn": "0001193125-26-191507",
+    "fy": 2026,
+    "fp": "Q3",
+    "form": "10-Q",
+    "filed": "2026-04-29",
+    "frame": "CY2026Q1"
+   },
+   {
+    "start": "2025-07-01",
+    "end": "2026-06-30",
+    "val": 115948000000,
+    "accn": "0001193125-26-323660",
+    "fy": 2026,
+    "fp": "FY",
+    "form": "10-K",
+    "filed": "2026-07-29",
+    "frame": "CY2026"
+   },
+   {
+    "start": "2026-07-01",
+    "end": "2026-09-30",
+    "val": 39367000000,
+    "accn": "0001193125-26-436133",
+    "fy": 2027,
+    "fp": "Q1",
+    "form": "10-Q",
+    "filed": "2026-10-28",
+    "frame": "CY2026Q3"
+   }
+  ]
+ }
+}

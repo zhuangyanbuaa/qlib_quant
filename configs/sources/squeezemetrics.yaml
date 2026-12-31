@@ -1,0 +1,10 @@
+# SqueezeMetrics public DIX / GEX CSV. Display only; no rule may read it. No key.
+# Terms (checked 2026-12-30) allow automated download for own use, not redistribution:
+# https://squeezemetrics.com/monitor/terms
+# No retry inside a request; the info job's two attempts are the only automatic repeats.
+provider: squeezemetrics
+calls_per_minute: 5
+daily_call_budget: 5
+timeout_seconds: 30
+retry:
+  attempts: 1

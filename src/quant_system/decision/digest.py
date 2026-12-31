@@ -1,5 +1,6 @@
 """Daily digest contracts and full watchlist accounting, independent of renderers."""
 
+import json
 from dataclasses import dataclass
 from datetime import date, timedelta
 from math import isfinite
@@ -9,6 +10,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import Field, model_validator
 
+from quant_system.decision.daily_summary import _hint
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.domain.models import StrictModel
 from quant_system.universe.config import (
@@ -79,6 +81,7 @@ class DigestMarket(StrictModel):
     vix: DigestValue = Field(default_factory=DigestValue)
     technical_score: DigestValue = Field(default_factory=DigestValue)
     regime: str = "UNKNOWN"
+    regime_inputs: dict[str, Any] = Field(default_factory=dict)
     benchmark_scores: dict[str, DigestValue] = Field(default_factory=dict)
     benchmark_details: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
@@ -95,6 +98,9 @@ class DailyDigest(StrictModel):
     pending_candidates: tuple[DigestStock, ...] = ()
     data_health: dict[str, Any] = Field(default_factory=dict)
     research: dict[str, Any] = Field(default_factory=dict)
+    panic_reentry: dict[str, Any] = Field(default_factory=dict)  # simulated, separate section
+    positions: dict[str, Any] = Field(default_factory=dict)  # {} means not checked
+    trend_scan: dict[str, Any] = Field(default_factory=dict)  # {} means not scanned
     artifacts: dict[str, str] = Field(default_factory=dict)
     status: str = "DEGRADED"
     blocked_reasons: tuple[str, ...] = ()
@@ -194,7 +200,6 @@ def resolve_digest_universe(
 def load_digest_states(*, repository, database_path, config, scope, session):
     """Read-only diagnostics use the canonical hierarchy implementation and price gate."""
     import hashlib
-    import json
 
     import pandas as pd
 
@@ -214,7 +219,9 @@ def load_digest_states(*, repository, database_path, config, scope, session):
         HierarchyProxy(symbol=s, layer="stock", role="digest_only", proxy_for=s, tradable=False)
         for s in symbols
     )
-    states = compute_symbol_states(prices=prices, proxies=proxies, as_of=session)
+    states = compute_symbol_states(
+        prices=prices, proxies=proxies, as_of=session, self_benchmark_symbol="SPY"
+    )
     for symbol, state in states.items():
         rows = prices.loc[prices["symbol"] == symbol].sort_values("session_date_ny")
         latest = rows.tail(1)
@@ -294,6 +301,74 @@ def _score_details(state):
             "score_clamp_adjustment",
         )
     }
+
+
+def digest_positions(report):
+    """Whitelisted position check: the digest never carries shares, cost, prices or PnL."""
+    if not report:
+        return {}
+    return {
+        "checked_session": report["metadata"]["as_of"],
+        "counts": {
+            key: report["counts"][key]
+            for key in ("open_position_count", "action_required_count", "hold_count")
+        },
+        "market_regime": report["metadata"]["market_regime"],
+        "rows": [
+            {
+                "symbol": row["symbol"],
+                "action": row["recommended_action"],
+                "reason": row["primary_reason"],
+                "hint": _short_hint(row),
+            }
+            for row in report["positions"]
+        ],
+    }
+
+
+_TREND_ROW = (
+    "symbol", "trigger", "status", "reason", "signal_close", "S", "stop_distance_pct",
+    "abandon_above", "sector_etf", "sector_name", "strength", "products",
+)  # fmt: skip
+_TREND_GROUP = ("sector_etf", "sector_name", "strength", "symbols")
+
+
+def digest_trend(section):
+    """Whitelisted entry scan (market data only), actionable entries first."""
+    base = {"status": section["status"], "as_of": section.get("as_of")}
+    if "artifact" not in section:  # the scan itself failed; the message may hold local paths
+        return base | {"blocked_reasons": [section.get("error_type", "unknown")]}
+    scan = json.loads(Path(section["artifact"]).read_text(encoding="utf-8"))
+
+    def rows(entries):
+        entries = sorted(entries, key=lambda r: (r["status"] != "ACTIONABLE", r["symbol"]))
+        # "gate" exists only with an active risk tier
+        return [
+            {key: row.get(key) for key in _TREND_ROW}
+            | ({"gate": row["gate"]} if "gate" in row else {})
+            for row in entries
+        ]
+
+    if "active_tier" in scan:
+        base["active_tier"] = scan["active_tier"]
+    return base | {
+        "blocked_reasons": scan["blocked_reasons"],
+        "dropped": [
+            {"symbol": symbol, "reason": why[0].partition(":")[0]}
+            for symbol, why in sorted(scan["dropped"].items())
+        ],
+        "entries": rows(scan["entries"]),
+        "index": {"note": scan["index"]["note"], "entries": rows(scan["index"]["entries"])},
+        "research": [{key: group[key] for key in _TREND_GROUP} for group in scan["research"]],
+    }
+
+
+def _short_hint(row):
+    """The dashboard's hint with only the first three unchecked sessions."""
+    unchecked = row.get("unchecked_sessions") or []
+    if len(unchecked) <= 3:
+        return _hint(row)
+    return f"{_hint(row | {'unchecked_sessions': unchecked[:3]})} 等 {len(unchecked)} 天"
 
 
 def classify_digest_entry(candidate, assessment, *, premarket, now, gate_reports=()):
@@ -457,6 +532,7 @@ def build_daily_digest(*, config, scope, metadata, premarket, states, now, gate_
             benchmark_scores=benchmarks,
             benchmark_details={s: _score_details(states.get(s, {})) for s in benchmarks},
             regime=premarket.get("portfolio_posture", {}).get("market_regime", "UNKNOWN"),
+            regime_inputs=premarket.get("regime_inputs", {}),
         ),
         coverage=scope.coverage,
         stocks=tuple(stocks),

@@ -1,0 +1,14 @@
+# 买入前检查（quant trade check）。pct 取值 (0, 1]；需要用到的项为 null 或缺失时，检查不通过。
+risk_per_trade_pct: 0.005          # 单笔最多亏 / 总资产
+max_stock_positions: 6             # 普通股票最多持有只数（不含 SGOV、BIL）
+monthly_loss_limit_pct: 0.05       # 本月已实现盈亏加现有浮亏 / 总资产，达到就不通过（不含 core、SGOV、BIL）
+product_caps:                      # 单个杠杆产品市值 / 总资产；没列出且不是单股两倍的产品没有上限
+  TQQQ: 0.035
+  SOXL: 0.02
+single_stock_2x_cap: 0.015         # 只适用于单一股票的两倍产品
+single_stock_2x_products: [SNDU]   # 杠杆宇宙（single_stock_2x）以外的单股两倍产品
+semiconductor_leveraged:
+  max_pct: 0.03                    # 下列标的的杠杆产品合计市值 / 总资产
+  underlyings: [SOXX, NVDA, AMD, AVGO, MU, SNDK, MRVL, ARM, ASML, TSM, QCOM, ALAB, AMAT, KLAC,
+                LRCX, INTC, MXL, NVTS]
+inverse_products: [SQQQ, SOXS, NVDS]  # 反向产品一律不通过

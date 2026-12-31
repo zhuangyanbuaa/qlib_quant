@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -15,12 +16,19 @@ from quant_system.domain.models import DailyPrice
 from quant_system.ingestion.base import DailyPriceProvider, ProviderBatchResult, ProviderError
 from quant_system.ingestion.reliability import ProviderGuard, RequestBudgetExceeded
 from quant_system.logging import get_logger
+from quant_system.quality.prices import split_basis_mismatches
 from quant_system.quality.reports import PipelineStatus, PriceUpdateReport
 from quant_system.storage.duckdb import DuckDBAnalytics
 from quant_system.storage.parquet import ParquetRepository
 from quant_system.universe.lifecycle import LifecycleResolver
 
 logger = get_logger(__name__)
+
+# A re-fetched bar is a revision only when OHLC moves more than this; it is above routine
+# quarterly dividend adjustments and far below any split.
+# shortcut: dividend-adjustment seams are not repaired; store unadjusted prices if exact
+# total return is ever needed.
+REVISION_TOLERANCE = 0.02
 
 
 @dataclass(frozen=True)
@@ -72,9 +80,16 @@ class PriceUpdateService:
         *,
         now_utc: datetime | None = None,
         run_id: UUID | None = None,
+        full_refresh: bool = False,
+        backfill_start: date | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> tuple[PriceUpdateReport, Path]:
-        """Execute one bounded update and return its persisted quality report."""
+        """Execute one bounded update and return its persisted quality report.
+
+        `now_utc` is the run start; `clock` gives the arrival time of fetched data.
+        """
         started_at = self._normalize_now(now_utc)
+        arrival = self._arrival_clock(now_utc, clock)
         run_id = run_id or uuid4()
         provider_calls_before = self.guard.attempts_used
         requested = tuple(
@@ -131,10 +146,35 @@ class PriceUpdateService:
             for symbol in requested
             if latest_before.get(symbol, date.min) >= expected_session and symbol not in inactive
         )
-        lagging = tuple(
-            symbol for symbol in requested if symbol not in up_to_date and symbol not in inactive
+        # Backfill applies only to caller-listed symbols; core symbols are added as usual.
+        backfill = (
+            {mappings.get(s.upper(), s.upper()) for s in symbols} - set(inactive)
+            if backfill_start
+            else set()
         )
-        batches = self._build_batches(lagging, latest_before)
+
+        def start_dates(names: tuple[str, ...], everyone: bool = True) -> dict[str, date]:
+            earliest = self._earliest_sessions(names)
+            return {
+                **(earliest if everyone else {}),
+                **{
+                    s: min(earliest.get(s, backfill_start), backfill_start)
+                    for s in names
+                    if s in backfill
+                },
+            }
+
+        lagging = tuple(
+            symbol
+            for symbol in requested
+            if symbol not in inactive
+            and (full_refresh or symbol in backfill or symbol not in up_to_date)
+        )
+        starts = start_dates(lagging, everyone=full_refresh) if full_refresh or backfill else None
+        # No stored bars -> date.max, so every new bar of that symbol counts as backfill.
+        stored = self._earliest_sessions(tuple(backfill)) if backfill else {}
+        stored_earliest = {s: stored.get(s, date.max) for s in backfill}
+        batches = self._build_batches(lagging, latest_before, starts)
         logger.info(
             "price_update_batches_planned",
             extra={
@@ -145,6 +185,7 @@ class PriceUpdateService:
             },
         )
         batch_results, failed = self._fetch_batches(batches, expected_session)
+        arrived_at = arrival()
 
         warnings: dict[str, str] = {}
         empty: set[str] = set()
@@ -155,49 +196,45 @@ class PriceUpdateService:
             failed.update(result.errors)
             warnings.update(result.warnings)
 
-        records: list[DailyPrice] = []
         rejected_lifecycle_rows: dict[str, int] = {}
-        for bar in provider_bars:
-            if bar.symbol not in requested or bar.session_date > expected_session:
-                continue
-            if not resolver.is_tradable(bar.symbol, as_of=bar.session_date, cutoff_utc=started_at):
-                rejected_lifecycle_rows[bar.symbol] = rejected_lifecycle_rows.get(bar.symbol, 0) + 1
-                warnings[bar.symbol] = "dropped_nontradable_lifecycle_rows"
-                continue
-            available_at = self.clock.available_at_utc(bar.session_date)
-            if available_at > started_at:
-                warnings[bar.symbol] = "dropped_incomplete_session"
-                continue
-            records.append(
-                DailyPrice(
-                    symbol=bar.symbol,
-                    timestamp_utc=self.clock.session_close_utc(bar.session_date),
-                    session_date_ny=bar.session_date,
-                    open=bar.open,
-                    high=bar.high,
-                    low=bar.low,
-                    close=bar.close,
-                    volume=bar.volume,
-                    adjusted=bar.adjusted,
-                    split_factor=bar.split_factor,
-                    dividend=bar.dividend,
-                    source=self.provider.name,
-                    source_version=self.provider.version,
-                    fetched_at_utc=started_at,
-                    available_at_utc=available_at,
-                    ingestion_run_id=run_id,
-                    is_stale=False,
-                    quality_flags=bar.quality_flags,
-                )
+
+        def build(bars, batch_id: str, fetched_at: datetime) -> int:
+            records = self._to_records(
+                bars,
+                requested=requested,
+                expected_session=expected_session,
+                resolver=resolver,
+                started_at=started_at,
+                fetched_at=fetched_at,
+                run_id=run_id,
+                warnings=warnings,
+                rejected=rejected_lifecycle_rows,
+                stored_earliest=stored_earliest,
             )
+            records = self._apply_write_rules(records, fetched_at)
+            if records:
+                written_files.extend(
+                    self.repository.write_daily_prices(records, run_id=run_id, batch_id=batch_id)
+                )
+            return len(records)
 
         written_files: list[Path] = []
-        if records:
-            written_files = self.repository.write_daily_prices(
-                records,
-                run_id=run_id,
-                batch_id="provider",
+        rows_written = build(provider_bars, "provider", arrived_at)
+
+        pending = self._split_mismatches(requested, expected_session)
+        if pending:
+            starts = start_dates(tuple(pending))
+            refresh_results, _failed = self._fetch_batches(
+                self._build_batches(tuple(sorted(pending)), {}, starts), expected_session
             )
+            refreshed_at = arrival()
+            refresh_bars = [bar for _n, result in refresh_results for bar in result.bars]
+            rows_written += build(refresh_bars, "refresh", refreshed_at)
+            # Failures stay out of `failed`: the next run's check re-detects and retries.
+            for symbol in self._split_mismatches(tuple(pending), expected_session):
+                warnings[symbol] = ";".join(
+                    filter(None, (warnings.get(symbol), "split_refresh_pending"))
+                )
 
         with DuckDBAnalytics(
             self.database_path,
@@ -261,7 +298,7 @@ class PriceUpdateService:
             missing_sessions=missing_sessions,
             failed_symbols=dict(sorted(failed.items())),
             warnings=dict(sorted(warnings.items())),
-            rows_written=len(records),
+            rows_written=rows_written,
             parquet_files_written=len(written_files),
             provider_calls=self.guard.attempts_used - provider_calls_before,
             blocked_reasons=blocked_reasons,
@@ -280,25 +317,146 @@ class PriceUpdateService:
                 "updated_symbol_count": len(updated),
                 "failed_symbol_count": len(failed),
                 "stale_symbol_count": len(stale),
-                "rows_written": len(records),
+                "rows_written": rows_written,
                 "report_path": str(report_path),
             },
         )
         return report, report_path
 
+    def _earliest_sessions(self, symbols: tuple[str, ...]) -> dict[str, date]:
+        with DuckDBAnalytics(self.database_path, self.repository.daily_prices_root) as analytics:
+            analytics.refresh_views()
+            rows = analytics.connection.execute(
+                "SELECT symbol, min(session_date_ny) FROM daily_prices "
+                "WHERE symbol IN (SELECT unnest(?)) GROUP BY symbol",
+                [list(symbols)],
+            ).fetchall()
+        return dict(rows)
+
+    def _split_mismatches(
+        self, symbols: tuple[str, ...], expected_session: date
+    ) -> dict[str, date]:
+        with DuckDBAnalytics(self.database_path, self.repository.daily_prices_root) as analytics:
+            analytics.refresh_views()
+            frame = analytics.connection.execute(
+                """
+                SELECT symbol, session_date_ny, close, split_factor FROM daily_prices
+                WHERE symbol IN (
+                    SELECT symbol FROM daily_prices
+                    WHERE split_factor <> 1 AND symbol IN (SELECT unnest(?))
+                )
+                """,
+                [list(symbols)],
+            ).fetchdf()
+        return split_basis_mismatches(frame, as_of=expected_session, clock=self.clock)
+
+    def _apply_write_rules(
+        self, records: list[DailyPrice], fetched_at: datetime
+    ) -> list[DailyPrice]:
+        """Skip unchanged bars; write material changes as revisions available when fetched."""
+        if not records:
+            return records
+        symbols = sorted({record.symbol for record in records})
+        with DuckDBAnalytics(self.database_path, self.repository.daily_prices_root) as analytics:
+            analytics.refresh_views()
+            rows = analytics.connection.execute(
+                "SELECT symbol, session_date_ny, open, high, low, close FROM daily_prices "
+                "WHERE symbol IN (SELECT unnest(?))",
+                [symbols],
+            ).fetchall()
+        stored = {(symbol, session): values for symbol, session, *values in rows}
+        kept: list[DailyPrice] = []
+        for record in records:
+            old = stored.get((record.symbol, record.session_date_ny))
+            if old is None:
+                kept.append(record)
+                continue
+            new = (record.open, record.high, record.low, record.close)
+            if max(abs(n - o) / o for n, o in zip(new, old, strict=True)) <= REVISION_TOLERANCE:
+                continue
+            kept.append(
+                record.model_copy(
+                    update={
+                        "available_at_utc": fetched_at,
+                        "quality_flags": (
+                            *(f for f in record.quality_flags if f != "historical_backfill"),
+                            "provider_revision",
+                        ),
+                    }
+                )
+            )
+        return kept
+
+    def _to_records(
+        self,
+        provider_bars,
+        *,
+        requested: tuple[str, ...],
+        expected_session: date,
+        resolver: LifecycleResolver,
+        started_at: datetime,
+        fetched_at: datetime,
+        run_id: UUID,
+        warnings: dict[str, str],
+        rejected: dict[str, int],
+        stored_earliest: dict[str, date] | None = None,
+    ) -> list[DailyPrice]:
+        records: list[DailyPrice] = []
+        stored_earliest = stored_earliest or {}
+        for bar in provider_bars:
+            if bar.symbol not in requested or bar.session_date > expected_session:
+                continue
+            if not resolver.is_tradable(bar.symbol, as_of=bar.session_date, cutoff_utc=started_at):
+                rejected[bar.symbol] = rejected.get(bar.symbol, 0) + 1
+                warnings[bar.symbol] = "dropped_nontradable_lifecycle_rows"
+                continue
+            available_at = self.clock.available_at_utc(bar.session_date)
+            if available_at > started_at:
+                warnings[bar.symbol] = "dropped_incomplete_session"
+                continue
+            records.append(
+                DailyPrice(
+                    symbol=bar.symbol,
+                    timestamp_utc=self.clock.session_close_utc(bar.session_date),
+                    session_date_ny=bar.session_date,
+                    open=bar.open,
+                    high=bar.high,
+                    low=bar.low,
+                    close=bar.close,
+                    volume=bar.volume,
+                    adjusted=bar.adjusted,
+                    split_factor=bar.split_factor,
+                    dividend=bar.dividend,
+                    source=self.provider.name,
+                    source_version=self.provider.version,
+                    fetched_at_utc=fetched_at,
+                    available_at_utc=available_at,
+                    ingestion_run_id=run_id,
+                    is_stale=False,
+                    quality_flags=(
+                        (*bar.quality_flags, "historical_backfill")
+                        if bar.session_date < stored_earliest.get(bar.symbol, date.min)
+                        else bar.quality_flags
+                    ),
+                )
+            )
+        return records
+
     def _build_batches(
         self,
         lagging: tuple[str, ...],
         latest_sessions: dict[str, date],
+        starts: dict[str, date] | None = None,
     ) -> list[tuple[int, tuple[str, ...], date]]:
         by_start: dict[date, list[str]] = defaultdict(list)
         for symbol in lagging:
             latest = latest_sessions.get(symbol)
-            start = (
-                self.clock.overlap_start(latest, self.config.overlap_sessions)
-                if latest
-                else self.config.bootstrap_start
-            )
+            if starts is not None and symbol in starts:
+                start = starts[symbol]
+            elif latest:
+                start = self.clock.overlap_start(latest, self.config.overlap_sessions)
+            else:
+                start = self.config.bootstrap_start
             by_start[start].append(symbol)
 
         batches: list[tuple[int, tuple[str, ...], date]] = []
@@ -372,6 +530,15 @@ class PriceUpdateService:
         if failure_fraction > self.config.max_failure_fraction:
             reasons.append(f"failure_fraction_exceeded:{len(failed_or_empty)}/{len(requested)}")
         return tuple(reasons)
+
+    def _arrival_clock(
+        self, now_utc: datetime | None, clock: Callable[[], datetime] | None
+    ) -> Callable[[], datetime]:
+        """An injected `now_utc` is a fixed clock; otherwise use the real time."""
+        if clock is None:
+            fixed = None if now_utc is None else self._normalize_now(now_utc)
+            return lambda: fixed or datetime.now(UTC)
+        return lambda: self._normalize_now(clock())
 
     @staticmethod
     def _normalize_now(now_utc: datetime | None) -> datetime:

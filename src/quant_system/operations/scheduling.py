@@ -27,6 +27,7 @@ class DailySchedule(BaseModel):
     name: str = Field(default="daily", pattern=r"^[a-z0-9_-]+$")
     trigger: Literal["after_close", "premarket"] = "after_close"
     after_close_minutes: int = Field(default=60, ge=30, le=360)
+    info_after_close_minutes: int = Field(default=60, ge=30, le=360)
     premarket_minutes: int = Field(default=60, ge=10, le=240)
     manual_news: bool = True
     poll_seconds: int = Field(default=60, ge=60, le=600)
@@ -36,7 +37,9 @@ class DailySchedule(BaseModel):
     log_max_bytes: int = Field(default=5_000_000, ge=1000)
     log_backups: int = Field(default=3, ge=1, le=10)
     ranking: DailyRankingPolicy = DailyRankingPolicy()
-    session_jobs: tuple[Literal["premarket", "preopen", "open30", "open60", "weekly"], ...] = ()
+    session_jobs: tuple[
+        Literal["premarket", "preopen", "open30", "open60", "weekly", "info"], ...
+    ] = ()
     intraday_config_path: Path = PROJECT_ROOT / "configs/sources/intraday.yaml"
     digest_config_path: Path = PROJECT_ROOT / "configs/reports/daily_digest.yaml"
     market_context_config_path: Path = PROJECT_ROOT / "configs/sources/market_context.yaml"
@@ -160,15 +163,19 @@ class ScheduleState:
             self.db.execute("SELECT * FROM scheduled_daily_runs WHERE job_key=?", (key,)).fetchone()
         )
 
-    def reserve(self, key, next_at):
+    def reserve(self, key, next_at, *, within=None):
+        """``within(db)`` commits or rolls back together with the reservation."""
         with self.db:
             self.db.execute(
                 "UPDATE scheduled_daily_runs SET status='RUNNING',attempts=attempts+1,"
                 "next_at=?,result_json='{}' WHERE job_key=?",
                 (next_at.isoformat(), key),
             )
+            if within:
+                within(self.db)
 
-    def recover(self, prefix=None):
+    def recover(self, prefix=None, *, resolve=None):
+        """``resolve(row)`` may replace the outcome: (status, result, within)."""
         query = "SELECT * FROM scheduled_daily_runs WHERE status='RUNNING'"
         if prefix is not None:
             rows = self.db.execute(
@@ -177,18 +184,22 @@ class ScheduleState:
         else:
             rows = self.db.execute(query).fetchall()
         for row in rows:
-            self.finish(
-                row["job_key"], "FAILED", {"status": "FAILED", "error_type": "InterruptedPipeline"}
-            )
+            status, within = "FAILED", None
+            result = {"status": "FAILED", "error_type": "InterruptedPipeline"}
+            if resolve and (resolved := resolve(row)):
+                status, result, within = resolved
+            self.finish(row["job_key"], status, result, within=within)
         return rows
 
-    def finish(self, key, status, result):
+    def finish(self, key, status, result, *, within=None):
         result = {"observed_at_utc": datetime.now(UTC).isoformat(), **result}
         with self.db:
             self.db.execute(
                 "UPDATE scheduled_daily_runs SET status=?,result_json=? WHERE job_key=?",
                 (status, json.dumps(result, default=str), key),
             )
+            if within:
+                within(self.db)
 
     def enqueue(self, key, destination, text, now):
         with self.db:
@@ -198,6 +209,11 @@ class ScheduleState:
                 "VALUES (?,?,'PENDING',?,?,?)",
                 (key, destination, now.isoformat(), text, key),
             )
+
+    def has_bundle(self, key):
+        """Queued text is immutable, so a re-render (e.g. after an upgrade) must be skipped."""
+        query = "SELECT 1 FROM telegram_outbox WHERE bundle_key=?"
+        return self.db.execute(query, (key,)).fetchone() is not None
 
     def enqueue_pages(self, key, destination, pages, now, *, expires_at=None):
         if not pages:
@@ -429,8 +445,8 @@ def tick_daily(settings, config, *, now_utc=None, pipeline=run_daily_pipeline, c
                         state.finish(key, job_status, output)
                         job = state.job(key, window["session"], now)
                     output = json.loads(job["result_json"])
-                    if output:
-                        delivery_key = f"{key}|{destination}|{job['attempts']}"
+                    delivery_key = f"{key}|{destination}|{job['attempts']}"
+                    if output and not state.has_bundle(delivery_key):
                         pages = notification_pages(
                             output,
                             window["session"],

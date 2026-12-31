@@ -14,17 +14,31 @@ from uuid import UUID, uuid4
 from quant_system.decision.digest import (
     DailyDigest,
     build_daily_digest,
+    digest_positions,
+    digest_trend,
     load_digest_states,
     resolve_digest_universe,
 )
 from quant_system.decision.digest_reports import publish_digest
 from quant_system.decision.leverage import run_leverage_overlay_universe_workflow
 from quant_system.decision.manual_research import export_manual_research_package
+from quant_system.decision.market_context import select_market_context
+from quant_system.decision.panic_scan import (
+    run_panic_scan,
+    summarize_scan,
+    unavailable_summary,
+    workbench_stocks,
+)
 from quant_system.decision.positions import run_position_check_workflow
 from quant_system.decision.premarket import run_premarket_workflow
 from quant_system.decision.research import run_research_list_workflow
+from quant_system.decision.tier_forward import record_tier_forward
+from quant_system.decision.trend_scan import (
+    log_trend_signals,
+    run_trend_scan,
+    unavailable_trend_summary,
+)
 from quant_system.domain.clocks import NyseSessionClock
-from quant_system.ingestion.market_context import select_market_context
 from quant_system.models.config import RankingBaselineSettings
 from quant_system.storage.parquet import ParquetRepository
 from quant_system.strategy.config import BuyTheDipConfig
@@ -162,6 +176,44 @@ def run_daily_workbench_workflow(
         positions_report=positions_report,
         positions_artifacts=positions_artifacts,
     )
+    report["panic_reentry"] = _panic_section(
+        repository=repository,
+        database_path=database_path,
+        report_root=report_root,
+        signal_session=signal_session,
+        universe_paths=universe_paths,
+        run_id=run_id,
+    )
+    publication_mode = publication_mode or (
+        "live"
+        if signal_session == NyseSessionClock().latest_completed_session(generated_at_utc)
+        else "replay"
+    )
+    report["trend_scan"] = _trend_section(
+        repository=repository,
+        database_path=database_path,
+        operations_database_path=operations_database_path,
+        report_root=report_root,
+        signal_session=signal_session,
+        universe_paths=universe_paths,
+        run_id=run_id,
+        now_utc=generated_at_utc,
+        live=publication_mode == "live",
+    )
+    # after the signal log: today's logged entries are part of the record
+    if (
+        publication_mode == "live"
+        and signal_session == NyseSessionClock().latest_completed_session(generated_at_utc)
+    ):
+        forward = record_tier_forward(
+            repository=repository,
+            database_path=database_path,
+            operations_database_path=operations_database_path,
+            session=signal_session,
+            universe_paths=universe_paths,
+        )
+        if forward is not None:  # no active tier: the report is unchanged
+            report["tier_forward"] = forward
     if model_activation is not None:
         report["model_activation"] = model_activation
     if manual_news:
@@ -220,11 +272,18 @@ def run_daily_workbench_workflow(
     if any(technical_health.values()):
         report["status"] = "DEGRADED"
     report["digest"]["status"] = report["status"]
-    publication_mode = publication_mode or (
-        "live"
-        if signal_session == NyseSessionClock().latest_completed_session(generated_at_utc)
-        else "replay"
-    )
+    panic = report["panic_reentry"]
+    report["digest"]["panic_reentry"] = panic
+    report["digest"]["trend_scan"] = digest_trend(report["trend_scan"])
+    # Visible but deliberately not a DEGRADED trigger: the section is simulated and separate.
+    report["digest"]["data_health"]["panic_reentry"] = {
+        "status": panic["status"],
+        "reasons": panic.get("blocked_reasons")
+        or ([f"{panic['error_type']}: {panic.get('error', '')}"] if "error_type" in panic else []),
+    }
+    # A replay reads today's journal, which says nothing about the replayed date.
+    if publication_mode == "live":
+        report["digest"]["positions"] = digest_positions(positions_report)
     report["digest"]["metadata"].update(
         canonical_generated_at_utc=generated_at_utc.isoformat(),
         canonical_run_id=str(run_id),
@@ -280,6 +339,72 @@ def run_daily_workbench_workflow(
     }
     artifacts = write_daily_workbench_index(report=report, report_root=report_root)
     return report, artifacts
+
+
+def _panic_section(
+    *, repository, database_path, report_root, signal_session, universe_paths, run_id
+) -> dict[str, Any]:
+    """Simulated panic scan; any failure only marks this section UNAVAILABLE."""
+    try:
+        scan = run_panic_scan(
+            repository=repository,
+            database_path=database_path,
+            as_of=signal_session,
+            stocks=workbench_stocks(
+                repository,
+                universe_paths,
+                as_of=signal_session,
+                resolver=LifecycleResolver.from_repository(repository),
+            ),
+        )
+        directory = report_root / signal_session.isoformat() / str(run_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "panic_scan.json"
+        path.write_text(json.dumps(scan, indent=2, sort_keys=True), encoding="utf-8")
+        return summarize_scan(scan, artifact=str(path))
+    except Exception as error:  # the daily flow must not fail because of this
+        return unavailable_summary(signal_session, error)
+
+
+def _trend_section(
+    *,
+    repository,
+    database_path,
+    operations_database_path,
+    report_root,
+    signal_session,
+    universe_paths,
+    run_id,
+    now_utc,
+    live,
+) -> dict[str, Any]:
+    """Entry scan; any failure only marks this section UNAVAILABLE."""
+    try:
+        scan = run_trend_scan(
+            repository=repository,
+            database_path=database_path,
+            as_of=signal_session,
+            universe_paths=universe_paths,
+            now_utc=now_utc,
+        )
+        scan["run_id"] = str(run_id)
+        directory = report_root / signal_session.isoformat() / str(run_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "trend_scan.json"
+        path.write_text(
+            json.dumps(scan, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8"
+        )
+        # only a live run of the latest session is a forward record
+        if live and signal_session == NyseSessionClock().latest_completed_session(now_utc):
+            log_trend_signals(scan, operations_database_path=operations_database_path)
+        return {
+            "status": scan["status"],
+            "as_of": scan["as_of"],
+            "blocked_reasons": scan["blocked_reasons"],
+            "artifact": str(path),
+        }
+    except Exception as error:  # the daily flow must not fail because of this
+        return unavailable_trend_summary(signal_session, error)
 
 
 def build_daily_workbench_index(
@@ -464,6 +589,7 @@ def render_daily_workbench_markdown(report: dict[str, Any]) -> str:
     _append_research_table(lines, report.get("top_research", []))
     _append_leverage_table(lines, report.get("leverage_attention", []))
     _append_position_table(lines, report.get("position_actions", []))
+    _append_panic_section(lines, report.get("panic_reentry"))
     return "\n".join(lines) + "\n"
 
 
@@ -580,11 +706,81 @@ def _append_position_table(lines: list[str], rows: list[dict[str, Any]]) -> None
                 symbol=row.get("symbol", ""),
                 action=row.get("recommended_action", ""),
                 reason=row.get("primary_reason", ""),
-                pnl=row.get("unrealized_return_pct", ""),
+                pnl="-" if row.get("price_missing") else row.get("unrealized_return_pct", ""),
                 stop=row.get("stop_price", ""),
                 target=row.get("target_price", ""),
             )
         )
+
+
+def _append_panic_section(lines: list[str], panic: dict[str, Any] | None) -> None:
+    lines.extend(["", "## Panic re-entry (simulated)", ""])
+    lines.append(
+        "**SIMULATED STATE, NOT A REAL POSITION; NOT A BASIS FOR PLACING ORDERS.** "
+        "Separate from the buy-the-dip candidates above."
+    )
+    if not panic:
+        lines.extend(["", "Section not generated.", ""])
+        return
+    lines.extend(["", f"Status: `{panic.get('status')}` as of `{panic.get('as_of')}`"])
+    gaps = panic.get("blocked_critical_sessions") or []
+    if panic.get("status") == "UNAVAILABLE":
+        detail = f"{panic.get('error_type', '')}: {panic.get('error', '')}"
+        lines.extend([f"Unavailable (run error): {detail}", ""])
+        return
+    if panic.get("status") == "BLOCKED":
+        reasons = panic.get("blocked_reasons", [])
+        lines.extend(["Blocked by the price gates:", *(f"- {r}" for r in reasons)])
+        lines.extend([f"Earlier critical price gaps: {len(gaps)}", ""])
+        return
+    if gaps:
+        lines.append(f"Earlier critical price gaps (not blocking): {len(gaps)}, latest {gaps[-1]}")
+    if not panic.get("earnings_data_available"):
+        lines.append(
+            "**earnings_data_available: false** - stocks have no earnings gate "
+            "(`needs_earnings_date`, not executable)."
+        )
+    states = ", ".join(
+        f"{etf}={v['state']}" for etf, v in panic.get("signal_etf_states", {}).items()
+    )
+    lines.extend(
+        [f"Market regime: `{panic.get('market_regime')}`", f"Signal ETFs: {states or 'n/a'}", ""]
+    )
+    if panic.get("unmapped_fallback_symbols"):
+        names = panic["unmapped_fallback_symbols"]
+        lines.append(
+            f"No sector mapping, signal ETF defaults to QQQ ({len(names)}): "
+            + ", ".join(names[:15])
+            + (" ..." if len(names) > 15 else "")
+        )
+    active = panic.get("active", [])
+    if not active:
+        lines.extend(["No holding episode, trigger, fill or exit today.", ""])
+        return
+    lines.extend(
+        [
+            "",
+            "| Symbol | Signal ETF | Route | Alert | State | B_sym | S | Batches "
+            "| Trigger / decision | Earnings gate |",
+            "|---|---|---|---|---|---:|---:|---|---|---|",
+        ]
+    )
+    for row in active:
+        gate = row.get("earnings_gate", {})
+        for ep in row.get("episodes", []):
+            lines.append(
+                f"| {row['symbol']} | {row['signal_etf']} | {row.get('route_mode', '')} "
+                f"| {ep['alert_date']} | {ep['state']} | {_fmt(ep['B_sym'])} | {_fmt(ep['S'])} "
+                f"| {ep['batches']} | {ep['trigger']} {ep['decision']} {ep['exit_signal']} "
+                f"| {gate.get('status', '')} |"
+            )
+    if panic.get("active_total", 0) > len(active):
+        lines.append(f"... {panic['active_total'] - len(active)} more in the JSON artifact.")
+    lines.append(f"Full scan: {_path_link(panic.get('artifact'))}")
+
+
+def _fmt(value: Any) -> str:
+    return "" if value is None else f"{value:.2f}"
 
 
 def _path_link(value: str | None) -> str:

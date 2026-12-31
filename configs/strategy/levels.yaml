@@ -1,0 +1,24 @@
+# Support/resistance level table (docs/plans/2026-12-03-right-side-structure.md, Phase 2b).
+# round/range sources are deliberately not implemented in v1.
+version: '2026-12-04'
+min_swing_atr: 1.5
+lookback: 120
+merge_atr: 0.5
+zone_k: 0.25
+max_zone_atr: 1.5
+w_touch: 1.0
+touch_cap: 4
+w_vol: 1.0
+half_life: 60.0
+break_buf_atr: 0.25
+confirm_days: 1
+break_vol_mult: 1.5
+max_flips: 3
+pivot_weight: 3.0
+flip_weight: 3.0
+ma_weights:
+  ma20: 2.0
+  ma50: 2.0
+  ma200: 3.0
+grade_a: 8.0
+grade_b: 5.0

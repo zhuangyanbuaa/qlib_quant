@@ -207,6 +207,12 @@ def run_premarket_workflow(
         benchmark_symbol=benchmark_symbol,
         signal_session=signal_session,
     )
+    regime_inputs = _regime_inputs(
+        annotated,
+        benchmark_symbol=benchmark_symbol,
+        signal_session=signal_session,
+        yellow_maximum_ma50_decline=config.strategy.yellow_maximum_ma50_decline,
+    )
     clock = NyseSessionClock()
     earliest_order_session = clock.next_session(signal_session)
     for row in [*candidate_rows, *calibration_rows]:
@@ -248,6 +254,7 @@ def run_premarket_workflow(
             market_regime=market_regime,
             candidate_rows=candidate_rows,
         ),
+        "regime_inputs": regime_inputs,
         "strategy_context": hierarchy_context
         or {
             "candidate_tier_context": "BASELINE",
@@ -812,6 +819,30 @@ def _market_regime(
     if benchmark.empty:
         return "UNKNOWN"
     return str(benchmark.iloc[-1]["market_regime"])
+
+
+def _regime_inputs(
+    annotated: pd.DataFrame,
+    *,
+    benchmark_symbol: str,
+    signal_session: date,
+    yellow_maximum_ma50_decline: float,
+) -> dict[str, Any]:
+    """The benchmark values behind the regime, for explaining it; nothing decides on them."""
+    rows = annotated.loc[
+        (annotated["symbol"] == benchmark_symbol)
+        & (annotated["session_date_ny"].dt.date == signal_session)
+    ]
+    row = {} if rows.empty else rows.iloc[-1]
+    values = {key: row.get(key) for key in ("close", "ma200", "ma50_slope20")}
+    return {
+        "symbol": benchmark_symbol,
+        **{
+            key: float(value) if pd.notna(value) and isfinite(float(value)) else None
+            for key, value in values.items()
+        },
+        "ma50_slope20_floor": -yellow_maximum_ma50_decline,
+    }
 
 
 def _portfolio_posture(

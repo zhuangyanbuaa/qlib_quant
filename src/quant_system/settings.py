@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -19,17 +20,21 @@ class Settings(BaseSettings):
         env_file=PROJECT_ROOT / ".env",
         env_prefix="QUANT_",
         extra="ignore",
+        env_ignore_empty=True,
     )
 
     app_env: Literal["development", "test", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     data_dir: Path = Path("data")
     alpha_vantage_api_key: str | None = None
+    fred_api_key: SecretStr | None = None
     sec_user_agent: str = "qlib_quant/0.1 contact@example.com"
     telegram_bot_token: SecretStr | None = None
     telegram_chat_id: str | None = None
     alpaca_api_key: SecretStr | None = None
     alpaca_secret_key: SecretStr | None = None
+    portfolio_cash: float | None = None
+    portfolio_cash_as_of: date | None = None
 
     @property
     def telegram_configured(self) -> bool:
@@ -49,6 +54,10 @@ class Settings(BaseSettings):
             and self.alpha_vantage_api_key.strip().lower()
             not in {"demo", "your_api_key", "placeholder"}
         )
+
+    @property
+    def fred_key_configured(self) -> bool:
+        return bool(self.fred_api_key and self.fred_api_key.get_secret_value().strip())
 
     @property
     def sec_contact_configured(self) -> bool:
