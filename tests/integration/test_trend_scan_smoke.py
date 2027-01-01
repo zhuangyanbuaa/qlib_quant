@@ -187,9 +187,10 @@ def test_index_price_break_blocks_the_scan(tmp_path) -> None:
     assert not result["entries"] and not result["research"]
 
 
-def signals(path):
+def signals(path, kind="entry"):
     with OperationsRegistry(path) as registry:
-        return registry.signal_log(strategy="trend_pullback")
+        rows = registry.signal_log(strategy="trend_pullback")
+    return [row for row in rows if row["signal_kind"] == kind]
 
 
 def test_only_live_runs_log_and_a_rerun_keeps_the_first(triggered, tmp_path) -> None:
@@ -210,8 +211,13 @@ def test_only_live_runs_log_and_a_rerun_keeps_the_first(triggered, tmp_path) -> 
         assert not signals(journal)
     section(live=True, now=cutoff(day), run=3)
     first = signals(journal)
+    markers = signals(journal, "alert")
+    assert markers and {(m["symbol"], m["event_code"]) for m in markers} == {
+        ("*", "scan_completed")
+    }
     section(live=True, now=cutoff(day), run=4)
     assert signals(journal) == first and len(first) == 1
+    assert signals(journal, "alert") == markers
     assert first[0]["signal_kind"] == "entry"
     assert first[0]["rule_version"] == trend_scan.rule_version()
     assert set(json.loads(first[0]["payload_json"])) == {
@@ -315,6 +321,7 @@ def test_no_tier_output_is_unchanged(triggered) -> None:
     assert scan(env, date(2026, 5, 22), symbols=("AAA",)) == {
         "schema_version": "1",
         "status": "COMPLETED",
+        "scanned_rule_versions": [trend_scan.rule_version()],
         "as_of": "2026-05-22",
         "data_cutoff_utc": "2026-05-22T20:30:00+00:00",
         "earliest_order_session": "2026-05-26",
@@ -511,3 +518,26 @@ def test_high_tier_smoke_to_workbench_digest_and_reports(tmp_path, monkeypatch) 
     body = Path(daily["artifacts"]["digest_markdown"]).read_text()
     assert body.count("档位：高") == 1
     assert "买点：放宽，未见改善" in body and "买点：现行" in body
+
+
+@pytest.mark.parametrize("name,loose", [("mid", False), ("high", True)])
+def test_a_completed_scan_marks_the_versions_it_ran(triggered, tmp_path, name, loose) -> None:
+    env, _events, day = triggered
+    journal = tmp_path / "operations.sqlite"
+    # no single stock here, so the loose rules had nothing to run on; that still counts
+    result = scan(env, day, symbols=("QQQ",), tiers=tiers(name))
+    for _ in range(2):
+        trend_scan.log_trend_signals(result, operations_database_path=journal)
+    want = [trend_scan.rule_version()]
+    if loose:
+        want.append(trend_scan.rule_version(load_loose_trend_pullback_config()))
+    assert sorted(m["rule_version"] for m in signals(journal, "alert")) == sorted(want)
+
+
+def test_a_blocked_scan_is_not_marked(triggered, tmp_path) -> None:
+    env, _events, day = triggered
+    journal = tmp_path / "operations.sqlite"
+    result = scan(env, day, symbols=("BBB",))
+    assert result["status"] == "BLOCKED"
+    trend_scan.log_trend_signals(result, operations_database_path=journal)
+    assert not signals(journal, "alert")

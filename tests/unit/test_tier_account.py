@@ -114,6 +114,18 @@ def test_caps_hold_at_every_purchase(name, stop):
         assert set(fills["gate"]) == {"strict"}
 
 
+def test_same_day_gap_ups_stay_within_the_caps_at_cost():
+    opens, closes = prices(flat=True)
+    opens.iloc[5, 2:] *= 1.03
+    closes.iloc[5:, 2:] *= 1.03
+    strict = loose = entries(opens, STOCKS, 5, stop=0.93)
+    for tables in ((strict, NONE), (NONE, loose)):
+        _, fills = sim(TIERS.high, opens, closes, *tables)
+        cap = TIERS.high.loose_total_cap if tables[0] is NONE else TIERS.high.stock_cap
+        assert len(fills) > 1
+        assert fills["value"].sum() <= cap * fills["equity"].iloc[0] + 1e-12
+
+
 def test_strict_wins_when_both_rules_fire_on_one_session():
     opens, closes = prices()
     both = entries(opens, STOCKS[:1], 5)

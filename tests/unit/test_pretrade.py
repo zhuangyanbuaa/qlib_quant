@@ -850,14 +850,40 @@ def test_unset_monthly_limit_never_passes(tmp_path, monkeypatch) -> None:
         (datetime(2026, 11, 22, 14, tzinfo=UTC), 101.0, False),
         (datetime(2026, 11, 22, 14, tzinfo=UTC), 99.995, False),  # split re-entry rounding
         (datetime(2026, 11, 22, 3, tzinfo=UTC), 99.0, False),  # still the 21st in New York
-        (datetime(2026, 11, 23, 15, tzinfo=UTC), 99.0, True),  # dated after today
+        (datetime(2026, 11, 23, 15, tzinfo=UTC), 99.0, None),  # dated after today
     ],
 )
 def test_cooldown_after_a_losing_sale(tmp_path, monkeypatch, sold, price, cooling) -> None:
     stub(monkeypatch, entry("AAA"))
     trade(tmp_path, "BBB", "BUY", 10, 100.0, EARLIER)
     trade(tmp_path, "BBB", "SELL", 10, price, sold)
-    assert brake(check(tmp_path)) == (["今天有亏损卖出，明天再看"] if cooling else [])
+    result = check(tmp_path)
+    if cooling is None:  # the risk report blocks on it
+        assert not result["passed"]
+        assert any("成交时间晚于现在:BBB" in x for _, found in result["checks"] for x in found)
+        assert "今天有亏损卖出，明天再看" in brake(result)
+        return
+    assert brake(result) == (["今天有亏损卖出，明天再看"] if cooling else [])
+
+
+def test_a_future_winning_sale_never_passes(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch, entry("AAA"))
+    trade(tmp_path, "BBB", "BUY", 10, 100.0, EARLIER)
+    trade(tmp_path, "BBB", "SELL", 10, 200.0, datetime(2026, 11, 23, 15, tzinfo=UTC))
+    assert not check(tmp_path)["passed"]
+
+
+def test_risk_report_warnings_reach_the_notes(tmp_path, monkeypatch) -> None:
+    stub(monkeypatch, entry("AAA"))
+    real = pretrade.run_portfolio_risk_workflow
+
+    def warned(**kwargs):
+        return real(**kwargs) | {"warnings": ["cash_as_of_stale:2026-11-01"]}
+
+    monkeypatch.setattr(pretrade, "run_portfolio_risk_workflow", warned)
+    result = check(tmp_path)
+    assert result["passed"]
+    assert any("现金日期" in note for note in result["notes"])
 
 
 def test_cooldown_day_is_new_york(tmp_path, monkeypatch) -> None:

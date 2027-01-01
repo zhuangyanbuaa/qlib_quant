@@ -436,6 +436,7 @@ def run_pretrade_check(
         data.append(f"组合数据不可用：{type(error).__name__}: {error}")
     else:
         data += [str(label(r)) for r in report["blocked_reasons"]]
+        notes += [str(label(w)) for w in report["warnings"]]
         if report["status"] == "SUCCESS" and not future_cash:
             holdings, cash = report["positions"], report["summary"]["cash"]
 

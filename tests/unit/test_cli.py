@@ -538,3 +538,22 @@ def test_journal_add_fill_backs_up_and_survives_backup_failure(tmp_path, monkeyp
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["symbol"] == "NVDA"
     assert len(list((tmp_path / "data" / "backups").glob("journal-*.sqlite"))) == (not broken)
+
+
+def test_journal_add_fill_rejects_a_future_fill_time(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+    database = tmp_path / "data" / "db" / "operations.sqlite"
+    base = ["journal", "add-fill", "--symbol", "NVDA", "--side", "BUY"]
+    base += ["--quantity", "1", "--price", "100"]
+    try:
+        result = runner.invoke(app, [*base, "--fill-time", "2099-01-02T15:00:00+00:00"])
+        assert result.exit_code != 0 and "future" in result.output
+        with OperationsRegistry(database) as registry:
+            assert not registry.manual_fills()
+        assert runner.invoke(app, base).exit_code == 0  # now
+        assert runner.invoke(app, [*base, "--fill-time", "2026-07-01T15:00:00Z"]).exit_code == 0
+        with OperationsRegistry(database) as registry:
+            assert len(registry.manual_fills()) == 2
+    finally:
+        get_settings.cache_clear()

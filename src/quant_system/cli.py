@@ -3457,6 +3457,8 @@ def journal_add_fill(
         raise typer.BadParameter(f"--fill-time needs a time, not only a date: {fill_time}")
     filled_at = _parse_cli_datetime(fill_time) if fill_time else datetime.now(UTC)
     created_at = datetime.now(UTC)
+    if filled_at > created_at:
+        raise typer.BadParameter(f"--fill-time is in the future: {fill_time}")
     try:
         strategy = normalize_strategy(strategy)
     except ValueError as error:

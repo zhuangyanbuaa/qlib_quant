@@ -1,5 +1,5 @@
 # ruff: noqa: RUF001
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -448,6 +448,7 @@ def test_split_after_recording_blocks_until_sell_and_rebuy(tmp_path):
     report = run(tmp_path, repo, ops)
     assert report["status"] == "BLOCKED"
     assert report["blocked_reasons"] == [f"split_since_recorded:MUU:{SPLIT}"]
+    assert report["warnings"] == []
 
     # Before the split session nothing is wrong yet.
     assert position_row(tmp_path, repo, ops, SESSIONS[-6])["recommended_action"] != (
@@ -469,7 +470,10 @@ def test_fill_recorded_after_split_is_not_blocked(tmp_path):
 
     # The exit check counts splits from the fill: cost and quantity may predate the split.
     assert position_row(tmp_path, repo, ops)["primary_reason"] == f"split_since_recorded:{SPLIT}"
-    assert run(tmp_path, repo, ops)["status"] == "SUCCESS"
+    report = run(tmp_path, repo, ops)
+    assert report["status"] == "SUCCESS"
+    assert report["warnings"] == [f"split_since_fill:MUU:{SPLIT}"]
+    assert "split_since_fill" not in render_markdown(report)
 
 
 def test_position_check_completes_when_recorded_after_as_of(tmp_path):
@@ -636,3 +640,27 @@ def test_tier_block_never_targets_a_negative_base():
     summary = {"equity": 100, "cash": -50, "cash_equivalents": 0}
     block = tier_block("low", TIERS.tiers.low, [holding("AAA", 150)], summary)
     assert [r["target"] for r in block["base"]] == [0, 0]
+
+
+def test_a_future_fill_blocks(tmp_path):
+    ops = journal(tmp_path)
+    with OperationsRegistry(ops) as registry:
+        registry.record_manual_fill(
+            symbol="MU", side="SELL", quantity=100, price=900.0,
+            fill_time_utc=datetime(2026, 11, 23, 15, tzinfo=UTC),
+        )  # fmt: skip
+    report = run(tmp_path, ops=ops)
+    assert report["status"] == "BLOCKED"
+    assert report["blocked_reasons"] == ["future_fill:MU:2026-11-23"]
+    assert label(report["blocked_reasons"][0]) != report["blocked_reasons"][0]
+
+
+@pytest.mark.parametrize("age,stale", [(7, False), (8, True)])
+def test_old_cash_date_warns_without_blocking(tmp_path, age, stale):
+    as_of = NOW.date() - timedelta(days=age)
+    report = run(tmp_path, as_of=as_of)
+    assert report["status"] == "SUCCESS"
+    want = [f"cash_as_of_stale:{as_of}"] if stale else []
+    assert report["warnings"] == want
+    text = render_markdown(report)
+    assert ("现金日期" in text) is stale and "cash_as_of_stale" not in text

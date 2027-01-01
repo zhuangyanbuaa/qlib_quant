@@ -236,6 +236,7 @@ def test_dividends_count_across_fetch_batches():
         np.testing.assert_allclose(got, want, atol=2e-4)
 
 
+@pytest.mark.parametrize("returns", [125, 126])  # the first session is no return
 @pytest.mark.parametrize(
     "high,no_loose,base,expected",
     [
@@ -244,7 +245,9 @@ def test_dividends_count_across_fetch_batches():
         (1.0, 1.0, 1.031, [f"高档：{tf.STOCK_MESSAGE}"]),
     ],
 )
-def test_threshold_messages_and_cli(tmp_path, monkeypatch, high, no_loose, base, expected):
+def test_threshold_messages_and_cli(
+    tmp_path, monkeypatch, high, no_loose, base, expected, returns
+):
     database = tmp_path / "db" / "operations.sqlite"
     values = {
         "high": high, "high_no_loose": no_loose, "high_base": base,
@@ -252,11 +255,13 @@ def test_threshold_messages_and_cli(tmp_path, monkeypatch, high, no_loose, base,
     }  # fmt: skip
     with OperationsRegistry(database) as registry:
         registry.append_tier_forward([
-            {"series_id": "s", "session": "2026-06-01", "variant": k, "nav": v, "invested": 0.0,
+            {"series_id": "s", "session": f"s{i:03}", "variant": k, "nav": v, "invested": 0.0,
              "names": 0, "data_cutoff_utc": "c", "created_at_utc": "t", "revision": None}
-            for k, v in values.items()
+            for i in range(returns + 1) for k, v in values.items()
         ])  # fmt: skip
     expected = expected + [f"{t}档：{tf.STOCK_MESSAGE}" for t in ("中", "低")]
+    if returns < 126:
+        expected = []
     monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path))
     get_settings.cache_clear()
     try:
@@ -428,3 +433,53 @@ def test_a_later_revision_is_reported_and_an_old_one_is_not_repeated(env):
     new = record(D[6])["revision_warnings"]
     assert any(w.startswith(f"high_base {D[4]}") for w in new)
     assert not any(D[3].isoformat() in w or D[6].isoformat() in w for w in new)
+
+
+def log_scan(database, day, *, versions=(STRICT, LOOSE)):
+    with OperationsRegistry(database) as registry:
+        for version in versions:
+            registry.append_signal_log(
+                strategy="trend_pullback", symbol="*", signal_kind="alert",
+                event_code="scan_completed", signal_session=day,
+                available_at_utc=CLOCK.available_at_utc(day),
+                data_cutoff_utc=CLOCK.available_at_utc(day), rule_version=version,
+            )  # fmt: skip
+
+
+def gap(day, which="现行/放宽"):
+    return f"{day}：没有扫描记录（{which}），这天的买点未知，不是没有买点"
+
+
+def test_a_missed_scan_is_reported_once_by_the_next_append(env):
+    _, record, database = env
+    log_scan(database, D[0])
+    record(D[0])
+    log_scan(database, D[1])
+    assert record(D[1])["scan_gaps"] == []
+    assert record(D[2])["scan_gaps"] == []  # today's signals do not value today
+    log_scan(database, D[3])
+    assert record(D[3])["scan_gaps"] == [gap(D[2])]
+    assert record(D[3])["scan_gaps"] == []
+    log_scan(database, D[4])
+    assert record(D[4])["scan_gaps"] == []
+    assert tf.tier_forward_summary(database)["revision_warnings"] == [gap(D[2])]
+    assert rows(database)["session"].nunique() == 5
+
+
+def test_a_missed_first_day_and_a_missed_loose_scan_are_reported(env):
+    _, record, database = env
+    log_scan(database, date(2026, 5, 29))  # logging was live before the series
+    record(D[0])
+    log_scan(database, D[1], versions=(STRICT,))
+    assert record(D[1])["scan_gaps"] == [gap(D[0])]
+    assert record(D[2])["scan_gaps"] == [gap(D[1], "放宽")]
+
+
+def test_days_before_the_first_marker_and_same_day_rescans_are_not_gaps(env):
+    _, record, database = env
+    record(D[0])
+    log_scan(database, D[3])
+    assert record(D[3])["scan_gaps"] == []  # D[0] to D[2] cannot be judged
+    record(D[4])  # the scan failed at first
+    log_scan(database, D[4])
+    assert record(D[5])["scan_gaps"] == []

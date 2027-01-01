@@ -2,6 +2,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 from quant_system.backtest.engine import BacktestEngine
 from quant_system.backtest.metrics import calculate_metrics, reconstruct_realized_equity
@@ -169,3 +170,33 @@ def test_closing_proceeds_cannot_fund_an_order_at_same_session_open() -> None:
     rejection = result.rejections.loc[result.rejections["symbol"] == "MSFT"].iloc[0]
     assert rejection["reason"] == "portfolio_constraint"
     assert result.open_positions == ()
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_entry_size_does_not_see_the_entry_day_close(held) -> None:
+    config = load_buy_the_dip_config(Path("configs/strategy/buy_the_dip.yaml"))
+    clock = NyseSessionClock()
+    sessions = ["2026-06-26", "2026-06-29", "2026-06-30", "2026-07-01", "2026-07-02",
+                "2026-07-06", "2026-07-07", "2026-07-08"]  # fmt: skip
+    second = signal().model_copy(
+        update={
+            "signal_session": date(2026, 6, 29),
+            "data_cutoff_utc": clock.session_close_utc(date(2026, 6, 29)),
+            "signal_time_utc": clock.available_at_utc(date(2026, 6, 29)),
+            "earliest_order_session": date(2026, 6, 30),
+            "earliest_order_time_utc": clock.session_open_utc(date(2026, 6, 30)),
+        }
+    )
+    first = signal().model_copy(update={"symbol": "MSFT", "signal_close": 200.0})
+    signals = [first, second] if held else [second]
+
+    def bought(close_factor: float) -> int:
+        frame = feature_frame(sessions)
+        entry_day = frame["session_date_ny"] == pd.Timestamp("2026-06-30")
+        frame.loc[entry_day, "close"] *= close_factor
+        result = BacktestEngine(StaticStrategy(signals), config).run(
+            frame, start=date(2026, 6, 26), end=date(2026, 7, 8)
+        )
+        return next(t.quantity for t in result.trades if t.symbol == "AAPL")
+
+    assert bought(1.0) == bought(3.0)

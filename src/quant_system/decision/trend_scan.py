@@ -167,6 +167,12 @@ def run_trend_scan(
         scan["blocked_reasons"] = ["no_stock_checked"]
         return scan
     scan["status"] = "COMPLETED"
+    loose_cfg = load_loose_trend_pullback_config()
+    run_loose = bool(tier and tier.loose_total_cap is not None)
+    # allowed loose rules with no single stock to run on still count as run
+    scan["scanned_rule_versions"] = [scan["rule_version"]]
+    if run_loose:
+        scan["scanned_rule_versions"].append(rule_version(loose_cfg))
     if not live:  # daily_loop.run reads an empty symbol list as "all"
         return scan
     keep = {*live, *(signal_etf[s] for s in live), *critical}
@@ -177,12 +183,11 @@ def run_trend_scan(
     }  # fmt: skip
     result = daily_loop.run(frame, cfg, symbols=tuple(live), **replay)
     events = [(event, "strict", cfg) for event in result.events.to_dict("records")]
-    loose_cfg = load_loose_trend_pullback_config()
     # single stocks only; the index rows are ETFs too
     etfs = etf_symbols(sector_map, loose_cfg) | set(INDEX_SYMBOLS)
     loose_symbols = tuple(s for s in live if s not in etfs)
     # daily_loop.run reads an empty symbol list as "all"
-    if tier and tier.loose_total_cap is not None and loose_symbols:
+    if run_loose and loose_symbols:
         strict = {e["symbol"] for e, *_ in events if e["decision"] == "accepted"}
         loose = daily_loop.run(frame, loose_cfg, symbols=loose_symbols, **replay).events
         events += [
@@ -288,6 +293,19 @@ def log_trend_signals(scan: dict[str, Any], *, operations_database_path: Path) -
                 rule_version=row.get("rule_version", scan["rule_version"]),
                 payload={name: row[name] for name in _PAYLOAD}
                 | ({"gate": row["gate"]} if "gate" in row else {}),
+            )
+        # written last: without it, a day with no entry row cannot be told from a day not scanned
+        # shortcut: by date only; a stock dropped for missing prices still counts as scanned.
+        for version in scan.get("scanned_rule_versions", ()):
+            registry.append_signal_log(
+                strategy=STRATEGY,
+                symbol="*",
+                signal_kind="alert",
+                event_code="scan_completed",
+                signal_session=as_of,
+                available_at_utc=cutoff,
+                data_cutoff_utc=cutoff,
+                rule_version=version,
             )
 
 

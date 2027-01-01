@@ -492,6 +492,13 @@ def test_risk_notes(tmp_path, extra, expected, clean):
     assert ("无违规项" in notes) is clean
 
 
+def test_risk_warnings_show_as_text_and_old_worksheets_have_none(tmp_path):
+    healthy(tmp_path)
+    worksheet(tmp_path, DATE, CHECKED_AT, warnings=["split_since_fill:MUU:2026-07-01"])
+    notes = "\n".join(load(tmp_path)["risk"]["notes"])
+    assert "拆股" in notes and "MUU:2026-07-01" in notes and "split_since_fill" not in notes
+
+
 @pytest.mark.parametrize("key", ["violations", "unconfigured_rules"])
 def test_risk_missing_key_is_unknown(tmp_path, key):
     healthy(tmp_path)

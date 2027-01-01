@@ -297,8 +297,10 @@ def _risk_block(risk, session: str, latest_session: str, journal) -> dict[str, A
 
 
 def _risk_notes(violations: list | None, risk: dict[str, Any]) -> list[str]:
+    from quant_system.decision.labels import label  # labels imports this module
+
     unconfigured, assumed = risk.get("unconfigured_rules"), risk.get("assumed_1x")
-    notes = []
+    notes = [str(label(w)) for w in risk.get("warnings") or []]
     if unconfigured:
         notes.append("未检查（未设置限额）：" + "、".join(map(str, unconfigured)))
     if violations is None or unconfigured is None:
@@ -449,6 +451,7 @@ def _valid_risk(report: dict[str, Any]) -> None:
         "unconfigured_rules",
         "assumed_1x",
         "stress_tests",
+        "warnings",
     ):
         _require(report.get(key, []), list)
     _require(report.get("tier", {}), dict)

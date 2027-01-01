@@ -7,6 +7,7 @@ import json
 import math
 import re
 from collections.abc import Iterable
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,12 +20,13 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from quant_system.decision.holding_exits import CASH_SYMBOLS
 from quant_system.decision.journal import (
+    _parse_utc,
     is_core,
     reconstruct_open_positions,
     recorded_date_ny,
     split_since_recorded,
 )
-from quant_system.decision.labels import tier_lines
+from quant_system.decision.labels import label, tier_lines
 from quant_system.domain.clocks import NyseSessionClock
 from quant_system.features.point_in_time import build_point_in_time_features
 from quant_system.quality.prices import (
@@ -55,6 +57,7 @@ NY = ZoneInfo("America/New_York")
 TOLERANCE = 1e-9  # a ratio exactly at its limit is allowed despite float error
 ADJUSTED_PRICE_NOTE = "股息复权价，可能与券商图表略有差异"
 HISTORY_CALENDAR_DAYS = 450
+CASH_STALE_DAYS = 7
 
 
 class LeverageOverride(BaseModel):
@@ -195,6 +198,8 @@ def run_portfolio_risk_workflow(
                 [
                     session - timedelta(days=HISTORY_CALENDAR_DAYS),
                     *(recorded_date_ny(p) for p in positions),
+                    # the fill date, for splits between a fill and its journal entry
+                    *(p.entry_time_utc.astimezone(NY).date() for p in positions),
                 ]
             ),
             end_date=session,
@@ -232,9 +237,25 @@ def run_portfolio_risk_workflow(
         relevant, as_of=session, clock=clock
     ).items():
         blocked.append(f"split_basis_mismatch:{symbol}:{split_session}")
+    warnings: list[str] = []
     for position in positions:
         if split_session := split_since_recorded(position, latest, as_of=session):
             blocked.append(f"split_since_recorded:{position.symbol}:{split_session}")
+            continue
+        # not blocking: the fill may well have been entered in post-split shares
+        as_filled = replace(position, first_recorded_at_utc=None)
+        if split_session := split_since_recorded(as_filled, latest, as_of=session):
+            warnings.append(f"split_since_fill:{position.symbol}:{split_session}")
+    filled = [(str(f["symbol"]).upper(), _parse_utc(str(f["fill_time_utc"]))) for f in fills]
+    blocked.extend(
+        dict.fromkeys(
+            f"future_fill:{symbol}:{at.astimezone(NY).date()}" for symbol, at in filled if at > now
+        )
+    )
+    if portfolio_cash_as_of and (now.astimezone(NY).date() - portfolio_cash_as_of).days > (
+        CASH_STALE_DAYS
+    ):
+        warnings.append(f"cash_as_of_stale:{portfolio_cash_as_of}")
     if portfolio_cash is None or portfolio_cash_as_of is None:
         blocked.append("portfolio_cash_not_configured")
     elif not math.isfinite(portfolio_cash):
@@ -246,6 +267,7 @@ def run_portfolio_risk_workflow(
         "session": session.isoformat(),
         "data_cutoff_utc": now.isoformat(),
         "blocked_reasons": blocked,
+        "warnings": warnings,
     }
     if blocked:
         return report
@@ -597,6 +619,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- 最近已完成交易日：`{report['session']}`",
         f"- 数据截止（UTC）：`{report['data_cutoff_utc']}`",
         f"- Run ID：`{report['run_id']}`",
+        *(f"- 警告：{label(w)}" for w in report.get("warnings", [])),
         "",
         "## 阻断原因与违规项",
         "",

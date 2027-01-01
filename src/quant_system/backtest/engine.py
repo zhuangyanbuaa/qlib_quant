@@ -87,7 +87,7 @@ class BacktestEngine:
             closing_prices = {
                 symbol: float(row["close"]) for symbol, row in bars.iterrows()
             }
-            portfolio.mark(closing_prices)
+            # entries are sized on the previous close; today's close is not known at the open
             positions_at_open = set(portfolio.positions)
             for signal in entries.get(session, []):
                 rejection = self._enter_signal(portfolio, signal, bars, session)

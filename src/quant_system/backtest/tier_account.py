@@ -91,10 +91,14 @@ def simulate(
             shares, _, price, _ = held.pop(symbol)
             base += shares * price * (1 - commission) * (1 - BASE_SWITCH_COST)
 
-        # shortcut: same-day purchases are also valued at the prior close, so the sleeve cap can
-        # be passed slightly after a gap; value them at cost if the cap must be exact.
-        def value(gate=None, i=i):  # holdings at the previous close
-            return sum(p[0] * mark[s][i - 1] for s, p in held.items() if gate in (None, p[3]))
+        spent: dict[str, float] = {}  # today's buys count at cost: the open may have gapped
+
+        def value(gate=None, i=i, spent=spent):  # older holdings at the previous close
+            return sum(
+                spent.get(s, p[0] * mark[s][i - 1])
+                for s, p in held.items()
+                if gate in (None, p[3])
+            )
 
         today = entries.get(day, ())
         strict_today = {row["symbol"] for gate, row in today if gate == "strict"}
@@ -119,6 +123,7 @@ def simulate(
             exit_day = row["exit_session"]
             exit_day = None if pd.isna(exit_day) else pd.Timestamp(exit_day)
             held[symbol] = (size / price, exit_day, row["exit_price"], gate)
+            spent[symbol] = size
             base -= size * (1 + commission + BASE_SWITCH_COST)
             fills.append({
                 "session": day, "symbol": symbol, "gate": gate, "value": size, "equity": nav,

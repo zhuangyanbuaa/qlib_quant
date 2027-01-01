@@ -52,6 +52,8 @@ REQUIRED = (*BASES, CASH)
 LOOSE_LAG = -0.02  # high minus high_no_loose, cumulative return
 STOCK_LAG = -0.03  # a tier minus its base alone
 REVISION_TOLERANCE = 0.001
+MIN_RETURN_SESSIONS = 126  # no advice on a shorter record
+GATE_LABELS = {"strict": "现行", "loose": "放宽"}
 # a logged entry that now recomputes as one of these was looked at and not bought, as usual
 NORMAL_DECISIONS = ("accepted", "gap_skip", "stop_void")
 LOOSE_MESSAGE = "放宽买点落后超过 2 个百分点，按预定规则应关闭"
@@ -258,15 +260,44 @@ def _record(registry, *, repository, database_path, session, universe_paths, tie
                 "nav": float(nav[text] * scale), "invested": float(row["invested"]),
                 "names": int(row["names"]), "data_cutoff_utc": cutoff, "created_at_utc": created,
             })  # fmt: skip
-    note = "\n".join(warnings) or None
+    gaps_found = []
+    if appended and stored:
+        gaps_found = _scan_gaps(registry, versions, days, since=stored[-1]["session"], to=session)
+    note = "\n".join((*warnings, *gaps_found)) or None
     count = registry.append_tier_forward([row | {"revision": note} for row in appended])
     return {
         "status": "RECORDED",
         "series_id": series_id,
         "appended_rows": count,
         "revision_warnings": warnings,
+        "scan_gaps": gaps_found,
         "unmatched_entries": unmatched,
     }
+
+
+def _scan_gaps(registry, versions, days, *, since: str, to: date) -> list[str]:
+    """Signal days in [since, to) without a completed scan: their entries are unknown.
+
+    Reported rather than blocked: a missed scan cannot be redone, so blocking would never end.
+    """
+    # all of the strategy's records: a series' first day can be the missed one
+    marked = {
+        (row["signal_session"], row["rule_version"])
+        for row in registry.signal_log(strategy=STRATEGY)
+        if row["signal_kind"] == "alert" and row["event_code"] == "scan_completed"
+    }
+    if not marked:
+        return []
+    # shortcut: days before the first marker predate this logging and cannot be judged.
+    first = max(since, min(day for day, _ in marked))
+    found = []
+    for day in (d.date().isoformat() for d in days):
+        if not first <= day < to.isoformat():
+            continue
+        if missed := [GATE_LABELS[g] for g, v in versions.items() if (day, v) not in marked]:
+            which = "/".join(missed)
+            found.append(f"{day}：没有扫描记录（{which}），这天的买点未知，不是没有买点")
+    return found
 
 
 def _missing_held_bars(features, tables, logged, days) -> list[tuple[str, str]]:
@@ -316,8 +347,12 @@ def tier_forward_summary(operations_database_path: Path) -> dict[str, Any] | Non
     pairs = [("high", "high_no_loose", LOOSE_LAG, LOOSE_MESSAGE)]
     pairs += [(t, f"{t}_base", STOCK_LAG, STOCK_MESSAGE) for t in ("high", "mid", "low")]
     differences = {f"{a}_minus_{b}": total[a] - total[b] for a, b, *_ in pairs}
+    sessions = len({row["session"] for row in rows})
     messages = [
-        f"{TIER_NAMES[a]}档：{message}" for a, b, lag, message in pairs if total[a] - total[b] < lag
+        f"{TIER_NAMES[a]}档：{message}"
+        for a, b, lag, message in pairs
+        # the first session is the starting point, not a return
+        if sessions - 1 >= MIN_RETURN_SESSIONS and total[a] - total[b] < lag
     ]
     revisions = dict.fromkeys(
         line for row in rows if row["revision"] for line in row["revision"].split("\n")
@@ -326,7 +361,7 @@ def tier_forward_summary(operations_database_path: Path) -> dict[str, Any] | Non
         "series_id": rows[0]["series_id"],
         "series_start": rows[0]["session"],
         "last_session": rows[-1]["session"],
-        "sessions": len({row["session"] for row in rows}),
+        "sessions": sessions,
         "cumulative_return": total,
         "differences": differences,
         "messages": messages,
